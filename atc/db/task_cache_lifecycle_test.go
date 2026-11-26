@@ -11,15 +11,9 @@ import (
 
 var _ = Describe("TaskCacheLifecycle", func() {
 	var taskCacheLifecycle db.TaskCacheLifecycle
-	var plan atc.Plan
 
 	BeforeEach(func() {
 		taskCacheLifecycle = db.NewTaskCacheLifecycle(dbConn)
-		plan = atc.Plan{
-			Get: &atc.GetPlan{
-				Name: "some-name",
-			},
-		}
 	})
 
 	It("cleans up task caches belonging to an archived pipeline", func() {
@@ -51,82 +45,44 @@ var _ = Describe("TaskCacheLifecycle", func() {
 		Expect(deletedCacheIDs).To(ConsistOf(taskCache.ID()))
 	})
 
-	It("cleans up task caches belonging to a paused pipeline if its jobs are not running", func() {
-		var pendingBuild, startedBuild, finishedBuild db.Build
-
+	// A task cache's node directory is keyed on its row (jetbridge
+	// stableCacheKey): deleting a paused job's row would empty its cache on
+	// unpause and orphan the old directory on every node. Pausing is not
+	// clearing, so a paused pipeline or job keeps its rows, with or without
+	// a next build.
+	It("keeps the task caches of a paused pipeline", func() {
 		pausedScenario := dbtest.Setup(
 			builder.WithPipeline(atc.Config{
 				Jobs: []atc.JobConfig{
-					{Name: "some-job-1"},
-					{Name: "some-job-2"},
+					{Name: "some-job"},
 				},
 			}),
-			builder.WithPendingJobBuild(&pendingBuild, "some-job-1"),
-			builder.WithStartedJobBuild(&startedBuild, "some-job-2", plan),
 		)
-		otherScenario := dbtest.Setup(
-			builder.WithPipeline(atc.Config{
-				Jobs: []atc.JobConfig{
-					{Name: "some-other-job"},
-				},
-			}),
-			builder.WithPendingJobBuild(&finishedBuild, "some-other-job"),
-		)
-
-		err := finishedBuild.Finish(db.BuildStatusSucceeded)
+		_, err := taskCacheFactory.FindOrCreate(atc.TaskCacheIdentity{JobID: pausedScenario.Job("some-job").ID()}, "some-step", "some-path")
 		Expect(err).ToNot(HaveOccurred())
 
-		taskCache, err := taskCacheFactory.FindOrCreate(atc.TaskCacheIdentity{JobID: otherScenario.Job("some-other-job").ID()}, "some-step", "some-path")
-		Expect(err).ToNot(HaveOccurred())
-
-		_, err = taskCacheFactory.FindOrCreate(atc.TaskCacheIdentity{JobID: pausedScenario.Job("some-job-1").ID()}, "some-step", "some-path")
-		Expect(err).ToNot(HaveOccurred())
-
-		_, err = taskCacheFactory.FindOrCreate(atc.TaskCacheIdentity{JobID: pausedScenario.Job("some-job-2").ID()}, "some-step", "some-path")
-		Expect(err).ToNot(HaveOccurred())
-
-		err = pausedScenario.Pipeline.Pause("tester")
-		Expect(err).ToNot(HaveOccurred())
-
-		err = otherScenario.Pipeline.Pause("tester")
-		Expect(err).ToNot(HaveOccurred())
+		Expect(pausedScenario.Pipeline.Pause("tester")).To(Succeed())
 
 		deletedCacheIDs, err := taskCacheLifecycle.CleanUpInvalidTaskCaches()
 		Expect(err).ToNot(HaveOccurred())
-		Expect(deletedCacheIDs).To(ConsistOf(taskCache.ID()))
+		Expect(deletedCacheIDs).To(BeEmpty())
 	})
 
-	It("cleans up task caches belonging to a paused job if it is not running", func() {
-		var startedBuild, finishedBuild db.Build
-
+	It("keeps the task caches of a paused job", func() {
 		pausedScenario := dbtest.Setup(
 			builder.WithPipeline(atc.Config{
 				Jobs: []atc.JobConfig{
-					{Name: "some-job-1"},
-					{Name: "some-job-2"},
+					{Name: "some-job"},
 				},
 			}),
-			builder.WithPendingJobBuild(&finishedBuild, "some-job-1"),
-			builder.WithStartedJobBuild(&startedBuild, "some-job-2", plan),
 		)
-
-		err := finishedBuild.Finish(db.BuildStatusSucceeded)
+		_, err := taskCacheFactory.FindOrCreate(atc.TaskCacheIdentity{JobID: pausedScenario.Job("some-job").ID()}, "some-step", "some-path")
 		Expect(err).ToNot(HaveOccurred())
 
-		err = pausedScenario.Job("some-job-1").Pause("tester")
-		Expect(err).ToNot(HaveOccurred())
-
-		err = pausedScenario.Job("some-job-2").Pause("tester")
-		Expect(err).ToNot(HaveOccurred())
-
-		taskCache, err := taskCacheFactory.FindOrCreate(atc.TaskCacheIdentity{JobID: pausedScenario.Job("some-job-1").ID()}, "some-step", "some-path")
-		Expect(err).ToNot(HaveOccurred())
-
-		_, err = taskCacheFactory.FindOrCreate(atc.TaskCacheIdentity{JobID: pausedScenario.Job("some-job-2").ID()}, "some-step", "some-path")
-		Expect(err).ToNot(HaveOccurred())
+		Expect(pausedScenario.Job("some-job").Pause("tester")).To(Succeed())
 
 		deletedCacheIDs, err := taskCacheLifecycle.CleanUpInvalidTaskCaches()
 		Expect(err).ToNot(HaveOccurred())
-		Expect(deletedCacheIDs).To(ConsistOf(taskCache.ID()))
+		Expect(deletedCacheIDs).To(BeEmpty())
 	})
 })

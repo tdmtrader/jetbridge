@@ -30,10 +30,8 @@ var _ = Describe("TaskCacheCollector", func() {
 
 	Describe("Run", func() {
 		It("collects caches of an archived pipeline and leaves the rest", func() {
-			// CleanUpInvalidTaskCaches selects caches whose pipeline is archived,
-			// or whose pipeline or job is paused with no next build
-			// (task_cache_lifecycle.go:24-32). Archiving is the cheapest of the
-			// three to set up and exercises the same join.
+			// CleanUpInvalidTaskCaches selects caches whose pipeline is archived
+			// (task_cache_lifecycle.go); a paused pipeline or job keeps them.
 			archived := dbtest.Setup(
 				builder.WithPipeline(atc.Config{Jobs: []atc.JobConfig{{Name: "doomed-job"}}}),
 			)
