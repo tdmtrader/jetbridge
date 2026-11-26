@@ -18,16 +18,20 @@ func NewTaskCacheLifecycle(conn DbConn) TaskCacheLifecycle {
 	}
 }
 
+// CleanUpInvalidTaskCaches deletes the task caches of archived pipelines.
+//
+// A paused pipeline or job keeps its rows. On JetBridge a task cache's node
+// directory is keyed on its row's id (jetbridge stableCacheKey), so deleting
+// the row of a paused job would empty its cache when it is unpaused and
+// leave the old directory on every node, with nothing to reclaim it.
 func (f *taskCacheLifecycle) CleanUpInvalidTaskCaches() ([]int, error) {
 	rows, err := psql.Delete("task_caches tc").
 		Where(sq.Expr(`tc.id IN (
-            SELECT tc.id 
+            SELECT tc.id
             FROM task_caches tc
             JOIN jobs j ON j.id = tc.job_id
             JOIN pipelines p ON p.id = j.pipeline_id
-            WHERE p.archived OR
-                (p.paused AND j.next_build_id IS NULL) OR
-                (j.paused AND j.next_build_id IS NULL)
+            WHERE p.archived
         )`)).
 		Suffix("RETURNING id").
 		RunWith(f.conn).
