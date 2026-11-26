@@ -69,5 +69,6 @@ func (f DefaultFactory) newK8sWorker(dbWorker db.Worker) *jetbridge.Worker {
 		StepPodBuilds:     f.K8sStepPodBuilds,
 		StepPodPipelines:  f.K8sStepPodPipelines,
 		StepEnvelopes:     f.K8sStepEnvelopes,
+		TaskCaches:        f.DB.TaskCacheFactory,
 	})
 }

@@ -122,13 +122,13 @@ func (b *DaemonSetBackend) CaptureStepVolume(name, stepDir string) corev1.Volume
 	}
 }
 
-func (b *DaemonSetBackend) CacheVolume(name string, identity atc.TaskCacheIdentity, stepName, cachePath string) corev1.Volume {
+func (b *DaemonSetBackend) CacheVolume(name string, identity atc.TaskCacheIdentity, stepName, cachePath string, taskCacheID int) corev1.Volume {
 	basePath := b.config.CacheHostPath
 	if basePath == "" {
 		basePath = filepath.Join(b.config.ArtifactDaemonHostPath, "caches")
 	}
 	dirType := corev1.HostPathDirectoryOrCreate
-	key := stableCacheKey(identity, stepName, cachePath)
+	key := stableCacheKey(identity, stepName, cachePath, taskCacheID)
 	return corev1.Volume{
 		Name: name,
 		VolumeSource: corev1.VolumeSource{

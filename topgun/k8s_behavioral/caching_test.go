@@ -93,14 +93,13 @@ jobs:
 		Expect(output).To(ContainSubstring("cache-who:no-file"))
 	})
 
-	// Pending: fly clear-task-cache removes nothing on JetBridge today. A
-	// task cache is a deferred volume with no db volume, so no task_caches
-	// row is ever written for it and nothing deletes the cache directory on
-	// the node; fly reports "0 caches removed" and build 2 still finds the
-	// marker. Un-pend this spec when the clear is made real. Before the
-	// script printed cache-state, it passed only because the echoed command
-	// line contained the words it asserted.
-	PIt("clears task cache via fly clear-task-cache", func() {
+	// fly clear-task-cache deletes the step's task_caches row. The worker
+	// makes that row when the task's container is made and keys the cache's
+	// node directory on its id, so build 2 makes a new row and mounts a new,
+	// empty directory; the cleared one stays on the node, unreclaimed. Before
+	// the script printed cache-state, this spec passed only because the
+	// echoed command line contained the words it asserted.
+	It("clears task cache via fly clear-task-cache", func() {
 		cfg := writePipelineFile("clear-cache.yml", `
 jobs:
 - name: clear-job
