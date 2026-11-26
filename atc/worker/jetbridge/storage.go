@@ -32,7 +32,9 @@ type StorageBackend interface {
 	// directory no hold protects, which is the defect this method exists to
 	// close.
 	CaptureStepVolume(name, reservedDir string) corev1.Volume
-	CacheVolume(name string, identity atc.TaskCacheIdentity, stepName, cachePath string) corev1.Volume
+	// CacheVolume is the node directory of one task cache. taskCacheID is its
+	// task_caches row, or 0 for none (stableCacheKey).
+	CacheVolume(name string, identity atc.TaskCacheIdentity, stepName, cachePath string, taskCacheID int) corev1.Volume
 	ArtifactStoreVolume(containerType db.ContainerType) *corev1.Volume
 	BuildFetchInitContainers(handle string, inputs []runtime.Input, podVolumes []corev1.Volume, mainMounts []corev1.VolumeMount) ([]corev1.Container, error)
 	BuildCleanupInitContainer(handle string, containerType db.ContainerType, reused bool) (*corev1.Container, error)

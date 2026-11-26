@@ -33,6 +33,7 @@ type Worker struct {
 	outputControls    OutputControlResolver
 	executionPreparer ExecutionPreparer
 	stepEnvelopes     *StepEnvelopes
+	taskCaches        db.TaskCacheFactory
 
 	// identities resolves which ServiceAccount a container's pods run as.
 	identities stepPodIdentities
@@ -56,6 +57,8 @@ type Worker struct {
 //     the artifact daemons.
 //   - OutputControls: no output plane; no exact-execution call is reachable.
 //   - ExecutionPreparer: no admission gate before a container or its command.
+//   - TaskCaches: a task cache's node directory is keyed without its
+//     task_caches row, so fly clear-task-cache cannot empty it.
 //
 // These were six setters. Two of them replaced each other -- setting the
 // locator rebuilt the storage backend and silently dropped a daemon client
@@ -82,6 +85,10 @@ type WorkerDeps struct {
 	// envelope for its pod to fetch (step_envelopes.go). Nil means a job
 	// runtime step that reads stdin is refused.
 	StepEnvelopes *StepEnvelopes
+	// TaskCaches finds or makes the task_caches row of each task cache a
+	// container mounts; the row's id is part of the cache's node directory
+	// (stableCacheKey), so deleting the row empties the cache everywhere.
+	TaskCaches db.TaskCacheFactory
 }
 
 // NewWorker creates a Worker backed by the given Kubernetes clientset, with
@@ -115,6 +122,7 @@ func NewWorker(dbWorker db.Worker, clientset kubernetes.Interface, config Config
 		outputControls:    deps.OutputControls,
 		executionPreparer: deps.ExecutionPreparer,
 		stepEnvelopes:     deps.StepEnvelopes,
+		taskCaches:        deps.TaskCaches,
 		identities: stepPodIdentities{
 			grants:         config.StepPodGrants,
 			builds:         deps.StepPodBuilds,
@@ -157,6 +165,12 @@ func (w *Worker) FindOrCreateContainer(
 		"worker": w.Name(),
 	})
 
+	taskCacheIDs, err := w.taskCacheIDs(containerSpec)
+	if err != nil {
+		logger.Error("failed-to-find-or-create-task-caches", err)
+		return nil, nil, fmt.Errorf("find or create task caches: %w", err)
+	}
+
 	creatingContainer, createdContainer, err := w.dbWorker.FindContainer(owner)
 	if err != nil {
 		logger.Error("failed-to-find-container-in-db", err)
@@ -195,6 +209,7 @@ func (w *Worker) FindOrCreateContainer(
 	if createdContainer != nil {
 		mounts, volumes := w.buildVolumeMountsForSpec(containerHandle, containerSpec)
 		container := newContainer(containerHandle, metadata, containerSpec, createdContainer, w.clientset, w.config, w.Name(), w.executor, volumes, w.storageBackend, w.identities, true, false)
+		container.taskCacheIDs = taskCacheIDs
 		container.outputControls = w.outputControls
 		container.envelopes = w.stepEnvelopes
 		container.exactTasksOnJobRuntime = w.exactTasksOnJobRuntime
@@ -214,11 +229,38 @@ func (w *Worker) FindOrCreateContainer(
 
 	mounts, volumes := w.buildVolumeMountsForSpec(containerHandle, containerSpec)
 	container := newContainer(containerHandle, metadata, containerSpec, createdContainer, w.clientset, w.config, w.Name(), w.executor, volumes, w.storageBackend, w.identities, false, false)
+	container.taskCacheIDs = taskCacheIDs
 	container.outputControls = w.outputControls
 	container.envelopes = w.stepEnvelopes
 	container.exactTasksOnJobRuntime = w.exactTasksOnJobRuntime
 	w.bindStartCheck(container, owner)
 	return container, mounts, nil
+}
+
+// taskCacheIDs finds or makes the task_caches row of each of spec.Caches, in
+// order, under the step's task cache identity and its step name: the row fly
+// clear-task-cache deletes for that job and step (and path, given -c). Its id
+// is part of the cache's node directory, so the build after a clear mounts a
+// new, empty directory on whichever node it lands. A step with no identity
+// (a check, a one-off build) or no step name has no rows, and neither does a
+// worker with no task cache factory.
+//
+// The identity came from the build, through the team-scoped job it belongs
+// to; a clear reaches only rows of the job it was asked about
+// (job.ClearTaskCache), so it cannot change another team's directory.
+func (w *Worker) taskCacheIDs(spec runtime.ContainerSpec) ([]int, error) {
+	if w.taskCaches == nil || spec.TaskCacheIdentity == nil || spec.StepName == "" || len(spec.Caches) == 0 {
+		return nil, nil
+	}
+	ids := make([]int, len(spec.Caches))
+	for i, path := range spec.Caches {
+		cache, err := w.taskCaches.FindOrCreate(*spec.TaskCacheIdentity, spec.StepName, path)
+		if err != nil {
+			return nil, err
+		}
+		ids[i] = cache.ID()
+	}
+	return ids, nil
 }
 
 // buildVolumeMountsForSpec creates runtime.VolumeMount entries for the

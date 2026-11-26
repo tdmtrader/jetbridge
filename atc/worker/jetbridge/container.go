@@ -109,6 +109,20 @@ type Container struct {
 	// exactTasksOnJobRuntime routes an exact task to the job step runtime
 	// (step_job.go: exactTaskOnJobRuntime). Only a test sets it.
 	exactTasksOnJobRuntime bool
+
+	// taskCacheIDs is the task_caches row of each of containerSpec.Caches, in
+	// order, as the worker found or made it (Worker.taskCacheIDs). Empty when
+	// the worker has no task cache factory or the step has no task cache
+	// identity; its cache directories are then keyed without a row.
+	taskCacheIDs []int
+}
+
+// taskCacheID is the task_caches row of the i'th cache, or 0 for none.
+func (c *Container) taskCacheID(i int) int {
+	if i < len(c.taskCacheIDs) {
+		return c.taskCacheIDs[i]
+	}
+	return 0
 }
 
 // ContainerWiring is what a Container was built with: the collaborators its
@@ -1305,12 +1319,21 @@ func buildImagePullSecrets(secretNames []string, registry *ImageRegistryConfig) 
 // stableCacheKey returns a deterministic, filesystem-safe key for a task cache
 // scoped to a specific job and step. The same job+step+path always produces
 // the same key, enabling cache reuse across builds.
-func stableCacheKey(identity atc.TaskCacheIdentity, stepName string, cachePath string) string {
+//
+// taskCacheID is the task cache's task_caches row, or 0 when the worker has
+// no task cache factory. The row is what fly clear-task-cache deletes: the
+// next build makes a new row, so its key names a new, empty directory on
+// every node at once, and no node has to be reached to clear it. A clear
+// leaves the old directory on each node that held it; nothing reclaims it.
+func stableCacheKey(identity atc.TaskCacheIdentity, stepName string, cachePath string, taskCacheID int) string {
 	h := sha256.New()
 	if identity.JobID > 0 {
 		fmt.Fprintf(h, "%d\x00%s\x00%s", identity.JobID, stepName, cachePath)
 	} else {
 		fmt.Fprintf(h, "run-task-cache/v1\x00%d\x00%d\x00%s\x00%s\x00%s", identity.TeamID, identity.TemplatePipelineID, identity.RunJobName, stepName, cachePath)
+	}
+	if taskCacheID > 0 {
+		fmt.Fprintf(h, "\x00task-cache/%d", taskCacheID)
 	}
 	hash := hex.EncodeToString(h.Sum(nil))[:12]
 	// Sanitize stepName for filesystem safety (replace non-alphanumeric with -)
@@ -1478,10 +1501,10 @@ func (c *Container) buildVolumeMounts() ([]corev1.Volume, []corev1.VolumeMount) 
 	switch cacheMode {
 	case CacheStoreHostPath:
 		if c.storageBackend != nil {
-			for _, cachePath := range resolvedCaches {
+			for i, cachePath := range resolvedCaches {
 				name := fmt.Sprintf("cache-%d", idx)
 				idx++
-				volumes = append(volumes, c.storageBackend.CacheVolume(name, *c.containerSpec.TaskCacheIdentity, c.metadata.StepName, cachePath))
+				volumes = append(volumes, c.storageBackend.CacheVolume(name, *c.containerSpec.TaskCacheIdentity, c.metadata.StepName, cachePath, c.taskCacheID(i)))
 				mounts = append(mounts, corev1.VolumeMount{
 					Name:      name,
 					MountPath: cachePath,
@@ -1491,8 +1514,8 @@ func (c *Container) buildVolumeMounts() ([]corev1.Volume, []corev1.VolumeMount) 
 			// Standalone CacheHostPath mode (no DaemonSet backend).
 			basePath := c.config.CacheHostPath
 			dirType := corev1.HostPathDirectoryOrCreate
-			for _, cachePath := range resolvedCaches {
-				key := stableCacheKey(*c.containerSpec.TaskCacheIdentity, c.metadata.StepName, cachePath)
+			for i, cachePath := range resolvedCaches {
+				key := stableCacheKey(*c.containerSpec.TaskCacheIdentity, c.metadata.StepName, cachePath, c.taskCacheID(i))
 				name := fmt.Sprintf("cache-%d", idx)
 				idx++
 				volumes = append(volumes, corev1.Volume{
