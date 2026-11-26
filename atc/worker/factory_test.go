@@ -8,6 +8,7 @@ import (
 	"code.cloudfoundry.org/lager/v3/lagertest"
 	"github.com/concourse/concourse/atc"
 	"github.com/concourse/concourse/atc/db"
+	"github.com/concourse/concourse/atc/db/dbtest"
 	"github.com/concourse/concourse/atc/runtime"
 	"github.com/concourse/concourse/atc/worker"
 	"github.com/concourse/concourse/atc/worker/jetbridge"
@@ -125,6 +126,47 @@ var _ = Describe("DefaultFactory", func() {
 				"an exact command would start with no admission check")
 			Expect(preparer.prepared).To(Equal([]string{"container", "inputs"}),
 				"the owning domain never saw the container it is meant to admit")
+		})
+
+		// fly clear-task-cache deletes task_caches rows; a cleared cache starts
+		// empty only because a task's container finds or makes its row and keys
+		// the node directory on it. A worker the factory built without the
+		// task cache factory makes no row, so the clear removes nothing.
+		It("hands the task cache factory to the worker, which makes each task cache's row", func() {
+			scenario := dbtest.Setup(
+				dbtest.NewBuilder(dbConn, lockFactory).WithPipeline(atc.Config{
+					Jobs: atc.JobConfigs{{Name: "build"}},
+				}),
+			)
+			job := scenario.Job("build")
+			identity := atc.TaskCacheIdentity{JobID: job.ID()}
+
+			cfg := jetbridge.NewConfig("test-namespace", "")
+			factory := worker.DefaultFactory{
+				DB: worker.DB{
+					VolumeRepo:       db.NewVolumeRepository(dbConn),
+					TaskCacheFactory: db.NewTaskCacheFactory(dbConn),
+				},
+				K8sClientset: fake.NewSimpleClientset(),
+				K8sConfig:    &cfg,
+			}
+
+			_, _, err := factory.NewWorker(logger, dbWorker).FindOrCreateContainer(ctx,
+				db.NewFixedHandleContainerOwner("cached-container"),
+				db.ContainerMetadata{Type: db.ContainerTypeTask, StepName: "compile"},
+				runtime.ContainerSpec{
+					TeamID:            scenario.Team.ID(),
+					TaskCacheIdentity: &identity,
+					StepName:          "compile",
+					Caches:            []string{"my-cache"},
+					ImageSpec:         runtime.ImageSpec{ImageURL: "docker:///busybox"},
+				},
+				nil)
+			Expect(err).NotTo(HaveOccurred())
+
+			removed, err := job.ClearTaskCache("compile", "my-cache")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(removed).To(Equal(int64(1)), "the container made no task_caches row for the clear to delete")
 		})
 
 		It("leaves every optional collaborator nil when the factory carries none", func() {

@@ -83,7 +83,7 @@ func TestDaemonSetBackend_StepVolume_DirSubdir(t *testing.T) {
 
 func TestDaemonSetBackend_CacheVolume_ReturnsHostPathWithStableKey(t *testing.T) {
 	b := testBackend(nil)
-	vol := b.CacheVolume("cache-0", atc.TaskCacheIdentity{JobID: 42}, "my-step", "/cache/path")
+	vol := b.CacheVolume("cache-0", atc.TaskCacheIdentity{JobID: 42}, "my-step", "/cache/path", 0)
 
 	if vol.HostPath == nil {
 		t.Fatal("expected hostPath volume")
@@ -100,7 +100,7 @@ func TestDaemonSetBackend_CacheVolume_UsesCacheHostPathWhenSet(t *testing.T) {
 	cfg.CacheHostPath = "/custom-cache-dir"
 	b := NewDaemonSetBackend(cfg, nil, nil, nil)
 
-	vol := b.CacheVolume("cache-0", atc.TaskCacheIdentity{JobID: 1}, "step", "/path")
+	vol := b.CacheVolume("cache-0", atc.TaskCacheIdentity{JobID: 1}, "step", "/path", 0)
 	if !strings.HasPrefix(vol.HostPath.Path, "/custom-cache-dir/") {
 		t.Errorf("expected path under /custom-cache-dir, got %q", vol.HostPath.Path)
 	}
@@ -108,11 +108,39 @@ func TestDaemonSetBackend_CacheVolume_UsesCacheHostPathWhenSet(t *testing.T) {
 
 func TestDaemonSetBackend_CacheVolume_Deterministic(t *testing.T) {
 	b := testBackend(nil)
-	vol1 := b.CacheVolume("c1", atc.TaskCacheIdentity{JobID: 42}, "step", "/cache")
-	vol2 := b.CacheVolume("c2", atc.TaskCacheIdentity{JobID: 42}, "step", "/cache")
+	vol1 := b.CacheVolume("c1", atc.TaskCacheIdentity{JobID: 42}, "step", "/cache", 0)
+	vol2 := b.CacheVolume("c2", atc.TaskCacheIdentity{JobID: 42}, "step", "/cache", 0)
 
 	if vol1.HostPath.Path != vol2.HostPath.Path {
 		t.Errorf("same (jobID, step, path) should produce same hostPath, got %q and %q", vol1.HostPath.Path, vol2.HostPath.Path)
+	}
+}
+
+// A task cache's row is part of its directory: the same row keeps the same
+// directory, and the row made after fly clear-task-cache deleted the old one
+// names another, on every node at once. The job and step prefix stays.
+func TestDaemonSetBackend_CacheVolume_TaskCacheRowNamesTheDirectory(t *testing.T) {
+	b := testBackend(nil)
+	identity := atc.TaskCacheIdentity{JobID: 42}
+
+	rowless := b.CacheVolume("c0", identity, "my-step", "/cache/path", 0)
+	first := b.CacheVolume("c1", identity, "my-step", "/cache/path", 7)
+	again := b.CacheVolume("c2", identity, "my-step", "/cache/path", 7)
+	cleared := b.CacheVolume("c3", identity, "my-step", "/cache/path", 8)
+
+	if first.HostPath.Path != again.HostPath.Path {
+		t.Fatalf("the same row must keep its directory: %q != %q", first.HostPath.Path, again.HostPath.Path)
+	}
+	if cleared.HostPath.Path == first.HostPath.Path {
+		t.Fatalf("a new row must name a new directory, both are %q", first.HostPath.Path)
+	}
+	if first.HostPath.Path == rowless.HostPath.Path {
+		t.Fatalf("a row must change the rowless key %q", rowless.HostPath.Path)
+	}
+	for _, vol := range []corev1.Volume{first, cleared} {
+		if !strings.HasPrefix(vol.HostPath.Path, "/artifact-store/caches/job-42-my-step-") {
+			t.Errorf("expected the job and step prefix, got %q", vol.HostPath.Path)
+		}
 	}
 }
 
@@ -120,9 +148,9 @@ func TestDaemonSetBackend_CacheVolume_UsesRunIdentityInsteadOfEphemeralIDs(t *te
 	b := testBackend(nil)
 	shared := atc.TaskCacheIdentity{TeamID: 17, TemplatePipelineID: 23, RunJobName: "deploy-staging"}
 
-	first := b.CacheVolume("cache-0", shared, "build.assets", "/work/cache")
-	second := b.CacheVolume("cache-1", shared, "build.assets", "/work/cache")
-	differentJob := b.CacheVolume("cache-2", atc.TaskCacheIdentity{TeamID: 17, TemplatePipelineID: 23, RunJobName: "deploy-production"}, "build.assets", "/work/cache")
+	first := b.CacheVolume("cache-0", shared, "build.assets", "/work/cache", 0)
+	second := b.CacheVolume("cache-1", shared, "build.assets", "/work/cache", 0)
+	differentJob := b.CacheVolume("cache-2", atc.TaskCacheIdentity{TeamID: 17, TemplatePipelineID: 23, RunJobName: "deploy-production"}, "build.assets", "/work/cache", 0)
 
 	if first.HostPath.Path != "/artifact-store/caches/run-17-23-build-assets-34a6ec221a61" {
 		t.Fatalf("expected exact run cache key, got %q", first.HostPath.Path)

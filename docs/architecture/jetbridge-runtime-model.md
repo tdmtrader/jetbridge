@@ -88,7 +88,10 @@ resource cache ──register──▶ content key alias ──probe──▶ lo
 
 A task cache lives on the node and survives the pod only when the step
 carries a complete identity: a job, or a template plus run job name plus
-team. Exactly one of those; anything else is per-pod.
+team. Exactly one of those; anything else is per-pod. Its node directory is
+also keyed on the task cache's `task_caches` row, which the worker finds or
+makes for each container, so clearing the task cache (deleting the row)
+starts the next build empty on every node without reaching any.
 
 ## Exact execution
 
