@@ -143,6 +143,16 @@ metadata:
     argocd.argoproj.io/sync-wave: "-1"
 spec:
   backoffLimit: 2
+  {{- /*
+  A Job whose pod never starts never fails: an ImagePullBackOff once held the
+  Argo sync waiting on this hook for four days, applying nothing. The deadline
+  is Job-level, so it covers a pod that never starts, and it spans all three
+  attempts. The command reads one ConfigMap and gets or creates a handful of
+  Secrets -- seconds of work. Ten minutes is a slow pull of the chart's image
+  plus a slow API server, with room for the retries. Failed, the sync fails
+  visibly, and BeforeHookCreation replaces the Job on the next one.
+  */}}
+  activeDeadlineSeconds: 600
   template:
     metadata:
       labels:

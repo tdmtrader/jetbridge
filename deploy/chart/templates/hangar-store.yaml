@@ -132,6 +132,13 @@ metadata:
     helm.sh/resource-policy: keep
 spec:
   backoffLimit: 0
+  {{- /*
+  The same bound as the bootstrap Job: a pod that never starts (a missing
+  image, an unbindable volume) fails the Job instead of leaving it active for
+  good. Initializing creates an empty store's index on the volume -- seconds;
+  ten minutes covers a slow image pull and a slow volume provision.
+  */}}
+  activeDeadlineSeconds: 600
   template:
     spec:
       restartPolicy: Never
