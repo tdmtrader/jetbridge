@@ -577,9 +577,6 @@ func (p *execProcess) Wait(ctx context.Context) (result runtime.ProcessResult, r
 				return runtime.ProcessResult{}, fmt.Errorf("uploading artifacts: %w", uploadErr)
 			}
 
-			if p.container != nil {
-				p.container.SetProperty(exitStatusPropertyName, strconv.Itoa(exitCode))
-			}
 			p.recordExitStatus(ctx, logger, exitCode)
 			span.SetAttributes(attribute.String("exit-code", strconv.Itoa(exitCode)))
 			return runtime.ProcessResult{ExitStatus: exitCode}, nil
@@ -657,9 +654,6 @@ func (p *execProcess) Wait(ctx context.Context) (result runtime.ProcessResult, r
 		return runtime.ProcessResult{}, fmt.Errorf("uploading artifacts: %w", err)
 	}
 
-	if p.container != nil {
-		p.container.SetProperty(exitStatusPropertyName, "0")
-	}
 	p.recordExitStatus(ctx, logger, 0)
 	span.SetAttributes(attribute.String("exit-code", "0"))
 	return runtime.ProcessResult{ExitStatus: 0}, nil

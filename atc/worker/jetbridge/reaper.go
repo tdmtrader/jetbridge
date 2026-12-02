@@ -17,6 +17,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
 )
 
@@ -56,6 +57,9 @@ type Reaper struct {
 	// (collectStepEnvSecrets).
 	stepEnvSecretsMu   sync.Mutex
 	stepEnvSecretsSeen map[string]seenStepPod
+	// finishFailuresNoted is each retained Pod whose owed end has already
+	// failed once and been logged (finishOwedPausePods). Passes do not overlap.
+	finishFailuresNoted map[types.UID]bool
 }
 
 // seenStepPod is what the reaper last saw of a handle's pod.
@@ -153,7 +157,9 @@ func (r *Reaper) Run(ctx context.Context) error {
 		}
 	}
 	r.releaseCapturedPods(ctx, logger, retained)
-	r.finishOwedPausePods(logger, pods.Items, retained)
+	// Last in the pass, whatever else in it fails: an owed end is retried
+	// only after the database and destroying work is done (finishOwedPausePods).
+	defer r.finishOwedPausePods(ctx, logger, pods.Items, retained)
 	// A retained pod is still present in K8s, so it has to be reported as
 	// active below. Otherwise UpdateContainersMissingSince marks its
 	// container missing and RemoveDestroyingContainers drops the DB row
@@ -655,10 +661,16 @@ func (r *Reaper) releaseCapturedPods(ctx context.Context, logger lager.Logger, r
 // result a restarted web reads from the annotation, whatever the Pod's phase.
 // A web that died between that patch and its exec leaves the Pod running and
 // reserving its requests; this ends it. Only a Pod still Running and not
-// already being deleted is asked. Once the Pod is terminal the mark is
-// ignored -- it stays, and Run reads it as "finished, never replace"
-// (container.go) -- and the Pod is collected with its build as before.
-func (r *Reaper) finishOwedPausePods(logger lager.Logger, pods []corev1.Pod, retained []metav1.ObjectMeta) {
+// already being deleted is asked, and it is read again first: the exec goes
+// only to the same Pod (by UID), still in that state. Once the Pod is terminal
+// the mark is ignored -- it stays, and Run reads it as "finished, never
+// replace" (container.go) -- and the Pod is collected with its build as before.
+//
+// It runs last in the pass, and bounded: at most finishOwedPerPass Pods within
+// finishOwedPassBudget, so Pods on a node that does not answer an exec cannot
+// hold up the rest of the pass or every pass after it. A Pod's first failure
+// is logged; its repeats are Debug.
+func (r *Reaper) finishOwedPausePods(ctx context.Context, logger lager.Logger, pods []corev1.Pod, retained []metav1.ObjectMeta) {
 	if r.executor == nil {
 		return
 	}
@@ -666,16 +678,59 @@ func (r *Reaper) finishOwedPausePods(logger lager.Logger, pods []corev1.Pod, ret
 	for _, podMeta := range retained {
 		retaining[podMeta.Name] = true
 	}
+	ctx, cancel := context.WithTimeout(ctx, finishOwedPassBudget)
+	defer cancel()
+
+	seen := map[types.UID]bool{}
+	asked := 0
 	for i := range pods {
 		pod := &pods[i]
-		if !retaining[pod.Name] || pod.DeletionTimestamp != nil || pod.Status.Phase != corev1.PodRunning {
+		if !retaining[pod.Name] || !owedAndRunning(pod) {
 			continue
 		}
-		if _, owed := pod.Annotations[pauseFinishOwedAnnotationKey]; !owed {
+		seen[pod.UID] = true
+		if asked == finishOwedPerPass || ctx.Err() != nil {
+			logger.Debug("owed-pause-pod-finish-deferred", lager.Data{"pod": pod.Name})
 			continue
 		}
-		finishPausePod(logger, r.executor, r.cfg.Namespace, pod.Name)
+		asked++
+		current, err := r.clientset.CoreV1().Pods(r.cfg.Namespace).Get(ctx, pod.Name, metav1.GetOptions{})
+		if err != nil || current.UID != pod.UID || !owedAndRunning(current) {
+			continue
+		}
+		if err := finishPausePod(ctx, r.executor, r.cfg.Namespace, pod.Name); err != nil {
+			data := lager.Data{"pod": pod.Name, "error": err.Error()}
+			if r.finishFailuresNoted[pod.UID] {
+				logger.Debug("failed-to-finish-owed-pause-pod", data)
+			} else {
+				logger.Info("failed-to-finish-owed-pause-pod", data)
+			}
+			if r.finishFailuresNoted == nil {
+				r.finishFailuresNoted = map[types.UID]bool{}
+			}
+			r.finishFailuresNoted[pod.UID] = true
+			continue
+		}
+		logger.Info("finished-owed-pause-pod", lager.Data{"pod": pod.Name})
 	}
+	for uid := range r.finishFailuresNoted {
+		if !seen[uid] {
+			delete(r.finishFailuresNoted, uid)
+		}
+	}
+}
+
+// The reaper's bound on retrying owed pause pod ends in one pass.
+const (
+	finishOwedPerPass    = 10
+	finishOwedPassBudget = 30 * time.Second
+)
+
+// owedAndRunning is a Pod whose pause container is owed its end and still
+// runs: Running, not being deleted, carrying the owed mark.
+func owedAndRunning(pod *corev1.Pod) bool {
+	_, owed := pod.Annotations[pauseFinishOwedAnnotationKey]
+	return owed && pod.DeletionTimestamp == nil && pod.Status.Phase == corev1.PodRunning
 }
 
 // splitCompletedPods divides pods carrying the exit-status annotation into
