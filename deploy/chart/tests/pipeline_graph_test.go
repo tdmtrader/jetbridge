@@ -657,6 +657,65 @@ func TestTheBehavioralTierWaitsForTheGeneratedPodContract(t *testing.T) {
 	}
 }
 
+// TestPinImageIsASideBranchOfVerifyUpgrade holds the job that moves
+// home-infra's Argo CD image pin. Nothing used to move it; it went stale, the
+// registry dropped the pinned image, and an Argo sync hung for four days. The
+// pin moves only after verify-upgrade proved the image running, and no job
+// waits on it, so a failed pin reddens only itself. The pin tasks authenticate
+// through a credential helper: a token in a URL is one trace away from the
+// build log, and none of them may force-push another repo's main.
+func TestPinImageIsASideBranchOfVerifyUpgrade(t *testing.T) {
+	pipeline := loadPipeline(t, filepath.Join(repoRoot(t), "deploy", "concourse-pipeline.yml"))
+
+	tokenInURL := regexp.MustCompile(`x-access-token:|\$\{?[A-Za-z_][A-Za-z0-9_]*\}?@github\.com`)
+	forcePush := regexp.MustCompile(`git\s+push\b[^\n]*(\s--force\b|\s--force-with-lease\b|\s-f\b|\s\+)`)
+	pinTasks := map[string]bool{"pin-home-infra": false, "pin-release-image": false}
+
+	var gets int
+	for _, job := range pipeline.Jobs {
+		for _, step := range flattenPlan(job.Plan) {
+			for _, upstream := range step.Passed {
+				if upstream == "pin-image" {
+					t.Errorf("job %q gets %s passed [pin-image]; the pin is a side branch nothing may wait on",
+						job.Name, step.Get)
+				}
+			}
+			if job.Name == "pin-image" && step.Get != "" {
+				gets++
+				if len(step.Passed) != 1 || step.Passed[0] != "verify-upgrade" {
+					t.Errorf("pin-image gets %s passed %v, want [verify-upgrade]", step.Get, step.Passed)
+				}
+			}
+			if _, wanted := pinTasks[step.Task]; !wanted {
+				continue
+			}
+			pinTasks[step.Task] = true
+			script := stripShellComments(strings.Join(step.Config.Run.Args, "\n"))
+			if loc := tokenInURL.FindString(script); loc != "" {
+				t.Errorf("task %q puts a credential in a URL (%q); use the credential helper", step.Task, loc)
+			}
+			if loc := forcePush.FindString(script); loc != "" {
+				t.Errorf("task %q force-pushes (%q)", step.Task, loc)
+			}
+			if strings.Contains(script, "kubectl") {
+				t.Errorf("task %q runs kubectl; pinning needs no cluster access", step.Task)
+			}
+			if !strings.Contains(script, "hack/pin-concourse-image.sh") {
+				t.Errorf("task %q never runs hack/pin-concourse-image.sh", step.Task)
+			}
+		}
+	}
+
+	if gets == 0 {
+		t.Fatal("job pin-image has no get steps; this check would pass vacuously")
+	}
+	for task, found := range pinTasks {
+		if !found {
+			t.Errorf("task %q was not found in concourse-pipeline.yml; this check would pass vacuously", task)
+		}
+	}
+}
+
 type pipelineDoc struct {
 	Template bool `json:"template"`
 	Jobs     []struct {

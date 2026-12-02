@@ -28,6 +28,9 @@
 # Until 2026-10-04 every job shared one `pipeline` group; with a second node
 # that left most of the cluster idle.
 #
+# pin-image moves home-infra's Argo CD image.tag pin to the image verify-upgrade
+# proved running (release pins ${VERSION}); a side branch nothing is gated on.
+#
 # The Go-compiling tasks carry `container_requests: {cpu: 6000}` (millicores).
 # They average 3.5-5 busy cores and burst to the whole node. 6000m is about
 # their average, and fits theborg (12 cores, ~8.8 unrequested) one at a time,
@@ -984,6 +987,78 @@ jobs:
           echo "  Last seen: ${RUNNING}"
           exit 1
 
+- name: pin-image
+  serial: true
+  serial_groups: [deploy]
+  plan:
+  # self-upgrade moves the live deployment with `kubectl set image`, but the
+  # Argo CD Application in home-infra (apps/concourse.yaml) pins image.tag, and
+  # nothing moved that pin. It went stale; once the registry dropped the pinned
+  # image, an Argo sync hung for four days. This job moves the pin to the image
+  # verify-upgrade just proved is running.
+  #
+  # A side branch: no job lists pin-image in `passed:`, so a red pin reddens
+  # only itself. No kubectl, so it needs no service-account grant.
+  - get: repo
+    trigger: true
+    # Full history: the ordering guard below asks whether the pinned commit
+    # is an ancestor of this one, which a shallow clone cannot answer -- and
+    # `git rev-parse --short` abbreviates against the object count, so only
+    # the same depth as self-upgrade's get yields the same SHORT_SHA.
+    params: {depth: 0}
+    passed: [verify-upgrade]
+  - task: pin-home-infra
+    timeout: 5m
+    attempts: 2
+    config:
+      platform: linux
+      rootfs_uri: docker:///registry.home/concourse-test-runner:v12
+      inputs:
+      - name: repo
+      params:
+        GITHUB_TOKEN: ((github-token))
+      run:
+        path: sh
+        args:
+        - -exc
+        - |
+          cd repo
+          # TAG is derived exactly as self-upgrade derives its IMAGE tag; keep
+          # the two visibly identical, or this pins an image that was never
+          # deployed.
+          VERSION=$(tr -d '[:space:]' < VERSION)
+          echo "${VERSION}" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || {
+            echo "FATAL: VERSION must be MAJOR.MINOR.PATCH, got '${VERSION}'" >&2
+            exit 1
+          }
+          SHORT_SHA=$(git rev-parse --short HEAD)
+          TAG="${VERSION}-rc-${SHORT_SHA}"
+          cd ..
+
+          # The token never enters a URL or a command line: the helper is
+          # stored single-quoted and expands $GITHUB_TOKEN from the
+          # environment only when git calls it, so -x traces the literal text.
+          git config --global user.email "ci@concourse.home"
+          git config --global user.name "Concourse CI"
+          git config --global credential.https://github.com.helper \
+            '!f() { set +x; test "$1" = get || return 0; echo username=x-access-token; echo "password=${GITHUB_TOKEN}"; }; f'
+          git clone --depth 1 --branch main https://github.com/tdmtrader/home-infra.git home-infra
+
+          # Never move the pin backward. An older build finishing after a
+          # newer one (a re-run, a retried job) must not repin its image.
+          # A pinned sha this repo cannot resolve proceeds.
+          PIN_SHA=$(grep -Eo '[0-9]+\.[0-9]+\.[0-9]+-rc-[0-9a-f]{7,40}' home-infra/apps/concourse.yaml \
+            | sort -u | sed -n 's/.*-rc-//p')
+          if [ "$(echo "${PIN_SHA}" | grep -c .)" = 1 ] \
+            && git -C repo rev-parse --verify --quiet "${PIN_SHA}^{commit}" >/dev/null \
+            && ! git -C repo merge-base --is-ancestor "${PIN_SHA}" HEAD; then
+            echo "=== Pin is at ${PIN_SHA}, which is not an ancestor of ${SHORT_SHA}: leaving it ==="
+            exit 0
+          fi
+
+          cd home-infra
+          hack/pin-concourse-image.sh "${TAG}"
+
 - name: k8s-live-tests
   serial: true
   serial_groups: [deploy, live-tier]
@@ -1373,3 +1448,30 @@ jobs:
           echo "  Tagged: jb-${VERSION}"
           echo "  GHCR:   ${GHCR}:${VERSION}"
           echo "  Local:  ${IMAGE}"
+  # The release redeployed :${VERSION}; move home-infra's Argo pin to match,
+  # as pin-image does for candidates. No ordering guard: the release IS what
+  # is now running, whatever candidate the pin held.
+  - task: pin-release-image
+    timeout: 5m
+    attempts: 2
+    config:
+      platform: linux
+      rootfs_uri: docker:///registry.home/concourse-test-runner:v12
+      inputs:
+      - name: repo
+      params:
+        GITHUB_TOKEN: ((github-token))
+      run:
+        path: sh
+        args:
+        - -exc
+        - |
+          VERSION=$(tr -d '[:space:]' < repo/VERSION)
+          # The token stays out of URLs and traced lines; see pin-image.
+          git config --global user.email "ci@concourse.home"
+          git config --global user.name "Concourse CI"
+          git config --global credential.https://github.com.helper \
+            '!f() { set +x; test "$1" = get || return 0; echo username=x-access-token; echo "password=${GITHUB_TOKEN}"; }; f'
+          git clone --depth 1 --branch main https://github.com/tdmtrader/home-infra.git home-infra
+          cd home-infra
+          hack/pin-concourse-image.sh "${VERSION}"
