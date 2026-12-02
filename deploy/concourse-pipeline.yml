@@ -28,6 +28,9 @@
 # Until 2026-10-04 every job shared one `pipeline` group; with a second node
 # that left most of the cluster idle.
 #
+# pin-image moves home-infra's Argo CD image.tag pin to the image verify-upgrade
+# proved running; a side branch nothing is gated on.
+#
 # The Go-compiling tasks carry `container_requests: {cpu: 6000}` (millicores).
 # They average 3.5-5 busy cores and burst to the whole node. 6000m is about
 # their average, and fits theborg (12 cores, ~8.8 unrequested) one at a time,
@@ -982,6 +985,176 @@ jobs:
           echo ""
           echo "=== FAILED: API did not report ${VERSION} within 5 minutes ==="
           echo "  Last seen: ${RUNNING}"
+          exit 1
+
+- name: pin-image
+  serial: true
+  serial_groups: [deploy]
+  plan:
+  # self-upgrade moves the live deployment with `kubectl set image`, but the
+  # Argo CD Application in home-infra (apps/concourse.yaml) pins image.tag, and
+  # nothing moved that pin. It went stale; once the registry dropped the pinned
+  # image, an Argo sync hung for four days. This job moves the pin to the image
+  # verify-upgrade just proved is running.
+  #
+  # A side branch: no job lists pin-image in `passed:`, so a red pin reddens
+  # only itself. No kubectl, so it needs no service-account grant.
+  #
+  # Only this job writes the pin, and only an `-rc-<sha>` tag; release does
+  # not pin ${VERSION}. release gets `passed: [k8s-live-tests]`, which gets
+  # `passed: [verify-upgrade]`, so every released commit passed
+  # verify-upgrade and so triggered this job for its own rc tag (or a later
+  # commit's, if several queued). That rc image is the same build release
+  # retags, the pin feeds only the chart's hook Jobs and freshly created
+  # workloads, and the registry GC spares any tag an Application
+  # references. A release pin would add a second writer whose bare tag hid
+  # the sha the ordering guard below needs, and whose failure after the
+  # release's tag guard could never be retried. What does NOT hold: release
+  # does not require this job to have succeeded -- a red pin-image leaves
+  # the pin on whatever it held before.
+  - get: repo
+    trigger: true
+    # Full history: the ordering guard below asks whether the pinned commit
+    # is an ancestor of this one, which a shallow clone cannot answer -- and
+    # `git rev-parse --short` abbreviates against the object count, so only
+    # the same depth as self-upgrade's get yields the same SHORT_SHA. Tags
+    # let the guard resolve a hand-set bare X.Y.Z pin through jb-X.Y.Z.
+    params: {depth: 0, fetch_tags: true}
+    passed: [verify-upgrade]
+  - task: pin-home-infra
+    timeout: 5m
+    attempts: 2
+    config:
+      platform: linux
+      rootfs_uri: docker:///registry.home/concourse-test-runner:v12
+      inputs:
+      - name: repo
+      params:
+        GITHUB_TOKEN: ((github-token))
+      run:
+        path: sh
+        args:
+        - -exc
+        - |
+          cd repo
+          # TAG is derived exactly as self-upgrade derives its IMAGE tag; keep
+          # the two visibly identical, or this pins an image that was never
+          # deployed.
+          VERSION=$(tr -d '[:space:]' < VERSION)
+          echo "${VERSION}" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || {
+            echo "FATAL: VERSION must be MAJOR.MINOR.PATCH, got '${VERSION}'" >&2
+            exit 1
+          }
+          # Computed before the guard's fetch below: the abbreviation length
+          # grows with the object count, so only the get's own objects give
+          # the SHORT_SHA self-upgrade deployed.
+          SHORT_SHA=$(git rev-parse --short HEAD)
+          TAG="${VERSION}-rc-${SHORT_SHA}"
+          cd ..
+
+          # The token never enters a URL or a command line: the helper is
+          # stored single-quoted and expands $GITHUB_TOKEN from the
+          # environment only when git calls it, so -x traces the literal text.
+          git config --global credential.https://github.com.helper \
+            '!f() { set +x; test "$1" = get || return 0; echo username=x-access-token; echo "password=${GITHUB_TOKEN}"; }; f'
+          git clone --depth 1 --branch main https://github.com/tdmtrader/home-infra.git home-infra
+          # home-infra's existing bot identity, author and committer both.
+          git -C home-infra config user.name "Concourse GitOps"
+          git -C home-infra config user.email "concourse-gitops@tdmtrader.local"
+          PIN_FILE=apps/concourse.yaml
+
+          # The pin is the one line of exactly this shape: ten spaces, `tag: `,
+          # the bare value. Zero or several such lines fail the job: the edit
+          # below rewrites one line by number and never guesses which.
+          read_pin() {
+            PIN_LINES=$(grep -nE '^          tag: [A-Za-z0-9._-]+$' "home-infra/${PIN_FILE}" || true)
+            PIN_COUNT=$(echo "${PIN_LINES}" | grep -c . || true)
+            if [ "${PIN_COUNT}" != 1 ]; then
+              echo "FATAL: ${PIN_COUNT} pin lines in ${PIN_FILE}, want exactly 1; not guessing" >&2
+              exit 1
+            fi
+            PIN_LINE="${PIN_LINES%%:*}"
+            PIN="${PIN_LINES#*:          tag: }"
+          }
+
+          # Never move the pin backward. An older build finishing after a
+          # newer one (a re-run, a retried job) must not repin its image.
+          # This job's `X.Y.Z-rc-<sha>` resolves by sha; a bare X.Y.Z (set by
+          # hand) through tag jb-X.Y.Z.
+          #
+          # A recognized pin missing from `repo` is not unknown: a re-run of
+          # an older build reuses that build's cached get, which predates the
+          # newer commit that moved the pin. So fetch core and tags from the
+          # get's origin (HEAD and the work tree stay put; a failed fetch
+          # fails the task) and resolve again. A recognized pin that still
+          # resolves to nothing fails closed: the job goes red and the pin
+          # stays. Only an unrecognized value (`latest`) is replaced
+          # unguarded.
+          guard() {
+            PIN_COMMIT=""
+            PIN_REF=""
+            if echo "${PIN}" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+-rc-[0-9a-f]{7,40}$'; then
+              PIN_REF="${PIN##*-rc-}"
+            elif echo "${PIN}" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+              PIN_REF="refs/tags/jb-${PIN}"
+            fi
+            if [ -z "${PIN_REF}" ]; then
+              echo "=== Current pin '${PIN}' is not a version this job pins: replacing it with ${TAG} ==="
+            else
+              PIN_COMMIT=$(git -C repo rev-parse --verify --quiet "${PIN_REF}^{commit}" || true)
+              if [ -z "${PIN_COMMIT}" ]; then
+                echo "=== Pin ${PIN} is not in this build's repo input: fetching core and tags ==="
+                git -C repo fetch --quiet --tags origin core
+                PIN_COMMIT=$(git -C repo rev-parse --verify --quiet "${PIN_REF}^{commit}" || true)
+              fi
+              if [ -z "${PIN_COMMIT}" ]; then
+                echo "FATAL: pin ${PIN} resolves to no commit even after fetching core; leaving it for a human" >&2
+                exit 1
+              fi
+            fi
+            if [ -n "${PIN_COMMIT}" ] && ! git -C repo merge-base --is-ancestor "${PIN_COMMIT}" HEAD; then
+              echo "=== Pin ${PIN} is at ${PIN_COMMIT}, not an ancestor of ${SHORT_SHA}: leaving it ==="
+              exit 0
+            fi
+          }
+
+          # The pin edit, inline. home-infra also carries
+          # hack/pin-concourse-image.sh, the same steps for a human to run;
+          # this job does not call it, so a review of this repository sees
+          # everything the job does to home-infra.
+          #
+          # A rejected push means someone else moved main, possibly the pin
+          # itself. Rather than rebase our edit onto theirs (which would
+          # conflict on the pin line, or hide their value from the guard),
+          # drop our unpushed commit, `pull --rebase` (now a fast-forward:
+          # our clone's tip is the parent of theirs, so --depth 1 suffices),
+          # and go round again: re-read the pin, re-run the guard, re-edit.
+          # Three pushes in all; never forced.
+          for attempt in 1 2 3; do
+            read_pin
+            guard
+            if [ "${PIN}" = "${TAG}" ]; then
+              echo "=== already pinned: ${TAG} ==="
+              exit 0
+            fi
+            sed "${PIN_LINE}s/^.*\$/          tag: ${TAG}/" "home-infra/${PIN_FILE}" > "home-infra/${PIN_FILE}.tmp"
+            mv "home-infra/${PIN_FILE}.tmp" "home-infra/${PIN_FILE}"
+            git -C home-infra add -- "${PIN_FILE}"
+            git -C home-infra commit -q -m "concourse: pin image tag ${TAG}" -- "${PIN_FILE}"
+            if git -C home-infra push origin HEAD:main; then
+              echo "=== Pinned ${TAG} (was ${PIN}) ==="
+              exit 0
+            fi
+            echo "=== Push ${attempt} of 3 rejected ==="
+            [ "${attempt}" = 3 ] && break
+            git -C home-infra reset -q --hard HEAD~1
+            if ! git -C home-infra pull --rebase origin main; then
+              git -C home-infra rebase --abort || true
+              echo "FATAL: could not rebase onto home-infra main" >&2
+              exit 1
+            fi
+          done
+          echo "FATAL: three pushes to home-infra main rejected; the pin is unchanged" >&2
           exit 1
 
 - name: k8s-live-tests
