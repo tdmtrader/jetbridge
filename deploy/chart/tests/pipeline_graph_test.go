@@ -657,6 +657,334 @@ func TestTheBehavioralTierWaitsForTheGeneratedPodContract(t *testing.T) {
 	}
 }
 
+// TestPinImageIsASideBranchOfVerifyUpgrade holds the job that moves
+// home-infra's Argo CD image pin. Nothing used to move it; it went stale, the
+// registry dropped the pinned image, and an Argo sync hung for four days. The
+// pin moves only after verify-upgrade proved the image running, and no job
+// waits on it, so a failed pin reddens only itself. pin-image is the pin's
+// only writer -- release does not pin its bare ${VERSION}, which would hide
+// the sha the ordering guard needs. The task authenticates through a
+// credential helper: a token in a URL is one trace away from the build log.
+// It commits one file, pushes a bounded number of times, and never forces
+// another repo's main.
+func TestPinImageIsASideBranchOfVerifyUpgrade(t *testing.T) {
+	pipeline := loadPipeline(t, filepath.Join(repoRoot(t), "deploy", "concourse-pipeline.yml"))
+
+	const pinJob, pinTask, homeInfra = "pin-image", "pin-home-infra", "tdmtrader/home-infra"
+	tokenInURL := regexp.MustCompile(`x-access-token:|\$\{?[A-Za-z_][A-Za-z0-9_]*\}?@github\.com`)
+	forcePush := regexp.MustCompile(`git\s+(-C\s+\S+\s+)?push\b[^\n]*(\s--force\b|\s--force-with-lease\b|\s-f\b|\s\+)`)
+	gitAdd := regexp.MustCompile(`git\s+(-C\s+\S+\s+)?add\b[^\n]*`)
+	gitCommit := regexp.MustCompile(`git\s+(-C\s+\S+\s+)?commit\b[^\n]*`)
+
+	var gets int
+	var found, releaseFound bool
+	for _, job := range pipeline.Jobs {
+		releaseFound = releaseFound || job.Name == "release"
+		for _, step := range flattenPlan(job.Plan) {
+			for _, upstream := range step.Passed {
+				if upstream == pinJob {
+					t.Errorf("job %q gets %s passed [pin-image]; the pin is a side branch nothing may wait on",
+						job.Name, step.Get)
+				}
+			}
+			if job.Name == pinJob && step.Get != "" {
+				gets++
+				if len(step.Passed) != 1 || step.Passed[0] != "verify-upgrade" {
+					t.Errorf("pin-image gets %s passed %v, want [verify-upgrade]", step.Get, step.Passed)
+				}
+			}
+			if step.Task == "" {
+				continue
+			}
+			script := stripShellComments(strings.Join(step.Config.Run.Args, "\n"))
+			if job.Name != pinJob || step.Task != pinTask {
+				if strings.Contains(script, homeInfra) {
+					t.Errorf("job %q, task %q touches %s; pin-image's %s is the only task that pushes there",
+						job.Name, step.Task, homeInfra, pinTask)
+				}
+				continue
+			}
+			found = true
+			// The ordering guard: a re-run of an older build reuses its cached
+			// get, which lacks the newer commit that moved the pin. The guard
+			// must compute SHORT_SHA from the get's own objects, fetch before
+			// deciding a recognized pin is unknown, resolve again, and fail
+			// closed -- never fall through to the edit -- if it still cannot.
+			shortSHA := strings.Index(script, "SHORT_SHA=$(git rev-parse --short HEAD)")
+			fetch := strings.Index(script, "git -C repo fetch --quiet --tags origin core")
+			ancestry := strings.Index(script, "merge-base --is-ancestor")
+			switch {
+			case shortSHA < 0 || fetch < 0 || ancestry < 0:
+				t.Errorf("task %q lacks the guard's SHORT_SHA, fetch or ancestry check (at %d, %d, %d)",
+					step.Task, shortSHA, fetch, ancestry)
+			case !(shortSHA < fetch && fetch < ancestry):
+				t.Errorf("task %q must compute SHORT_SHA before its fetch and fetch before its ancestry check", step.Task)
+			default:
+				afterFetch := script[fetch:ancestry]
+				if !regexp.MustCompile(`rev-parse --verify --quiet "\$\{PIN_REF\}\^\{commit\}"`).MatchString(afterFetch) {
+					t.Errorf("task %q does not resolve the pin again after fetching", step.Task)
+				}
+				if !regexp.MustCompile(`if \[ -z "\$\{PIN_COMMIT\}" \]; then\n[^\n]*\n\s*exit 1\n`).MatchString(afterFetch) {
+					t.Errorf("task %q does not fail closed on a recognized pin that still resolves to nothing", step.Task)
+				}
+				if strings.Contains(afterFetch, "replacing it") {
+					t.Errorf("task %q replaces a recognized pin it could not resolve", step.Task)
+				}
+			}
+
+			// Every attempt re-reads the pin and re-runs the guard before it
+			// edits: a rejected push means someone else moved main.
+			loop := regexp.MustCompile(`(?s)for attempt in 1 2 3; do\n\s*read_pin\n\s*guard\n.*git -C home-infra push origin HEAD:main.*\ndone\n`)
+			if !loop.MatchString(script) {
+				t.Errorf("task %q does not push in a three-attempt loop that re-reads the pin and re-runs the guard first", step.Task)
+			}
+			if strings.Contains(script, "while ") || strings.Contains(script, "until ") {
+				t.Errorf("task %q has an unbounded loop; its pushes must be bounded", step.Task)
+			}
+			if strings.Count(script, "push origin") != 1 {
+				t.Errorf("task %q pushes from %d places, want the one inside the bounded loop",
+					step.Task, strings.Count(script, "push origin"))
+			}
+
+			// One file, and only that file.
+			if !strings.Contains(script, "PIN_FILE=apps/concourse.yaml\n") {
+				t.Errorf("task %q does not name apps/concourse.yaml as its one file", step.Task)
+			}
+			for _, re := range []*regexp.Regexp{gitAdd, gitCommit} {
+				lines := re.FindAllString(script, -1)
+				if len(lines) == 0 {
+					t.Errorf("task %q has no %s", step.Task, re)
+				}
+				for _, line := range lines {
+					if !strings.HasSuffix(strings.TrimSpace(line), `-- "${PIN_FILE}"`) || strings.Contains(line, " -a") {
+						t.Errorf("task %q runs %q; it must add and commit only -- \"${PIN_FILE}\"", step.Task, line)
+					}
+				}
+			}
+
+			if loc := tokenInURL.FindString(script); loc != "" {
+				t.Errorf("task %q puts a credential in a URL (%q); use the credential helper", step.Task, loc)
+			}
+			if loc := forcePush.FindString(script); loc != "" {
+				t.Errorf("task %q force-pushes (%q)", step.Task, loc)
+			}
+			if strings.Contains(script, "kubectl") {
+				t.Errorf("task %q runs kubectl; pinning needs no cluster access", step.Task)
+			}
+		}
+	}
+
+	if gets == 0 {
+		t.Fatal("job pin-image has no get steps; this check would pass vacuously")
+	}
+	if !found {
+		t.Errorf("task %q was not found in job %q; this check would pass vacuously", pinTask, pinJob)
+	}
+	if !releaseFound {
+		t.Error("job release was not found; the check that it does not pin would pass vacuously")
+	}
+}
+
+// TestPinImageScriptAgainstALocalHomeInfra runs pin-image's script as the
+// pipeline carries it against a local bare home-infra (the clone URL is
+// rewritten with url.insteadOf) and a local jetbridge whose `repo` clone
+// predates a newer commit, as a re-run's cached get does. A pre-receive hook
+// rejects pushes, optionally moving main first, to drive the retry loop.
+func TestPinImageScriptAgainstALocalHomeInfra(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skipf("no git on PATH: %v", err)
+	}
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skipf("no sh on PATH: %v", err)
+	}
+
+	var script string
+	for _, job := range loadPipeline(t, filepath.Join(repoRoot(t), "deploy", "concourse-pipeline.yml")).Jobs {
+		for _, step := range flattenPlan(job.Plan) {
+			if job.Name == "pin-image" && step.Task == "pin-home-infra" {
+				args := step.Config.Run.Args
+				if len(args) == 2 && args[0] == "-exc" {
+					script = args[1]
+				}
+			}
+		}
+	}
+	if script == "" {
+		t.Fatal("pin-image's pin-home-infra script (sh -exc) was not found")
+	}
+
+	root := t.TempDir()
+	// No inherited GIT_* (an author override would mask the script's
+	// identity), and a private HOME and global config.
+	var env []string
+	for _, kv := range os.Environ() {
+		if !strings.HasPrefix(kv, "GIT_") && !strings.HasPrefix(kv, "HOME=") {
+			env = append(env, kv)
+		}
+	}
+	env = append(env,
+		"HOME="+filepath.Join(root, "home"),
+		"GIT_CONFIG_GLOBAL="+filepath.Join(root, "gitconfig"),
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GITHUB_TOKEN=not-a-token",
+	)
+
+	git := func(dir string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-c", "user.name=setup", "-c", "user.email=setup@test", "-c", "init.defaultBranch=main"}, args...)...)
+		cmd.Dir, cmd.Env = dir, env
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v in %s: %v\n%s", args, dir, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	write := func(path, body string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pinFile := func(tag string) string {
+		return "spec:\n  source:\n    helm:\n      valuesObject:\n        image:\n          tag: " + tag + "\n"
+	}
+
+	// jetbridge: A0 <- A is what the build's cached get holds; B lands after.
+	jb := filepath.Join(root, "jetbridge")
+	git(root, "init", "-q", "-b", "core", jb)
+	write(filepath.Join(jb, "VERSION"), "0.4.7\n")
+	git(jb, "add", "VERSION")
+	git(jb, "commit", "-q", "-m", "A0")
+	a0 := git(jb, "rev-parse", "--short=9", "HEAD")
+	git(jb, "commit", "-q", "--allow-empty", "-m", "A")
+	cached := filepath.Join(root, "cached-repo")
+	git(root, "clone", "-q", "--single-branch", "--branch", "core", jb, cached)
+	git(jb, "commit", "-q", "--allow-empty", "-m", "B")
+	b := git(jb, "rev-parse", "--short=9", "HEAD")
+	tag := "0.4.7-rc-" + git(cached, "rev-parse", "--short", "HEAD")
+
+	write(filepath.Join(root, "gitconfig"), "")
+
+	type scenario struct {
+		name    string
+		pin     string // apps/concourse.yaml's whole body
+		reject  int    // pushes the hook rejects
+		advance string // body main moves to on the first rejection; "" for none
+		wantOK  bool
+		check   func(t *testing.T, hi, before, out string, pushes int)
+	}
+	mainFile := func(hi string) string { return git(hi, "show", "main:apps/concourse.yaml") }
+	unchanged := func(t *testing.T, hi, before, out string, _ int) {
+		if got := git(hi, "rev-parse", "main"); got != before {
+			t.Errorf("main moved from %s to %s:\n%s", before, got, out)
+		}
+	}
+	scenarios := []scenario{
+		{name: "moves the tag", pin: pinFile("0.4.7-rc-" + a0), wantOK: true,
+			check: func(t *testing.T, hi, before, out string, _ int) {
+				if got := mainFile(hi); got != strings.TrimSpace(pinFile(tag)) {
+					t.Errorf("apps/concourse.yaml on main is\n%s\nwant tag %s", got, tag)
+				}
+				if got := git(hi, "log", "-1", "--format=%an <%ae>|%cn <%ce>|%s", "main"); got !=
+					"Concourse GitOps <concourse-gitops@tdmtrader.local>|Concourse GitOps <concourse-gitops@tdmtrader.local>|concourse: pin image tag "+tag {
+					t.Errorf("pin commit is %q", got)
+				}
+				if got := git(hi, "diff", "--name-only", before, "main"); got != "apps/concourse.yaml" {
+					t.Errorf("pin commit touches %q, want only apps/concourse.yaml", got)
+				}
+				if got := git(hi, "rev-parse", "main~1"); got != before {
+					t.Errorf("pin commit's parent is %s, want %s", got, before)
+				}
+			}},
+		{name: "already pinned is a no-op", pin: pinFile(tag), wantOK: true,
+			check: func(t *testing.T, hi, before, out string, pushes int) {
+				unchanged(t, hi, before, out, pushes)
+				if !strings.Contains(out, "already pinned") || pushes != 0 {
+					t.Errorf("want \"already pinned\" and no push, got %d pushes:\n%s", pushes, out)
+				}
+			}},
+		{name: "newer pin absent from the cached get is left", pin: pinFile("0.4.7-rc-" + b), wantOK: true, check: unchanged},
+		{name: "recognized pin that exists nowhere fails closed", pin: pinFile("0.4.7-rc-deadbeef1"), wantOK: false, check: unchanged},
+		{name: "no pin line fails", pin: "spec:\n  tag: 0.4.6\n", wantOK: false, check: unchanged},
+		{name: "two pin lines fail", pin: pinFile("0.4.6") + "          tag: 0.4.5\n", wantOK: false, check: unchanged},
+		{name: "rejected once while main moves: retries on top", pin: pinFile("0.4.7-rc-" + a0), reject: 1,
+			advance: pinFile("0.4.7-rc-"+a0) + "# someone else's edit\n", wantOK: true,
+			check: func(t *testing.T, hi, before, out string, pushes int) {
+				if !strings.Contains(mainFile(hi), "          tag: "+tag) || !strings.Contains(mainFile(hi), "someone else's edit") {
+					t.Errorf("main lost either the pin or the other edit:\n%s", mainFile(hi))
+				}
+				if git(hi, "rev-parse", "main~1") != git(hi, "rev-parse", "refs/staged/other") || pushes != 2 {
+					t.Errorf("want the pin on top of the other commit after 2 pushes, got %d:\n%s", pushes, out)
+				}
+			}},
+		{name: "rejected once while a newer pin lands: guard leaves it", pin: pinFile("0.4.7-rc-" + a0), reject: 1,
+			advance: pinFile("0.4.7-rc-" + b), wantOK: true,
+			check: func(t *testing.T, hi, before, out string, pushes int) {
+				if got := git(hi, "rev-parse", "main"); got != git(hi, "rev-parse", "refs/staged/other") || pushes != 1 {
+					t.Errorf("want main left at the newer pin after 1 push, got %d:\n%s", pushes, out)
+				}
+			}},
+		{name: "always rejected gives up after three", pin: pinFile("0.4.7-rc-" + a0), reject: 99, wantOK: false,
+			check: func(t *testing.T, hi, before, out string, pushes int) {
+				unchanged(t, hi, before, out, pushes)
+				if pushes != 3 {
+					t.Errorf("want 3 pushes, got %d:\n%s", pushes, out)
+				}
+			}},
+	}
+
+	for i, sc := range scenarios {
+		t.Run(sc.name, func(t *testing.T) {
+			dir := filepath.Join(root, fmt.Sprintf("case-%d", i))
+			seed, hi, work := filepath.Join(dir, "seed"), filepath.Join(dir, "home-infra.git"), filepath.Join(dir, "work")
+			git(root, "init", "-q", "-b", "main", seed)
+			write(filepath.Join(seed, "apps", "concourse.yaml"), sc.pin)
+			git(seed, "add", ".")
+			git(seed, "commit", "-q", "-m", "seed")
+			git(root, "clone", "-q", "--bare", seed, hi)
+			if sc.advance != "" {
+				write(filepath.Join(seed, "apps", "concourse.yaml"), sc.advance)
+				git(seed, "commit", "-q", "-am", "someone else")
+				git(seed, "push", "-q", hi, "HEAD:refs/staged/other")
+			}
+			counter := filepath.Join(dir, "pushes")
+			write(filepath.Join(hi, "hooks", "pre-receive"), fmt.Sprintf(`#!/bin/sh
+n=$(cat %[1]q 2>/dev/null || echo 0); n=$((n+1)); echo $n > %[1]q
+[ "$n" -le %[2]d ] || exit 0
+if [ "$n" = 1 ] && git rev-parse -q --verify refs/staged/other >/dev/null; then
+  env -u GIT_QUARANTINE_PATH -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES \
+    git update-ref refs/heads/main refs/staged/other
+fi
+echo "rejected by test hook" >&2
+exit 1
+`, counter, sc.reject))
+			write(filepath.Join(root, "gitconfig"), fmt.Sprintf("[url \"file://%s\"]\n\tinsteadOf = https://github.com/tdmtrader/home-infra.git\n", hi))
+			git(root, "clone", "-q", cached, filepath.Join(work, "repo"))
+			git(filepath.Join(work, "repo"), "remote", "set-url", "origin", jb)
+			before := git(hi, "rev-parse", "main")
+
+			cmd := exec.Command("sh", "-exc", script)
+			cmd.Dir, cmd.Env = work, env
+			raw, err := cmd.CombinedOutput()
+			out := string(raw)
+			if (err == nil) != sc.wantOK {
+				t.Fatalf("script error = %v, want success %v:\n%s", err, sc.wantOK, out)
+			}
+			if strings.Contains(out, "not-a-token") {
+				t.Errorf("the token reached the build log:\n%s", out)
+			}
+			pushes := 0
+			if b, err := os.ReadFile(counter); err == nil {
+				fmt.Sscanf(strings.TrimSpace(string(b)), "%d", &pushes)
+			}
+			sc.check(t, hi, before, out, pushes)
+		})
+	}
+}
+
 type pipelineDoc struct {
 	Template bool `json:"template"`
 	Jobs     []struct {
