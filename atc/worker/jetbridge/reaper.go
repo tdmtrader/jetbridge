@@ -71,6 +71,13 @@ func (r *Reaper) SetBuildLookup(lookup RunningBuildLookup) {
 	r.buildLookup = lookup
 }
 
+// SetExecutor sets the exec transport the reaper ends a finished Run task's
+// pause container with, when the Wait that owed it did not
+// (finishOwedPausePods). Without it such a Pod runs until its build ends.
+func (r *Reaper) SetExecutor(executor PodExecutor) {
+	r.executor = executor
+}
+
 // NewReaper creates a Reaper that will manage pod lifecycle using the given
 // K8s clientset, config, container repository, and destroyer.
 func NewReaper(
@@ -146,6 +153,7 @@ func (r *Reaper) Run(ctx context.Context) error {
 		}
 	}
 	r.releaseCapturedPods(ctx, logger, retained)
+	r.finishOwedPausePods(logger, pods.Items, retained)
 	// A retained pod is still present in K8s, so it has to be reported as
 	// active below. Otherwise UpdateContainersMissingSince marks its
 	// container missing and RemoveDestroyingContainers drops the DB row
@@ -635,6 +643,38 @@ func (r *Reaper) releaseCapturedPods(ctx context.Context, logger lager.Logger, r
 		if err != nil && !apierrors.IsNotFound(err) {
 			logger.Error("failed-to-release-captured-pod", err, lager.Data{"pod": podMeta.Name})
 		}
+	}
+}
+
+// finishOwedPausePods retries the end Wait owes a finished Run task's pause
+// container (pause_pod_finish.go: recordExitStatus), for Pods the sweep is
+// retaining because their build is still running.
+//
+// The owed mark is written in the same patch as the exit status, after the
+// node acknowledged the outcome, so a Pod carrying it is a finished step whose
+// result a restarted web reads from the annotation, whatever the Pod's phase.
+// A web that died between that patch and its exec leaves the Pod running and
+// reserving its requests; this ends it. Only a Pod still Running and not
+// already being deleted is asked. Once the Pod is terminal the mark is
+// ignored -- it stays, and Run reads it as "finished, never replace"
+// (container.go) -- and the Pod is collected with its build as before.
+func (r *Reaper) finishOwedPausePods(logger lager.Logger, pods []corev1.Pod, retained []metav1.ObjectMeta) {
+	if r.executor == nil {
+		return
+	}
+	retaining := make(map[string]bool, len(retained))
+	for _, podMeta := range retained {
+		retaining[podMeta.Name] = true
+	}
+	for i := range pods {
+		pod := &pods[i]
+		if !retaining[pod.Name] || pod.DeletionTimestamp != nil || pod.Status.Phase != corev1.PodRunning {
+			continue
+		}
+		if _, owed := pod.Annotations[pauseFinishOwedAnnotationKey]; !owed {
+			continue
+		}
+		finishPausePod(logger, r.executor, r.cfg.Namespace, pod.Name)
 	}
 }
 
