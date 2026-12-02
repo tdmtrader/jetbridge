@@ -20,7 +20,7 @@ Feature: Run cancellation converges on a real kubelet
   Scenario Outline: An active command converges to an exact acknowledgement
     Given a Run on a disposable kubelet
     When cancellation interrupts a running "<command>" command on the kubelet
-    Then the command stops with an exact acknowledgement and keeps its Pod
+    Then the command stops with an exact acknowledgement and its Pod object stays
 
     Examples:
       | command        |

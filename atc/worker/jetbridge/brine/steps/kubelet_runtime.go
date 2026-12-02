@@ -18,6 +18,7 @@ import (
 	"github.com/concourse/concourse/hangar/output"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/clientcmd"
 )
@@ -200,7 +201,44 @@ func kubeletActiveCancellation(ctx context.Context, in RunOutputRuntime, executo
 	if err != nil || current.UID != pod.UID || current.DeletionTimestamp != nil {
 		return fmt.Errorf("cancellation destroyed the original Pod/source: %v", err)
 	}
+	// A Wait that saw the node acknowledge the outcome marks the Pod's end
+	// owed with its exit status and ends its pause container (ADR-0014):
+	// then the Pod object stays, Succeeded, and no container is left to
+	// probe -- its end is the end of every process the command started.
+	// Otherwise the Pod still runs, and the probe says the command ran once
+	// and left no live descendant.
+	if _, owed := current.Annotations["concourse.ci/pause-finish-owed"]; owed {
+		return kubeletFinishedPod(ctx, in, name, pod.UID)
+	}
 	return kubeletProbe(ctx, executor, in.Config.Namespace, name, `test "$(cat /tmp/run-started)" = x; P=$(cat /tmp/run-child); test ! -f /proc/$P/stat || awk '$3 != "Z" { exit 1 }' /proc/$P/stat`)
+}
+
+// kubeletFinishedPod waits for a Pod whose end was owed to be Succeeded: the
+// same Pod, not deleted, its exit status on it, main terminated once and never
+// restarted.
+func kubeletFinishedPod(ctx context.Context, in RunOutputRuntime, name string, uid types.UID) error {
+	for {
+		pod, err := in.Client.CoreV1().Pods(in.Config.Namespace).Get(ctx, name, metav1.GetOptions{})
+		if err != nil || pod.UID != uid || pod.DeletionTimestamp != nil {
+			return fmt.Errorf("the finished step's Pod object did not stay: %v", err)
+		}
+		if pod.Status.Phase == corev1.PodSucceeded {
+			if pod.Annotations["concourse.ci/exit-status"] == "" {
+				return fmt.Errorf("the finished step's Pod is Succeeded without its exit status")
+			}
+			for _, status := range pod.Status.ContainerStatuses {
+				if status.Name == "main" && status.State.Terminated != nil && status.RestartCount == 0 {
+					return nil
+				}
+			}
+			return fmt.Errorf("the finished step's main container did not terminate once: %+v", pod.Status.ContainerStatuses)
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("the finished step's Pod never became Succeeded (phase %s): %w", pod.Status.Phase, ctx.Err())
+		case <-time.After(250 * time.Millisecond):
+		}
+	}
 }
 
 func kubeletProbe(ctx context.Context, executor jetbridge.PodExecutor, namespace, name, script string) error {
