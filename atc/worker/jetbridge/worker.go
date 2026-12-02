@@ -459,10 +459,10 @@ func (w *Worker) FindDaemonResourceCache(ctx context.Context, cache db.ResourceC
 // reference can fetch directly from the DaemonSet even after the producer pod
 // has been reaped.
 //
-// When no DaemonSet backend is configured (legacy exec-only mode), the volume
-// is returned unchanged — callers will still see the producer-pod coupling.
-// Phase 4 of the "route artifact reads through DaemonSet" track makes a
-// configured DaemonSet backend a hard requirement so the fallback goes away.
+// A worker with no storage backend returns the volume unchanged. Only a test's
+// worker has none: validateK8sRuntime (atc/atccmd/run_flags.go) refuses a web
+// whose K8s runtime has no artifact daemon host path, and NewWorker builds a
+// backend whenever it is given one.
 func (w *Worker) ArtifactFromVolume(vol runtime.Volume) runtime.Artifact {
 	if vol == nil {
 		return nil
