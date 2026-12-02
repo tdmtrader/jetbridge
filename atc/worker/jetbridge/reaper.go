@@ -60,6 +60,8 @@ type Reaper struct {
 	// finishFailuresNoted is each retained Pod whose owed end has already
 	// failed once and been logged (finishOwedPausePods). Passes do not overlap.
 	finishFailuresNoted map[types.UID]bool
+	// finishOwedBudget overrides finishOwedPassBudget when set (tests).
+	finishOwedBudget time.Duration
 }
 
 // seenStepPod is what the reaper last saw of a handle's pod.
@@ -678,17 +680,32 @@ func (r *Reaper) finishOwedPausePods(ctx context.Context, logger lager.Logger, p
 	for _, podMeta := range retained {
 		retaining[podMeta.Name] = true
 	}
-	ctx, cancel := context.WithTimeout(ctx, finishOwedPassBudget)
+	budget := r.finishOwedBudget
+	if budget == 0 {
+		budget = finishOwedPassBudget
+	}
+	ctx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
 
+	// Pods whose end has not failed before go first: a few pods on a node
+	// that does not answer an exec would otherwise spend every pass's budget
+	// on their timeouts, and no other owed pod would ever be asked.
+	var fresh, failed []*corev1.Pod
 	seen := map[types.UID]bool{}
-	asked := 0
 	for i := range pods {
 		pod := &pods[i]
 		if !retaining[pod.Name] || !owedAndRunning(pod) {
 			continue
 		}
 		seen[pod.UID] = true
+		if r.finishFailuresNoted[pod.UID] {
+			failed = append(failed, pod)
+		} else {
+			fresh = append(fresh, pod)
+		}
+	}
+	asked := 0
+	for _, pod := range append(fresh, failed...) {
 		if asked == finishOwedPerPass || ctx.Err() != nil {
 			logger.Debug("owed-pause-pod-finish-deferred", lager.Data{"pod": pod.Name})
 			continue

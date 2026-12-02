@@ -8,6 +8,7 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"time"
 
 	"code.cloudfoundry.org/lager/v3"
 	"code.cloudfoundry.org/lager/v3/lagertest"
@@ -180,4 +181,52 @@ func TestAReaperWithoutAnExecutorLeavesAnOwedPausePodAlone(t *testing.T) {
 	pods := []corev1.Pod{owedPod("owed-running", corev1.PodRunning)}
 	reaper, _ := reaperOver(t, nil, pods...)
 	reaper.finishOwedPausePods(t.Context(), reaper.logger, pods, metas(pods))
+}
+
+// unreachableExecutor hangs every exec into a Pod on a node that does not
+// answer, until its context ends, and records the finishes that land.
+type unreachableExecutor struct {
+	unreachable map[string]bool
+	mu          sync.Mutex
+	ended       []string
+}
+
+func (e *unreachableExecutor) ExecInPod(ctx context.Context, _, podName, _ string, command []string,
+	_ io.Reader, _, _ io.Writer, _ bool, attrs ExecAttrs) error {
+	if !IsPausePodFinish(command, attrs) {
+		return nil
+	}
+	if e.unreachable[podName] {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.ended = append(e.ended, podName)
+	return nil
+}
+
+// Three owed pods on a node that does not answer have failed before; each
+// would spend the pass's budget on its timeout. A pod whose end has not
+// failed is asked first, so it is ended in the same pass.
+func TestTheReaperAsksAnOwedPodThatHasNotFailedBeforeThoseThatHave(t *testing.T) {
+	pods := []corev1.Pod{
+		owedPod("unreachable-1", corev1.PodRunning),
+		owedPod("unreachable-2", corev1.PodRunning),
+		owedPod("unreachable-3", corev1.PodRunning),
+		owedPod("reachable", corev1.PodRunning),
+	}
+	executor := &unreachableExecutor{unreachable: map[string]bool{"unreachable-1": true, "unreachable-2": true, "unreachable-3": true}}
+	reaper, _ := reaperOver(t, nil, pods...)
+	reaper.SetExecutor(executor)
+	reaper.finishOwedBudget = 300 * time.Millisecond
+	reaper.finishFailuresNoted = map[types.UID]bool{pods[0].UID: true, pods[1].UID: true, pods[2].UID: true}
+
+	reaper.finishOwedPausePods(t.Context(), reaper.logger, pods, metas(pods))
+
+	executor.mu.Lock()
+	defer executor.mu.Unlock()
+	if !slices.Equal(executor.ended, []string{"reachable"}) {
+		t.Fatalf("the pass ended %q; the reachable pod was starved by pods that failed before", executor.ended)
+	}
 }
