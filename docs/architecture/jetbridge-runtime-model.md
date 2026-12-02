@@ -50,10 +50,24 @@ claimed atomically (an `O_EXCL` create), so of a delivery and a late second
 one -- or a delivery and the closing of an undelivered start -- exactly one
 owns it and the producer runs at most once. A start that no delivery claimed
 is closed in the Pod as stopped by recovery or cancellation; nothing sends
-the command again. Replacement of a dead pause pod happens at most once, and
-never when:
+the command again.
+
+A finished step reserves nothing
+([ADR-0014](../adr/0014-a-finished-step-reserves-nothing.md)). For a Run's
+task without sidecars or a selected capture, the Wait that saw the node
+acknowledge the outcome writes the exit status and
+`concourse.ci/pause-finish-owed` in one patch and, only if that patch
+succeeded, signals the pause shell, whose trap exits 0: the pod is Succeeded
+and its requests stop counting. The pod object stays until the build ends.
+The reaper signals a retained pod still running with the owed mark. A
+terminal pod carrying both is answered from its exit status, by Attach and by
+Run, and never replaced. A capture-selected task's pod is deleted gracefully
+instead; every other pause pod runs until its build ends.
+
+Replacement of a dead pause pod happens at most once, and never when:
 
 - the command has already started (the step, not the pod phase, decides);
+- the pod is a finished Run task's, carrying its exit status;
 - a capture's held step marker names the pod;
 - the pod's own init container failed (kept for diagnosis);
 - the one replacement was already spent, even by a failed attempt.
@@ -64,7 +78,7 @@ never when:
 step output ──register──▶ artifact key ──mirror──▶ peers
                              │
                              ├── read refreshes age
-                             ├── a pass that sees the step pod alive refreshes age
+                             ├── a pass that sees the step pod object refreshes age
                              └── sweeper deletes after TTL (steps only)
 resource cache ──register──▶ content key alias ──probe──▶ local holder or peer
 ```
@@ -78,9 +92,11 @@ resource cache ──register──▶ content key alias ──probe──▶ lo
   peers. Zero disables it; a negative count means every peer.
 - The sweeper deletes expired step directories and their resource-cache
   aliases. Persisted aliases survive daemon restarts subject to that expiry.
-  A step pod still running on the node keeps its directory: the sweep lists
-  this node's step pods by handle label and restarts the TTL of each live
-  one, and a pass that cannot list them deletes no step directory.
+  A step pod still on the node, running or finished, keeps its directory: the
+  sweep lists this node's step pods by handle label and restarts the TTL of
+  each one present, terminal or not, and a pass that cannot list them deletes
+  no step directory. A finished step's directory therefore keeps its build's
+  protection until the reaper deletes the pod, and then ages by TTL.
 - Cache discovery probes ready local holders; a read can fall back to a peer.
   A cache miss reruns the get. There is no resource-cache object store.
 
