@@ -333,6 +333,18 @@ func (c *Container) Run(ctx context.Context, spec runtime.ProcessSpec, io runtim
 			}
 		}
 
+		// A Run task's pause Pod that was ended because its step finished
+		// (pause_pod_finish.go) carries its exit status beside the owed end.
+		// Attach answers from it; Run is reached as well when Attach's read of
+		// the Pod failed, and must answer the same, not replace a finished
+		// step's Pod with a new one over its step directory.
+		if getErr == nil && !c.lookedUp && finishedPausePod(existingPod) {
+			process, recoverErr := recoverExecProcess(podName, processID, existingPod)
+			if recoverErr == nil {
+				return process, nil
+			}
+		}
+
 		if getErr == nil && (existingPod.Status.Phase == corev1.PodSucceeded || existingPod.Status.Phase == corev1.PodFailed) {
 			// A replacement is a NEW POD UID getting a write-capable mount over
 			// this step's tree, and for a capture-selected step that tree is

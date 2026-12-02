@@ -42,7 +42,11 @@ var commandOrPodSites = map[string]string{
 	"process_outcome_recovery.go:readJournaledOutcome->ExecInPod":  "reads only the retained supervisor or resource-session exit after verifying the original start, Pod UID and node UID; it never invokes the launch script, and rechecks identity before recording the outcome",
 	"process_outcome_recovery.go:followJournaledTask->ExecInPod":   "waits on the original Pod's task journal, after checking its Pod UID and node, only while its start is claimed, no exit is journaled and its runner is alive, replaying its log; it never invokes the launch script and writes nothing, and the outcome is then read by readJournaledOutcome",
 	"process_outcome_recovery.go:readJournaledStdout->ExecInPod":   "reads only a resource session's journaled stdout, bounded, for an outcome the node already holds, after verifying the Pod UID and node UID a signed node fact names; it never invokes the launch script, and rechecks identity before the answer is exposed",
-	"process_interrupt.go:requestResourceStop->ExecInPod":          "runs only the resource cancel script -- a cancellation marker and a kill of the original command's own process group -- against the original signed journal after node/Pod identity and stop admission checks, then closes a start no delivery claimed (O_EXCL, journaling the stopped 130); never relaunches a command or deletes a Pod",
+	"pause_pod_finish.go:finishPausePod->ExecInPod": "sends SIGTERM to the pause shell (PID 1) of a Run task's Pod whose " +
+		"outcome the node acknowledged and whose exit status, with the owed end, is already on the Pod; the trap " +
+		"exits 0. It never names or runs the step's command, creates or deletes no Pod, and a Pod left terminal " +
+		"by it is answered from its exit status, never replaced",
+	"process_interrupt.go:requestResourceStop->ExecInPod": "runs only the resource cancel script -- a cancellation marker and a kill of the original command's own process group -- against the original signed journal after node/Pod identity and stop admission checks, then closes a start no delivery claimed (O_EXCL, journaling the stopped 130); never relaunches a command or deletes a Pod",
 	"container.go:Run->createPausePod": "the pause Pod a step's exec transport attaches to. " +
 		"The terminal-Pod replacement in the same function consults the ledger first " +
 		"(refuseIfCaptureHeld), because deleting a terminal Pod to make a fresh one is a new " +

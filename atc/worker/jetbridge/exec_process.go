@@ -173,7 +173,9 @@ func (p *execProcess) Wait(ctx context.Context) (result runtime.ProcessResult, r
 	defer p.releaseCapturedPod(logger)
 
 	// The pause Pod is normally left behind when Wait returns: the reaper
-	// collects it, and until it does, fly hijack can exec into it.
+	// collects it, and until it does, fly hijack can exec into it. A Run's
+	// finished task ends its pause container once its exit status is on the
+	// Pod and keeps the Pod object (pause_pod_finish.go: recordExitStatus).
 	//
 	// A supervised step whose context has ended is the exception. Its
 	// command was started in a session of its own, so that a web restart
@@ -578,7 +580,7 @@ func (p *execProcess) Wait(ctx context.Context) (result runtime.ProcessResult, r
 			if p.container != nil {
 				p.container.SetProperty(exitStatusPropertyName, strconv.Itoa(exitCode))
 			}
-			p.annotateExitStatus(ctx, exitCode)
+			p.recordExitStatus(ctx, logger, exitCode)
 			span.SetAttributes(attribute.String("exit-code", strconv.Itoa(exitCode)))
 			return runtime.ProcessResult{ExitStatus: exitCode}, nil
 		}
@@ -658,7 +660,7 @@ func (p *execProcess) Wait(ctx context.Context) (result runtime.ProcessResult, r
 	if p.container != nil {
 		p.container.SetProperty(exitStatusPropertyName, "0")
 	}
-	p.annotateExitStatus(ctx, 0)
+	p.recordExitStatus(ctx, logger, 0)
 	span.SetAttributes(attribute.String("exit-code", "0"))
 	return runtime.ProcessResult{ExitStatus: 0}, nil
 }
@@ -837,9 +839,16 @@ func (p *execProcess) uploadOutputsToArtifactStore(ctx context.Context) error {
 
 // annotateExitStatus persists the exit status as a pod annotation so that
 // Attach() can recover the result after a web restart (when in-memory
-// container properties are lost).
-func (p *execProcess) annotateExitStatus(ctx context.Context, exitCode int) {
-	patch := fmt.Sprintf(`{"metadata":{"annotations":{"%s":"%d"}}}`, exitStatusAnnotationKey, exitCode)
+// container properties are lost). finishOwed adds, in the same patch, the
+// mark that the Pod's pause container is owed its end (pause_pod_finish.go).
+// A failed patch is logged and returned: the step's result does not depend on
+// it, but ending the Pod does.
+func (p *execProcess) annotateExitStatus(ctx context.Context, exitCode int, finishOwed bool) error {
+	annotations := fmt.Sprintf(`"%s":"%d"`, exitStatusAnnotationKey, exitCode)
+	if finishOwed {
+		annotations += fmt.Sprintf(`,"%s":"true"`, pauseFinishOwedAnnotationKey)
+	}
+	patch := `{"metadata":{"annotations":{` + annotations + `}}}`
 	_, err := p.clientset.CoreV1().Pods(p.config.Namespace).Patch(
 		ctx, p.podName, types.MergePatchType, []byte(patch), metav1.PatchOptions{},
 	)
@@ -849,7 +858,9 @@ func (p *execProcess) annotateExitStatus(ctx context.Context, exitCode int) {
 			"pod":       p.podName,
 			"exit-code": exitCode,
 		})
+		return err
 	}
+	return nil
 }
 
 func (p *execProcess) SetTTY(_ runtime.TTYSpec) error {
