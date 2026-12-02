@@ -31,11 +31,22 @@ The pause container of a Run's finished task ends; its pod object stays.
   patch that fails leaves the pod running. Run also answers a terminal pod
   carrying the exit status and the owed mark from that status, since it is
   reached when Attach's read of the pod fails.
-- **Owed, then retried.** The same patch writes
-  `concourse.ci/pause-finish-owed`. A web that dies between the patch and the
-  signal leaves a running pod with both, and the reaper's pass sends the
-  signal to each such pod it retains. Once the pod is terminal the mark is
-  ignored.
+- **One patch, owed, then retried.** The same patch writes
+  `concourse.ci/pause-finish-owed`, and it is the only patch that writes the
+  exit status, on a bounded context detached from the step's: there is no
+  state in which a pod says it exited and not that its end is owed. A web that
+  dies between the patch and the signal leaves a running pod with both. At
+  the end of each pass, after its database and destroying work, the reaper
+  reads each such pod it retains again and, if it is the same pod (UID) and
+  still running, sends the signal: at most ten pods within thirty seconds a
+  pass, so pods on a node that does not answer an exec cannot hold up the
+  pass, and a pod that keeps failing is logged once. Once the pod is terminal
+  the mark is ignored.
+- **Never on a host.** `kill -TERM 1` run outside a pod signals that host's
+  PID 1. Every test executor that runs execs as host processes refuses it
+  (`IsPausePodFinish`); brine's local executor writes the Succeeded status a
+  kubelet would instead. A guard test fails for any new executor that does
+  neither nor says why it runs nothing on the host.
 - **No delete.** The pod object, its annotations and the step params Secret
   it owns stay until the build ends and the reaper collects them, as before.
   The artifact daemon's sweeper spares a step directory while its pod object
@@ -69,5 +80,35 @@ selected capture.
 - A process a Run task left running in the background dies when the step
   ends, not when the build does.
 - The reaper holds the web's exec transport.
-- A Run task recovered across a web restart still reserves its requests
-  until its build ends.
+- The sweeper's rule is not limited to Run tasks. Any step pod that is
+  terminal while its object is kept -- a `job` step runtime pod after its
+  Job finished, a capture-selected pod until its delete completes, an
+  evicted pod until it is collected -- now keeps its step directory until the
+  pod object is deleted, at its build's end, instead of ageing from the last
+  pass that saw it running.
+- Web and daemon versions can skew. A new web with an old artifact daemon
+  ends a finished step's pod while the daemon still spares only running
+  pods, so that step's directory ages by the two-hour TTL from the end of the
+  step; a build that reads it later than that loses it. Upgrade the daemon
+  with or before web.
+- Kubernetes' terminated-pod garbage collector
+  (`--terminated-pod-gc-threshold`, 12500 by default) may delete terminal
+  pods before their build ends on a cluster that keeps many. That risk
+  existed for every terminal step pod already; this decision makes more
+  pods terminal while their builds run. A pod so collected takes its exit
+  status with it, and a restarted web then recovers the step from the node's
+  ledger rather than from the annotation.
+
+## Known limits and follow-ups
+
+- A Run task recovered across a web restart (the recovery path writes no
+  exit status) is not ended and reserves its requests until its build ends.
+  Ending it there is a follow-up.
+- Run answers a terminal pod that carries the mark; a pod that carries the
+  mark and is not yet terminal -- the signal sent, the kubelet not done --
+  treated as a running pod. Run is reached only when Attach's read of the pod
+  failed; reached in that instant, the step's recorded start keeps the
+  command from running again, but the pod, once terminal, may be replaced.
+  Closing that race is a follow-up.
+- Ordinary builds, pods with sidecars, and get/put/check wait for the
+  owner's ruling on `fly intercept` into a finished step.
