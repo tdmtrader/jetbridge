@@ -64,11 +64,12 @@ nothing, and is evaluated and logged again on every scan.
 those five with a value of the wrong type, is not resolved natively: lidar and the check
 step run the resource's ordinary check in a container, and an image fetch runs its check
 and get plans. `debug` alone is ignored (`ignorableSourceFields`: it only changes the
-resource's logging). A resource type whose source is not resolved natively is left by
-lidar to the check that a resource using it plans, so a type no resource uses is not
-checked until `fly check-resource-type`; that check runs at the default check interval
-(one pod per interval per such type) unless the type sets `check_every`. The one
-predicate is `imageresolver.ResolvesNatively`; a field the native resolve learns to
+resource's logging). A resource type whose source is not resolved natively, and one
+whose own `type` is not `registry-image` (lidar's `resolvesTypeNatively`, the same
+test it applies to a resource), is left by lidar to the check that a resource using it
+plans, so a type no resource uses is not checked until `fly check-resource-type`; that
+check runs at the default check interval (one pod per interval per such type) unless the
+type sets `check_every`. The one predicate is `imageresolver.ResolvesNatively`; a field the native resolve learns to
 implement goes in `nativeSourceFields` beside it. This includes fields from the base
 resource type defaults.
 

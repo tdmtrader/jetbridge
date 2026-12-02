@@ -683,6 +683,69 @@ var _ = Describe("Scanner Resource Type Resolution", func() {
 		Expect(build.Finish(db.BuildStatusSucceeded)).To(Succeed())
 	})
 
+	registryImageConfigCount := func(fixture *lidarDB) int {
+		GinkgoHelper()
+		var count int
+		Expect(fixture.Conn.QueryRow(`
+			SELECT count(*) FROM resource_configs rc
+			JOIN base_resource_types b ON b.id = rc.base_resource_type_id
+			WHERE b.name = 'registry-image'`).Scan(&count)).To(Succeed())
+		return count
+	}
+
+	It("leaves a resource type that is not of type registry-image to the check of a resource using it", func() {
+		fixture := useLidarDB()
+		config := atc.ResourceType{
+			Name:   resourceTypeName,
+			Type:   "git",
+			Source: atc.Source{"uri": "https://example.com/some-repo.git"},
+		}
+		_, pipeline := persistLidarPipeline(fixture, teamName, pipelineName, lidarConfigWithGets(
+			atc.ResourceConfigs{{Name: "custom-resource", Type: resourceTypeName, Source: atc.Source{}}},
+			atc.ResourceTypes{config},
+		))
+		resolver := new(imageresolvertesting.FakeResolver)
+		resolver.ResolveReturns("sha256:never", nil)
+		logger := lagertest.NewTestLogger("test")
+
+		Expect(runScanner(
+			fixture, fixture.CheckFactory, resolver, fixture.ResourceConfigFactory, logger,
+		)).To(Succeed())
+		Expect(resolver.ResolveCallCount()).To(BeZero())
+		Expect(loggedAt(logger.Logs(), lager.DEBUG, "skip-type-not-resolved-natively")).To(BeTrue())
+		for _, l := range logger.Logs() {
+			Expect(l.LogLevel).NotTo(Equal(lager.ERROR), l.Message)
+		}
+		Expect(lidarPipelineResourceType(pipeline, resourceTypeName).ResourceConfigScopeID()).To(BeZero())
+		Expect(registryImageConfigCount(fixture)).To(BeZero())
+
+		build := drainLidarCheckBuilds(fixture, 1)[0]
+		typeCheck := build.PrivatePlan().Check.TypeImage.CheckPlan
+		Expect(typeCheck).NotTo(BeNil())
+		Expect(typeCheck.Check.Type).To(Equal("git"))
+		Expect(build.Finish(db.BuildStatusSucceeded)).To(Succeed())
+	})
+
+	It("does not resolve a resource type of another type as registry-image even when its source has a repository", func() {
+		fixture := useLidarDB()
+		config := atc.ResourceType{
+			Name:   resourceTypeName,
+			Type:   "docker-image",
+			Source: atc.Source{"repository": "my-registry/my-image", "tag": "latest"},
+		}
+		pipeline, _ := persistResourceType(fixture, teamName, pipelineName, config)
+		resolver := new(imageresolvertesting.FakeResolver)
+		resolver.ResolveReturns("sha256:never", nil)
+
+		Expect(runScanner(
+			fixture, fixture.CheckFactory, resolver, fixture.ResourceConfigFactory,
+			lagertest.NewTestLogger("test"),
+		)).To(Succeed())
+		Expect(resolver.ResolveCallCount()).To(BeZero())
+		Expect(lidarPipelineResourceType(pipeline, resourceTypeName).ResourceConfigScopeID()).To(BeZero())
+		Expect(registryImageConfigCount(fixture)).To(BeZero())
+	})
+
 	It("skips a persisted direct image reference", func() {
 		fixture := useLidarDB()
 		config := defaultResourceType()

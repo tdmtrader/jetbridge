@@ -149,6 +149,16 @@ func (s *scanner) scanResourceTypes(ctx context.Context, resourceTypesMap map[in
 	}
 }
 
+// nativelyResolvedType is the one resource type lidar resolves natively, for a
+// resource of that type and for a resource type of that type alike.
+const nativelyResolvedType = "registry-image"
+
+// resolvesTypeNatively reports whether a resource or resource type whose type
+// is typ is resolved natively; any other is left to its ordinary check.
+func resolvesTypeNatively(typ string) bool {
+	return typ == nativelyResolvedType
+}
+
 func (s *scanner) resolveResourceType(ctx context.Context, rt db.ResourceType, resourceTypes db.ResourceTypes) {
 	logger := lagerctx.FromContext(ctx)
 	logger = logger.Session("resolve-resource-type", lager.Data{
@@ -160,6 +170,14 @@ func (s *scanner) resolveResourceType(ctx context.Context, rt db.ResourceType, r
 	// Skip resource types with direct image references — already pinned.
 	if rt.Image() != "" {
 		logger.Debug("skip-direct-image-ref")
+		return
+	}
+
+	// A type of any other type is left to the check of this type that every
+	// check of a resource using it plans (atc.ResourceTypes.ImageForType): its
+	// source is not a registry-image source, whatever keys it shares with one.
+	if !resolvesTypeNatively(rt.Type()) {
+		logger.Debug("skip-type-not-resolved-natively", lager.Data{"type": rt.Type()})
 		return
 	}
 
@@ -205,9 +223,8 @@ func (s *scanner) resolveResourceType(ctx context.Context, rt db.ResourceType, r
 	}
 
 	// Find or create resource config for this resource type.
-	// The resource type is backed by "registry-image" at its core.
 	resourceConfig, err := s.resourceConfigFactory.FindOrCreateResourceConfig(
-		"registry-image",
+		nativelyResolvedType,
 		source,
 		nil, // no parent resource cache — native resolution
 	)
@@ -322,7 +339,7 @@ func (s *scanner) scanResources(ctx context.Context, resources []db.Resource, re
 
 						// Resolve registry-image resources natively when
 						// the resolver is available — no check pod needed.
-						if s.resolver != nil && rs.Type() == "registry-image" {
+						if s.resolver != nil && resolvesTypeNatively(rs.Type()) {
 							s.resolveResource(ctx, rs, resourceTypes)
 							return
 						}
@@ -404,7 +421,7 @@ func (s *scanner) resolveResource(ctx context.Context, rs db.Resource, resourceT
 	}
 
 	resourceConfig, err := s.resourceConfigFactory.FindOrCreateResourceConfig(
-		"registry-image",
+		nativelyResolvedType,
 		source,
 		nil, // no parent resource cache — native resolution
 	)
