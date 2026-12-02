@@ -897,6 +897,27 @@ var _ = Describe("GetStep", func() {
 			})
 		})
 
+		Context("when the source's repository and tag are vars", func() {
+			BeforeEach(func() {
+				getPlan.Source = atc.Source{
+					"repository": "((source-var))/my-app",
+					"tag":        "((source-var))",
+				}
+				getPlan.Version = &atc.Version{
+					"ref": "abc123",
+				}
+				chosenContainer.ProcessDefs[0].Stub.Output = resource.VersionResult{
+					Version: atc.Version{"ref": "abc123"},
+				}
+			})
+
+			It("registers the image ref URL built from the evaluated source", func() {
+				imageRef, found := artifactRepository.ImageRefFor(build.ArtifactName("some-name"))
+				Expect(found).To(BeTrue())
+				Expect(imageRef).To(Equal("docker:///super-secret-source/my-app:super-secret-source"))
+			})
+		})
+
 		Context("when the source has no repository field", func() {
 			It("does not register an image ref", func() {
 				_, found := artifactRepository.ImageRefFor(build.ArtifactName("some-name"))

@@ -173,7 +173,7 @@ func (step *GetStep) run(ctx context.Context, state RunState, delegate GetDelega
 
 		// With no artifact, the image ref registered here is how downstream
 		// task steps resolve the image without a physical volume.
-		step.recordFetchedVersion(logger, state, delegate, resourceCache, nil, false, version, versionResult)
+		step.recordFetchedVersion(logger, state, delegate, resourceCache, nil, false, source, version, versionResult)
 
 		trace.SpanFromContext(ctx).AddEvent("step.finished")
 		delegate.Finished(logger, ExitStatus(0), versionResult)
@@ -243,7 +243,7 @@ func (step *GetStep) run(ctx context.Context, state RunState, delegate GetDelega
 
 	var succeeded bool
 	if processResult.ExitStatus == 0 {
-		step.recordFetchedVersion(logger, state, delegate, resourceCache, artifact, fromCache, version, versionResult)
+		step.recordFetchedVersion(logger, state, delegate, resourceCache, artifact, fromCache, source, version, versionResult)
 
 		succeeded = true
 	}
@@ -269,6 +269,7 @@ func (step *GetStep) recordFetchedVersion(
 	resourceCache db.ResourceCache,
 	artifact runtime.Artifact,
 	fromCache bool,
+	source atc.Source,
 	version atc.Version,
 	versionResult resource.VersionResult,
 ) {
@@ -283,7 +284,7 @@ func (step *GetStep) recordFetchedVersion(
 		fromCache,
 	)
 
-	if imageURL := imageURLFromGetPlan(step.plan, version); imageURL != "" {
+	if imageURL := imageURLFromGetSource(source, version); imageURL != "" {
 		state.ArtifactRepository().RegisterImageRef(
 			build.ArtifactName(step.plan.Name),
 			imageURL,
@@ -529,13 +530,13 @@ func (step *GetStep) resourceMountVolume(mounts []runtime.VolumeMount) runtime.V
 	return nil
 }
 
-// imageURLFromGetPlan constructs a Docker image reference URL from a get
-// plan's source and resolved version. It works for any resource type whose
+// imageURLFromGetSource constructs a Docker image reference URL from a get
+// step's evaluated source and resolved version. It works for any resource type whose
 // source contains a "repository" field and whose version contains a "digest"
 // or whose source contains a "tag" — i.e. any registry-image-compatible
 // resource type (including custom wrappers with GAR/ECR auth).
-func imageURLFromGetPlan(plan atc.GetPlan, version atc.Version) string {
-	repo, ok := plan.Source["repository"].(string)
+func imageURLFromGetSource(source atc.Source, version atc.Version) string {
+	repo, ok := source["repository"].(string)
 	if !ok || repo == "" {
 		return ""
 	}
@@ -543,7 +544,7 @@ func imageURLFromGetPlan(plan atc.GetPlan, version atc.Version) string {
 	ref := repo
 	if digest, ok := version["digest"]; ok && digest != "" {
 		ref += "@" + digest
-	} else if tag, ok := plan.Source["tag"].(string); ok && tag != "" {
+	} else if tag, ok := source["tag"].(string); ok && tag != "" {
 		ref += ":" + tag
 	}
 
