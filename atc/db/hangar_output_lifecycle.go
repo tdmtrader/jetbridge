@@ -7,13 +7,8 @@ import (
 	"time"
 
 	"github.com/concourse/concourse/hangar"
-	"github.com/concourse/concourse/hangar/executioncontrol"
 	"github.com/concourse/concourse/hangar/output"
 )
-
-func hangarExecutionID(value string) executioncontrol.ExecutionID {
-	return executioncontrol.ExecutionID(value)
-}
 
 // registerLifecycle records that one exact generation is managed by this
 // plane, or finds the row that already says so.
