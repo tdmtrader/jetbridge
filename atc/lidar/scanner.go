@@ -191,6 +191,13 @@ func (s *scanner) resolveResourceType(ctx context.Context, rt db.ResourceType, r
 		return
 	}
 
+	// A source that sets a field the native resolve does not implement is
+	// left to the same check, which runs the registry-image resource.
+	if fields := imageresolver.SourceFieldsNotResolvedNatively(source); len(fields) > 0 {
+		logger.Debug("source-not-resolved-natively", lager.Data{"fields": fields})
+		return
+	}
+
 	ref, err := imageresolver.ReferenceFromSource(source)
 	if err != nil {
 		logger.Error("missing-repository-in-source", err)
@@ -348,7 +355,9 @@ func (s *scanner) scanResources(ctx context.Context, resources []db.Resource, re
 
 // resolveResource resolves a registry-image resource natively once its check
 // interval has elapsed. A source whose ((var)) does not evaluate is checked
-// instead: the check build evaluates it again and reports why it fails.
+// instead: the check build evaluates it again and reports why it fails. So is
+// a source the native resolve does not wholly implement
+// (imageresolver.ResolvesNatively).
 func (s *scanner) resolveResource(ctx context.Context, rs db.Resource, resourceTypes db.ResourceTypes) {
 	logger := lagerctx.FromContext(ctx)
 	logger = logger.Session("resolve-resource", lager.Data{
@@ -375,6 +384,15 @@ func (s *scanner) resolveResource(ctx context.Context, rs db.Resource, resourceT
 
 	source, native := s.nativeSource(logger, rs, resourceTypes)
 	if !native {
+		s.check(ctx, rs, resourceTypes)
+		return
+	}
+
+	// A source that sets a field the native resolve does not implement
+	// (ca_certs, semver_constraint, …) is checked by the registry-image
+	// resource itself, which honours it.
+	if fields := imageresolver.SourceFieldsNotResolvedNatively(source); len(fields) > 0 {
+		logger.Debug("source-not-resolved-natively", lager.Data{"fields": fields})
 		s.check(ctx, rs, resourceTypes)
 		return
 	}

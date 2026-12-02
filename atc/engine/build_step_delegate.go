@@ -305,11 +305,12 @@ func (delegate *buildStepDelegate) FetchImage(
 		// metadata-fetch errors are fatal (a real failure like no cached
 		// version). For custom resource types (non-registry-image), fall
 		// through to plan-based fetch which handles type chain resolution.
-		if delegate.imageResolver != nil && getPlan.Get.Type == "registry-image" {
+		if delegate.imageResolver != nil && getPlan.Get.Type == "registry-image" && !errors.Is(err, imageresolver.ErrSourceNotResolvedNatively) {
 			return runtime.ImageSpec{}, nil, err
 		}
-		// Fall through to plan-based fetch for custom types or when no
-		// resolver is configured.
+		// Fall through to plan-based fetch for custom types, for a source
+		// the native resolve does not wholly implement, or when no resolver
+		// is configured.
 	}
 
 	fetchState := delegate.state.NewLocalScope()
@@ -448,6 +449,15 @@ func (delegate *buildStepDelegate) metadataFetchImage(
 	source, err := creds.NewSource(delegate.state, getPlan.Get.Source).Evaluate()
 	if err != nil {
 		return runtime.ImageSpec{}, nil, fmt.Errorf("evaluate source: %w", err)
+	}
+
+	// A source that sets a field the native resolve does not implement
+	// (ca_certs, tag_regex, …) is fetched by its check and get plans, as a
+	// resolver-less web fetches every image: its version comes from the
+	// registry-image resource's own check, which honours the field, never
+	// from the native resolve nor a scope lidar left to that check.
+	if fields := imageresolver.SourceFieldsNotResolvedNatively(source); len(fields) > 0 {
+		return runtime.ImageSpec{}, nil, fmt.Errorf("%w: %s", imageresolver.ErrSourceNotResolvedNatively, strings.Join(fields, ", "))
 	}
 
 	var version atc.Version

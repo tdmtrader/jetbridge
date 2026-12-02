@@ -215,8 +215,10 @@ func (step *CheckStep) run(ctx context.Context, state RunState, delegate CheckDe
 
 		// Native resolution for registry-image — resolve digest via OCI
 		// registry API without spawning a check container. Uses
-		// google.Keychain for Workload Identity / ADC on GCP.
-		if step.resolver != nil && step.plan.Type == "registry-image" {
+		// google.Keychain for Workload Identity / ADC on GCP. A source that
+		// sets a field the native resolve does not implement runs the
+		// registry-image resource's own check, which honours it.
+		if step.resolver != nil && step.plan.Type == "registry-image" && imageresolver.ResolvesNatively(source) {
 			versions, runErr = step.resolveNatively(ctx, logger, source)
 		} else {
 			var processResult runtime.ProcessResult

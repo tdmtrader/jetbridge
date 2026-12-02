@@ -1276,6 +1276,30 @@ var _ = Describe("CheckStep", func() {
 			})
 		})
 
+		// A slice, not a map: every parallel process must build the same tree.
+		for _, unresolved := range []struct {
+			field string
+			value any
+		}{
+			{"semver_constraint", "~1.2"},
+			{"ca_certs", []any{"-----BEGIN CERTIFICATE-----"}},
+		} {
+			field, value := unresolved.field, unresolved.value
+			Context("when the source sets "+field, func() {
+				BeforeEach(func() {
+					checkPlan.Source = atc.Source{
+						"repository": "gcr.io/my-project/my-image",
+						field:        value,
+					}
+				})
+
+				It("runs the registry-image resource's check in a container instead of resolving natively", func() {
+					Expect(fakeResolver.ResolveCallCount()).To(Equal(0))
+					Expect(fakePool.FindOrSelectWorkerCallCount()).To(Equal(1))
+				})
+			})
+		}
+
 		Context("when the type is not registry-image", func() {
 			BeforeEach(func() {
 				checkPlan.Type = "git"

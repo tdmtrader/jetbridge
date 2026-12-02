@@ -658,6 +658,31 @@ var _ = Describe("Scanner Resource Type Resolution", func() {
 		Expect(build.Finish(db.BuildStatusSucceeded)).To(Succeed())
 	})
 
+	It("leaves a resource type whose source the native resolve does not understand to the check of a resource using it", func() {
+		fixture := useLidarDB()
+		config := defaultResourceType()
+		config.Source = atc.Source{"repository": "my-registry/my-image", "semver_constraint": "~1.2"}
+		_, pipeline := persistLidarPipeline(fixture, teamName, pipelineName, lidarConfigWithGets(
+			atc.ResourceConfigs{{Name: "custom-resource", Type: resourceTypeName, Source: atc.Source{}}},
+			atc.ResourceTypes{config},
+		))
+		resolver := new(imageresolvertesting.FakeResolver)
+		resolver.ResolveReturns("sha256:never", nil)
+
+		Expect(runScanner(
+			fixture, fixture.CheckFactory, resolver, fixture.ResourceConfigFactory,
+			lagertest.NewTestLogger("test"),
+		)).To(Succeed())
+		Expect(resolver.ResolveCallCount()).To(BeZero())
+		Expect(lidarPipelineResourceType(pipeline, resourceTypeName).ResourceConfigScopeID()).To(BeZero())
+
+		build := drainLidarCheckBuilds(fixture, 1)[0]
+		typeCheck := build.PrivatePlan().Check.TypeImage.CheckPlan
+		Expect(typeCheck).NotTo(BeNil())
+		Expect(typeCheck.Check.Source).To(Equal(config.Source))
+		Expect(build.Finish(db.BuildStatusSucceeded)).To(Succeed())
+	})
+
 	It("skips a persisted direct image reference", func() {
 		fixture := useLidarDB()
 		config := defaultResourceType()
@@ -1099,6 +1124,54 @@ var _ = Describe("Scanner Native Resource Resolution", func() {
 		build := drainLidarCheckBuilds(fixture, 1)[0]
 		Expect(build.ResourceID()).To(Equal(resource.ID()))
 		Expect(build.PrivatePlan().Check.Source).To(Equal(config.Source))
+		Expect(build.Finish(db.BuildStatusSucceeded)).To(Succeed())
+	})
+
+	It("checks a registry-image resource whose source the native resolve does not understand instead of resolving it", func() {
+		fixture := useLidarDB()
+		config := defaultResource()
+		config.Source = atc.Source{
+			"repository":        "private-registry/app",
+			"semver_constraint": "~1.2",
+		}
+		pipeline, resource := persistResource(fixture, config)
+		factory := observeLidarCheckFactory(fixture.CheckFactory)
+		resolver := new(imageresolvertesting.FakeResolver)
+		resolver.ResolveReturns("sha256:never", nil)
+
+		Expect(runScanner(
+			fixture, factory, resolver, fixture.ResourceConfigFactory,
+			lagertest.NewTestLogger("test"),
+		)).To(Succeed())
+		Expect(resolver.ResolveCallCount()).To(BeZero())
+		Expect(lidarPipelineResource(pipeline, resourceName).ResourceConfigScopeID()).To(BeZero())
+		Expect(factory.Calls()).To(HaveLen(1))
+		Expect(factory.Calls()[0].resource().ID()).To(Equal(resource.ID()))
+		build := drainLidarCheckBuilds(fixture, 1)[0]
+		Expect(build.ResourceID()).To(Equal(resource.ID()))
+		Expect(build.PrivatePlan().Check.Source).To(Equal(config.Source))
+		Expect(build.Finish(db.BuildStatusSucceeded)).To(Succeed())
+	})
+
+	It("checks a registry-image resource whose base resource type defaults the native resolve does not understand", func() {
+		atc.LoadBaseResourceTypeDefaults(map[string]atc.Source{
+			"registry-image": {"registry_mirror": map[string]any{"host": "mirror.example"}},
+		})
+		DeferCleanup(atc.LoadBaseResourceTypeDefaults, map[string]atc.Source{})
+		fixture := useLidarDB()
+		config := defaultResource()
+		config.Source = atc.Source{"repository": "private-registry/app"}
+		_, resource := persistResource(fixture, config)
+		resolver := new(imageresolvertesting.FakeResolver)
+		resolver.ResolveReturns("sha256:never", nil)
+
+		Expect(runScanner(
+			fixture, fixture.CheckFactory, resolver, fixture.ResourceConfigFactory,
+			lagertest.NewTestLogger("test"),
+		)).To(Succeed())
+		Expect(resolver.ResolveCallCount()).To(BeZero())
+		build := drainLidarCheckBuilds(fixture, 1)[0]
+		Expect(build.ResourceID()).To(Equal(resource.ID()))
 		Expect(build.Finish(db.BuildStatusSucceeded)).To(Succeed())
 	})
 
