@@ -14,8 +14,9 @@ runner:
   binary: ../scripts/run-kubelet-cluster
   contract: 5
 contract: 5
-features: ../features/kubelet/run-cancellation.feature
+features: ../features/kubelet/*.feature
 budgets:
   undefined: 0
-  # Counted out of ../features/kubelet/run-cancellation.feature on 2026-09-26.
-  scenarios_min: 5
+  # Counted out of ../features/kubelet/*.feature on 2026-12-01: five in
+  # run-cancellation.feature, one in finished-step.feature.
+  scenarios_min: 6
