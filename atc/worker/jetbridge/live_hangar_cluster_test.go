@@ -341,8 +341,8 @@ func (cluster *liveCluster) createOperatorObjects() {
 	for name, data := range map[string]map[string][]byte{
 		names.daemonTLS: {"tls.crt": serverCert, "tls.key": serverKey, "ca.crt": cluster.ca.certPEM,
 			"client.crt": cluster.daemonClientCert, "client.key": cluster.daemonClientKey},
-		names.daemonKey:     {"artifact-daemon.key": liveDiskRandomBytes(t, 32)},
-		names.postgres:      {"POSTGRES_PASSWORD": []byte(cluster.postgresPassword)},
+		names.daemonKey: {"artifact-daemon.key": liveDiskRandomBytes(t, 32)},
+		names.postgres:  {"POSTGRES_PASSWORD": []byte(cluster.postgresPassword)},
 		// 32 hex characters, as the chart README prescribes. An environment
 		// variable carries text: raw random bytes reached the web lengthened
 		// (56 and 62 bytes in k8s-e2e/hangar-cluster-contract/32) and AES
