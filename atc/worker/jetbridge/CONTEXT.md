@@ -200,7 +200,13 @@ the web can exec the real command into it, and `fly intercept` can exec a
 shell later. A capture-selected
 task's pause pod is deleted gracefully once the node acknowledges its outcome,
 so the capture's seal sees it terminate; its result is then recovered from the
-node's ledger.
+node's ledger. Any other task of a Run, without sidecars, has its pause
+container ended (SIGTERM to the pause shell, whose trap exits 0) once its
+outcome is acknowledged and its exit status is on the pod, so a finished step
+reserves nothing; the pod object stays until the build ends, and the reaper
+retries an end a dead web owed
+([ADR-0014](../../../docs/adr/0014-a-finished-step-reserves-nothing.md)).
+An ordinary build's pause pod keeps running until its build ends.
 
 **Pause-pod replacement**:
 Replacing a pause pod at most once if it dies before the step's command
@@ -349,7 +355,8 @@ Another node's artifact daemon.
 The daemon's TTL reaper of node-local step outputs, including resource-cache
 aliases backed by expired step directories. A step directory the source ledger
 does not answer unmanaged is never swept, and neither is one whose step pod is
-still running on the node: each pass that sees the pod alive restarts its TTL.
+still on the node, running or finished: each pass that sees the pod object
+restarts its TTL.
 
 **Containment**:
 The rule that extraction writes and symlink targets stay inside the daemon's
