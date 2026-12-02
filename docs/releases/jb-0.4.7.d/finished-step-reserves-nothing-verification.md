@@ -1,0 +1,3 @@
+section: Verification
+
+- A Run's finished task reserving nothing: `atc/worker/jetbridge` specs (fake clientset, a real artifact daemon output plane: the signal after the patch, never for an ordinary build, a capture-selected task or a failed patch, a restarted web answering from the Succeeded pod, the reaper's retry) and `cmd/artifact-daemon` specs (the sweeper sparing a Succeeded pod's directory) only. The brine scenario `features/kubelet/finished-step.feature` (two Run tasks each over half the node's CPU, in turn) has not run. Not run anywhere: the kubelet turning the trap's exit into a Succeeded pod and the scheduler then placing the next step, and a web killed between the patch and the signal.
