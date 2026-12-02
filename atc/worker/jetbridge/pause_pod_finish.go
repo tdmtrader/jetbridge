@@ -2,6 +2,7 @@ package jetbridge
 
 import (
 	"context"
+	"strconv"
 	"time"
 
 	"code.cloudfoundry.org/lager/v3"
@@ -15,9 +16,10 @@ import (
 // that still runs with it (reaper.go).
 const pauseFinishOwedAnnotationKey = "concourse.ci/pause-finish-owed"
 
-// pausePodFinishPurpose names the exec that ends a finished step's pause
-// container.
-const pausePodFinishPurpose = "finish-pause-pod"
+// PausePodFinishPurpose names the exec that ends a finished step's pause
+// container. Exported for the test executors that run execs on the host: they
+// must never run this one (IsPausePodFinish).
+const PausePodFinishPurpose = "finish-pause-pod"
 
 // pausePodFinishCommand ends the pause container: its PID 1 is the pause
 // shell, whose trap exits 0 on SIGTERM (container.go: pauseCommand), so the
@@ -26,9 +28,33 @@ const pausePodFinishPurpose = "finish-pause-pod"
 // a kill binary, only the sh the pause command already needs.
 var pausePodFinishCommand = []string{"sh", "-c", "kill -TERM 1"}
 
+// IsPausePodFinish is whether an exec is the one that ends a pause container.
+// Inside a Pod it signals the pause shell; run on a host it signals whatever
+// that host's PID 1 is. Every executor that runs execs on the host refuses it
+// (pause_pod_finish_guard_test.go).
+func IsPausePodFinish(command []string, attrs ExecAttrs) bool {
+	if attrs.Purpose == PausePodFinishPurpose {
+		return true
+	}
+	if len(command) != len(pausePodFinishCommand) {
+		return false
+	}
+	for i := range command {
+		if command[i] != pausePodFinishCommand[i] {
+			return false
+		}
+	}
+	return true
+}
+
 // pausePodFinishTimeout bounds one attempt to end a pause container. Its own
 // budget, because the step's context may already be done.
 const pausePodFinishTimeout = 10 * time.Second
+
+// exitStatusPatchTimeout bounds the one patch that writes a step's exit
+// status. Detached from the step's context: a command that exited has an exit
+// status to record even when its step's context ends at that moment.
+const exitStatusPatchTimeout = 10 * time.Second
 
 // finishesPausePod is whether this process ends its pause Pod once its
 // outcome is acknowledged and the exit status is on the Pod: a Run's task
@@ -79,15 +105,29 @@ func (p *execProcess) finishOwed() bool {
 // restarted web: Attach finds no completion, and Run replaces the terminal
 // Pod (container.go). So a failed patch leaves the Pod running.
 //
-// The end is marked owed in the same patch as the exit status. A web that
-// dies between the patch and the exec leaves a running Pod carrying both, and
-// the reaper's next pass ends it (reaper.go: finishOwedPausePods).
+// The end is marked owed in the same patch as the exit status, and that is
+// the only patch that writes the exit status: there is no state in which the
+// Pod says it exited and not that its end is owed. A web that dies between the
+// patch and the exec leaves a running Pod carrying both, and the reaper's next
+// pass ends it (reaper.go: finishOwedPausePods). The patch runs detached from
+// the step's context, so a step timing out at the moment its command exits
+// still records the exit.
 func (p *execProcess) recordExitStatus(ctx context.Context, logger lager.Logger, exitCode int) {
+	if p.container != nil {
+		p.container.rememberProperty(exitStatusPropertyName, strconv.Itoa(exitCode))
+	}
 	owed := p.finishOwed()
-	if err := p.annotateExitStatus(ctx, exitCode, owed); err != nil || !owed {
+	patchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), exitStatusPatchTimeout)
+	err := p.annotateExitStatus(patchCtx, exitCode, owed)
+	cancel()
+	if err != nil || !owed {
 		return
 	}
-	finishPausePod(logger, p.executor, p.config.Namespace, p.podName)
+	if err := finishPausePod(context.Background(), p.executor, p.config.Namespace, p.podName); err != nil {
+		logger.Info("pause-pod-finish-unconfirmed", lager.Data{"pod": p.podName, "error": err.Error()})
+		return
+	}
+	logger.Info("finished-pause-pod", lager.Data{"pod": p.podName})
 }
 
 // finishedPausePod is a terminal pause Pod that was owed its end: a Run task
@@ -107,15 +147,10 @@ func finishedPausePod(pod *corev1.Pod) bool {
 // may well report an error even when it worked, because the container it
 // runs in stops under it. A Pod still running with its end owed is the
 // reaper's to retry.
-func finishPausePod(logger lager.Logger, executor PodExecutor, namespace, podName string) {
-	ctx, cancel := context.WithTimeout(context.Background(), pausePodFinishTimeout)
+func finishPausePod(ctx context.Context, executor PodExecutor, namespace, podName string) error {
+	ctx, cancel := context.WithTimeout(ctx, pausePodFinishTimeout)
 	defer cancel()
 
-	err := executor.ExecInPod(ctx, namespace, podName, mainContainerName, pausePodFinishCommand,
-		nil, nil, nil, false, ExecAttrs{Purpose: pausePodFinishPurpose})
-	if err != nil {
-		logger.Info("pause-pod-finish-unconfirmed", lager.Data{"pod": podName, "error": err.Error()})
-		return
-	}
-	logger.Info("finished-pause-pod", lager.Data{"pod": podName})
+	return executor.ExecInPod(ctx, namespace, podName, mainContainerName, pausePodFinishCommand,
+		nil, nil, nil, false, ExecAttrs{Purpose: PausePodFinishPurpose})
 }

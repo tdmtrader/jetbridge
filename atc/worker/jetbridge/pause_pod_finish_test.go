@@ -69,7 +69,7 @@ type recordedFinish struct {
 
 func (e *finishRecordingExecutor) ExecInPod(ctx context.Context, namespace, podName, containerName string, command []string,
 	stdin io.Reader, stdout, stderr io.Writer, tty bool, attrs ExecAttrs) error {
-	if attrs.Purpose == pausePodFinishPurpose {
+	if IsPausePodFinish(command, attrs) {
 		e.events.add("finish")
 		e.mu.Lock()
 		e.finishes = append(e.finishes, recordedFinish{pod: podName, container: containerName, command: command})
@@ -170,6 +170,18 @@ func TestAFinishedRunTaskEndsItsPausePodOnceItsExitStatusIsOnThePod(t *testing.T
 			})
 			if patchAt < 0 || patchAt > finishAt {
 				t.Fatalf("the pause container was ended before the patch that marks its end owed: %q", list)
+			}
+			// And that patch is the only one that writes the exit status: no
+			// state exists in which the Pod says it exited but not that its
+			// end is owed, which is a Pod nothing would ever end.
+			exitPatches := 0
+			for _, event := range list {
+				if strings.HasPrefix(event, "patch:") {
+					exitPatches++
+				}
+			}
+			if exitPatches != 1 {
+				t.Fatalf("the exit status was written by %d patches, want the one marked patch: %q", exitPatches, list)
 			}
 
 			// Ended, never deleted: the Pod object and the annotation a
@@ -352,8 +364,16 @@ func TestARestartedWebAnswersAFinishedRunTaskFromItsSucceededPod(t *testing.T) {
 // reads the Pod again, used to replace any terminal pause Pod: a new Pod UID,
 // a new cleanup init over the step's directory, and its requests reserved
 // again. A terminal Pod that carries its exit status is a finished step, and
-// Run answers from that status instead.
-func TestRunAnswersAFinishedRunTasksSucceededPodInsteadOfReplacingIt(t *testing.T) {
+// Run answers from that status instead -- a Succeeded Pod, or a Failed one (a
+// pause container ended by something else after its step finished, a node that
+// shut down), which carries the same exit status and owed mark.
+func TestRunAnswersAFinishedRunTasksTerminalPodInsteadOfReplacingIt(t *testing.T) {
+	for _, phase := range []corev1.PodPhase{corev1.PodSucceeded, corev1.PodFailed} {
+		t.Run(string(phase), func(t *testing.T) { runAnswersATerminalFinishedPod(t, phase) })
+	}
+}
+
+func runAnswersATerminalFinishedPod(t *testing.T, phase corev1.PodPhase) {
 	fixture := newExactPausePodFixture(t, false)
 	events := &stepPodEvents{}
 	recordExitStatusPatches(fixture.clientset, events, false)
@@ -363,7 +383,7 @@ func TestRunAnswersAFinishedRunTasksSucceededPodInsteadOfReplacingIt(t *testing.
 
 	pod := fixture.pod(t)
 	uid := pod.UID
-	pod.Status.Phase = corev1.PodSucceeded
+	pod.Status.Phase = phase
 	if _, err := fixture.clientset.CoreV1().Pods("test-ns").Update(t.Context(), pod, metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
 	}

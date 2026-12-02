@@ -33,10 +33,48 @@ type localExecutor struct {
 	supervisorRoot string
 }
 
+// finishPausePod is the kubelet's half of a pause container's end: with no
+// kubelet here, the status it would publish is published through the status
+// subresource. Without a client there is no Pod to update, and nothing runs.
+func (l localExecutor) finishPausePod(ctx context.Context, namespace, podName string) error {
+	if l.client == nil {
+		return nil
+	}
+	pods := l.client.CoreV1().Pods(namespace)
+	pod, err := pods.Get(ctx, podName, metav1.GetOptions{})
+	if err != nil {
+		return err
+	}
+	terminated := corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 0, Reason: "Completed"}}
+	statuses := pod.Status.ContainerStatuses[:0:0]
+	sawMain := false
+	for _, status := range pod.Status.ContainerStatuses {
+		if status.Name == "main" {
+			status.State, status.Ready, sawMain = terminated, false, true
+		}
+		statuses = append(statuses, status)
+	}
+	if !sawMain {
+		statuses = append(statuses, corev1.ContainerStatus{Name: "main", State: terminated})
+	}
+	pod.Status.ContainerStatuses = statuses
+	pod.Status.Phase = corev1.PodSucceeded
+	_, err = pods.UpdateStatus(ctx, pod, metav1.UpdateOptions{})
+	return err
+}
+
 func (l localExecutor) ExecInPod(
 	ctx context.Context, namespace, podName string, container string, command []string,
 	stdin io.Reader, stdout, stderr io.Writer, tty bool, attrs jetbridge.ExecAttrs,
 ) error {
+	// The exec that ends a finished Run task's pause container signals PID 1.
+	// On this host that is not a pause shell -- in a CI task it is the
+	// launcher, and the signal ends the brine job -- so it is never run. What
+	// a kubelet would make of it is written instead: main terminated with 0,
+	// the Pod Succeeded.
+	if jetbridge.IsPausePodFinish(command, attrs) {
+		return l.finishPausePod(ctx, namespace, podName)
+	}
 	if l.failure != "" {
 		return errors.New(l.failure)
 	}
