@@ -15,8 +15,9 @@ import (
 // determined.
 //
 // When nil, container orchestration falls back to emptyDir volumes with no
-// init containers, no affinity, and no output recording — matching the
-// behavior for non-DaemonSet deployments.
+// init containers, no affinity, and no output recording. Only a test's worker
+// has a nil backend: validateK8sRuntime (atc/atccmd/run_flags.go) refuses a
+// web whose K8s runtime has no artifact daemon host path.
 type StorageBackend interface {
 	StepVolume(name, handle, subdir string) corev1.Volume
 

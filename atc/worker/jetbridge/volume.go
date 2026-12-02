@@ -226,17 +226,17 @@ func (v *Volume) StreamIn(ctx context.Context, path string, enc compression.Comp
 // after the step's exit-status annotation is written (see
 // atc/worker/jetbridge/reaper.go and atc/worker/jetbridge/exec_process.go, annotateExitStatus).
 //
-// Step producers must wrap their output volumes via Worker.ArtifactFromVolume
+// Step producers wrap their output volumes via Worker.ArtifactFromVolume
 // before registering in build.Repository, so downstream StreamOut calls
 // dispatch to *DaemonSetVolume.StreamOut (HTTP to the node's DaemonSet pod)
-// instead of this exec-backed implementation. See track
-// route_artifact_reads_through_daemonset_remove_exec_backed_artifact_io_20260418.
+// instead of this exec-backed implementation.
 //
 // This method remains only to satisfy the runtime.Volume interface and to
-// support unit tests that exercise the exec path directly. It MUST NOT be
-// reached in production after Phase 3 of the above track, and the startup
-// validation in atc/atccmd/run_flags.go (validateK8sRuntime) enforces the
-// DaemonSet configuration that guarantees the correct routing.
+// support unit tests that exercise the exec path directly. A production worker
+// never reaches it for an artifact read: validateK8sRuntime
+// (atc/atccmd/run_flags.go) refuses a web whose K8s runtime has no artifact
+// daemon host path, so every production worker has the storage backend that
+// does the wrapping; only a test's worker has none.
 func (v *Volume) StreamOut(ctx context.Context, path string, enc compression.Compression) (io.ReadCloser, error) {
 	if v.executor == nil {
 		return nil, fmt.Errorf("cannot stream out: volume %s has no executor (stub volume cannot perform I/O)", v.handle)
