@@ -101,6 +101,7 @@ func Definitions() []brine.StepDefinition {
 	defs = append(defs, ReviewSubmitDefinitions()...)
 	defs = append(defs, ImplementSubmitDefinitions()...)
 	defs = append(defs, RunCancellationKubeletDefinitions()...)
+	defs = append(defs, KubeletFinishedStepDefinitions()...)
 	defs = append(defs, RunDefinitionDefinitions()...)
 	defs = append(defs, RunOutputStartDefinitions()...)
 	defs = append(defs, RunOutputRuntimeDefinitions()...)
