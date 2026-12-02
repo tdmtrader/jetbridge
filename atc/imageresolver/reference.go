@@ -37,14 +37,23 @@ var ErrSourceNotResolvedNatively = errors.New("source sets fields the native reg
 // implements, each with the type it reads the field as. Every other field of
 // the registry-image resource (ca_certs, registry_mirror, the aws_* fields
 // for ECR, tag_regex, semver_constraint, variant, pre_releases, platform,
-// content_trust, debug, …) changes what its check does or which versions it
-// reports, so a source that sets one is not resolved natively.
+// content_trust, …) changes what its check does or which versions it
+// reports, so a source that sets one is not resolved natively, unless it is
+// one of ignorableSourceFields.
 var nativeSourceFields = map[string]func(any) bool{
 	"repository": isString,
 	"tag":        isString,
 	"username":   isString,
 	"password":   isString,
 	"insecure":   isBool,
+}
+
+// ignorableSourceFields are registry-image source fields that change nothing
+// a check reports, so the native resolve may leave them unread. debug only
+// makes the resource log more. Every field not here or in nativeSourceFields
+// is treated as changing the answer, platform included.
+var ignorableSourceFields = map[string]bool{
+	"debug": true,
 }
 
 func isString(v any) bool { _, ok := v.(string); return ok }
@@ -73,6 +82,9 @@ func SourceFieldsNotResolvedNatively(source atc.Source) []string {
 			if value != nil && !isType(value) {
 				fields = append(fields, field)
 			}
+			continue
+		}
+		if ignorableSourceFields[field] {
 			continue
 		}
 		if !isZero(value) {

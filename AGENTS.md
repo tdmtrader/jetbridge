@@ -47,8 +47,9 @@ Read `execProcess` (`exec_process.go`, `exec_readiness.go`) or `step_job.go` whe
 reasoning about pod lifecycle; `Process` lives apart in `direct_process.go`.
 
 **Images are resolved in-process against the OCI registry — no check pod is created
-for a source the native resolve wholly implements.** This diverges from upstream Concourse. A failed native resolve makes no check
-build and shows no error in the UI: diagnose from web logs (`resolve-resource`,
+for a source the native resolve wholly implements.** This diverges from upstream
+Concourse. A failed native resolve makes no check build and shows no error in the UI:
+diagnose from web logs (`resolve-resource`,
 `failed-to-evaluate-source`, `failed-to-resolve-digest`). A resolve the registry refuses
 records a failed check end time on the resource config scope, so the check interval gates
 the retry; a resolve cut short by the web shutting down records nothing. The source's
@@ -62,9 +63,14 @@ nothing, and is evaluated and logged again on every scan.
 (`ca_certs`, `registry_mirror`, `aws_*`, `tag_regex`, `semver_constraint`, …), or one of
 those five with a value of the wrong type, is not resolved natively: lidar and the check
 step run the resource's ordinary check in a container, and an image fetch runs its check
-and get plans. The one predicate is `imageresolver.ResolvesNatively`; a field the native
-resolve learns to implement goes in `nativeSourceFields` beside it. This includes fields
-from the base resource type defaults.
+and get plans. `debug` alone is ignored (`ignorableSourceFields`: it only changes the
+resource's logging). A resource type whose source is not resolved natively is left by
+lidar to the check that a resource using it plans, so a type no resource uses is not
+checked until `fly check-resource-type`; that check runs at the default check interval
+(one pod per interval per such type) unless the type sets `check_every`. The one
+predicate is `imageresolver.ResolvesNatively`; a field the native resolve learns to
+implement goes in `nativeSourceFields` beside it. This includes fields from the base
+resource type defaults.
 
 **A task step's `vars:` block is ignored unless the step uses `file:`.** The inline
 `config:` branch never reads `step.plan.Vars` and the validator does not warn. It
