@@ -56,6 +56,9 @@ const pausePodFinishTimeout = 10 * time.Second
 // status to record even when its step's context ends at that moment.
 const exitStatusPatchTimeout = 10 * time.Second
 
+// exitStatusPatchAttempts is how many times the exit-status patch is tried.
+const exitStatusPatchAttempts = 2
+
 // finishesPausePod is whether this process ends its pause Pod once its
 // outcome is acknowledged and the exit status is on the Pod: a Run's task
 // (an exact execution, supervised), run by the step itself, that selected no
@@ -117,9 +120,17 @@ func (p *execProcess) recordExitStatus(ctx context.Context, logger lager.Logger,
 		p.container.rememberProperty(exitStatusPropertyName, strconv.Itoa(exitCode))
 	}
 	owed := p.finishOwed()
-	patchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), exitStatusPatchTimeout)
-	err := p.annotateExitStatus(patchCtx, exitCode, owed)
-	cancel()
+	// Tried twice, each on its own bound: one transient API error must not
+	// lose the only record of the exit.
+	var err error
+	for attempt := 0; attempt < exitStatusPatchAttempts; attempt++ {
+		patchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), exitStatusPatchTimeout)
+		err = p.annotateExitStatus(patchCtx, exitCode, owed)
+		cancel()
+		if err == nil {
+			break
+		}
+	}
 	if err != nil || !owed {
 		return
 	}

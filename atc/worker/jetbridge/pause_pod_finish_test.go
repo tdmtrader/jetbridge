@@ -448,3 +448,54 @@ func runAnswersATerminalFinishedPod(t *testing.T, phase corev1.PodPhase) {
 		t.Fatalf("the finished step's Pod is a new one: UID %s, was %s", got.UID, uid)
 	}
 }
+
+// One transient API error does not lose the exit status: the patch is tried
+// once more. The pause container is ended only once a marked patch landed.
+func TestAFinishedRunTaskRetriesItsExitStatusPatchOnce(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		refusals  int
+		finishes  int
+		annotated bool
+	}{
+		{name: "the first patch refused", refusals: 1, finishes: 1, annotated: true},
+		{name: "both patches refused", refusals: 2, finishes: 0, annotated: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := newExactPausePodFixture(t, false)
+			events := &stepPodEvents{}
+			var mu sync.Mutex
+			refused := 0
+			fixture.clientset.PrependReactor("patch", "pods", func(action k8stesting.Action) (bool, k8sruntime.Object, error) {
+				patch := string(action.(k8stesting.PatchAction).GetPatch())
+				if !strings.Contains(patch, exitStatusAnnotationKey) {
+					return false, nil, nil
+				}
+				mu.Lock()
+				defer mu.Unlock()
+				if refused < tc.refusals {
+					refused++
+					events.add("refused-patch:" + patch)
+					return true, nil, errors.New("the API server did not answer")
+				}
+				events.add("patch:" + patch)
+				return false, nil, nil
+			})
+
+			executor, _ := waitFinishing(t, fixture, events, nil)
+			if got := len(executor.finished()); got != tc.finishes {
+				t.Fatalf("the pause container was ended %d times, want %d: %q", got, tc.finishes, events.list())
+			}
+			mu.Lock()
+			gotRefused := refused
+			mu.Unlock()
+			if gotRefused != tc.refusals {
+				t.Fatalf("%d patches were refused, want %d: %q", gotRefused, tc.refusals, events.list())
+			}
+			_, annotated := fixture.pod(t).Annotations[exitStatusAnnotationKey]
+			if annotated != tc.annotated {
+				t.Fatalf("the Pod carries its exit status: %t, want %t", annotated, tc.annotated)
+			}
+		})
+	}
+}

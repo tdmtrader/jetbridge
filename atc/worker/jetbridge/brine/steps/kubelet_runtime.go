@@ -208,9 +208,41 @@ func kubeletActiveCancellation(ctx context.Context, in RunOutputRuntime, executo
 	// Otherwise the Pod still runs, and the probe says the command ran once
 	// and left no live descendant.
 	if _, owed := current.Annotations["concourse.ci/pause-finish-owed"]; owed {
-		return kubeletFinishedPod(ctx, in, name, pod.UID)
+		if err = kubeletFinishedPod(ctx, in, name, pod.UID); err != nil {
+			return err
+		}
+		// /tmp/run-started went with the container. The ran-once proof is
+		// the node's instead: its journal claims a start once (O_EXCL), and
+		// its acknowledged outcome names this Pod and is the exit status the
+		// Pod carries.
+		return kubeletAcknowledgedOnce(ctx, in, a.Identity, name, pod.UID)
 	}
 	return kubeletProbe(ctx, executor, in.Config.Namespace, name, `test "$(cat /tmp/run-started)" = x; P=$(cat /tmp/run-child); test ! -f /proc/$P/stat || awk '$3 != "Z" { exit 1 }' /proc/$P/stat`)
+}
+
+// kubeletAcknowledgedOnce requires the node's authoritative outcome for the
+// execution to name the original Pod and to be the exit status on that Pod.
+func kubeletAcknowledgedOnce(ctx context.Context, in RunOutputRuntime, identity executioncontrol.Identity, name string, uid types.UID) error {
+	client := jetbridge.NewOutputControlClient(in.Start.Daemon.Output.URL, in.Start.Daemon.HTTP, in.Start.Daemon.Minter)
+	classified, err := client.Classify(ctx, identity)
+	if err != nil {
+		return err
+	}
+	ack := classified.Acknowledgement
+	if !classified.Classification.Authoritative() || ack == nil || ack.Outcome == nil {
+		return fmt.Errorf("the node holds no acknowledged outcome for the finished step: %s", classified.Classification)
+	}
+	if string(ack.PodUID) != string(uid) {
+		return fmt.Errorf("the node's outcome names Pod %s, not the original %s", ack.PodUID, uid)
+	}
+	pod, err := in.Client.CoreV1().Pods(in.Config.Namespace).Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		return err
+	}
+	if got, want := pod.Annotations["concourse.ci/exit-status"], fmt.Sprint(ack.Outcome.ExitCode); got != want {
+		return fmt.Errorf("the Pod carries exit status %q, the node acknowledged %s", got, want)
+	}
+	return nil
 }
 
 // kubeletFinishedPod waits for a Pod whose end was owed to be Succeeded: the
