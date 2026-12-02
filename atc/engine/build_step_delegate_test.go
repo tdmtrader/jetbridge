@@ -783,18 +783,15 @@ var _ = Describe("BuildStepDelegate", func() {
 			Context("when the source sets a field the native resolve does not understand", func() {
 				var fakeResolver *imageresolvertesting.FakeResolver
 
-				BeforeEach(func() {
-					registryGetPlan.Get.Source = atc.Source{"repository": "my-registry/my-image", "ca_certs": []any{"-----BEGIN CERTIFICATE-----"}}
-					registryCheckPlan.Check.Source = registryGetPlan.Get.Source
-					fakeResolver = new(imageresolvertesting.FakeResolver)
-					fakeResolver.ResolveReturns("sha256:never", nil)
-
-					nativeDelegate = engine.NewBuildStepDelegate(
+				// A registry-image get skips the download (atc.FetchImagePlan),
+				// and a skip-download get registers no artifact (a nil one).
+				skipDownloadDelegate := func(credVars vars.Variables) exec.BuildStepDelegate {
+					return engine.NewBuildStepDelegate(
 						realBuild, planID, exec.NewRunState(func(p atc.Plan) exec.Step {
 							runPlans = append(runPlans, p)
 							step := new(scriptedStep)
 							step.RunStub = func(_ context.Context, state exec.RunState) (bool, error) {
-								state.ArtifactRepository().RegisterArtifact("image", runtimetest.NewVolume("fallback-image-handle"), false)
+								state.ArtifactRepository().RegisterArtifact("image", nil, false)
 								state.StoreResult(registryGetPlan.ID, exec.GetResult{
 									Name:          "image",
 									ResourceCache: fallbackCache,
@@ -802,18 +799,44 @@ var _ = Describe("BuildStepDelegate", func() {
 								return true, nil
 							}
 							return step
-						}, nil), fakeClock, false,
+						}, credVars), fakeClock, false,
 						engine.WithResourceFactories(fixture.ResourceConfigFactory, fixture.ResourceCacheFactory, fakeResolver),
 					)
+				}
+
+				BeforeEach(func() {
+					registryGetPlan.Get.Source = atc.Source{"repository": "my-registry/my-image", "ca_certs": []any{"-----BEGIN CERTIFICATE-----"}}
+					registryCheckPlan.Check.Source = registryGetPlan.Get.Source
+					fakeResolver = new(imageresolvertesting.FakeResolver)
+					fakeResolver.ResolveReturns("sha256:never", nil)
+					nativeDelegate = skipDownloadDelegate(nil)
 				})
 
 				It("runs the image's check and get plans instead of resolving natively", func() {
-					_, cache, err := nativeDelegate.FetchImage(context.TODO(), *registryGetPlan, registryCheckPlan, false)
+					spec, cache, err := nativeDelegate.FetchImage(context.TODO(), *registryGetPlan, registryCheckPlan, false)
 					Expect(err).ToNot(HaveOccurred())
 
 					Expect(fakeResolver.ResolveCallCount()).To(BeZero())
 					Expect(runPlans).To(HaveLen(2))
 					Expect(cache.ID()).To(Equal(fallbackCache.ID()))
+					Expect(spec.ImageArtifact).To(BeNil())
+					Expect(spec.ImageURL).To(Equal("docker:///my-registry/my-image@sha256:fallback"))
+				})
+
+				Context("when the repository is a ((var))", func() {
+					BeforeEach(func() {
+						registryGetPlan.Get.Source = atc.Source{"repository": "((registry))/my-image", "ca_certs": []any{"-----BEGIN CERTIFICATE-----"}}
+						registryCheckPlan.Check.Source = registryGetPlan.Get.Source
+						nativeDelegate = skipDownloadDelegate(vars.StaticVariables{"registry": "registry.example"})
+					})
+
+					It("builds the image URL from the evaluated source", func() {
+						spec, _, err := nativeDelegate.FetchImage(context.TODO(), *registryGetPlan, registryCheckPlan, false)
+						Expect(err).ToNot(HaveOccurred())
+
+						Expect(fakeResolver.ResolveCallCount()).To(BeZero())
+						Expect(spec.ImageURL).To(Equal("docker:///registry.example/my-image@sha256:fallback"))
+					})
 				})
 			})
 

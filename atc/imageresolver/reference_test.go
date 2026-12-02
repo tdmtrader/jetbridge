@@ -70,7 +70,8 @@ func TestSourceFieldsNotResolvedNatively(t *testing.T) {
 		"ca_certs":               {atc.Source{"repository": "tool", "ca_certs": []any{"-----BEGIN CERTIFICATE-----"}}, []string{"ca_certs"}},
 		"several, sorted":        {atc.Source{"repository": "tool", "tag_regex": "^1", "aws_region": "us-east-1", "registry_mirror": map[string]any{"host": "m"}}, []string{"aws_region", "registry_mirror", "tag_regex"}},
 		"zero values are unset":  {atc.Source{"repository": "tool", "debug": false, "ca_certs": []any{}, "tag_regex": "", "registry_mirror": map[string]any{}, "variant": nil}, nil},
-		"debug true":             {atc.Source{"repository": "tool", "debug": true}, []string{"debug"}},
+		"debug is ignorable":     {atc.Source{"repository": "tool", "debug": true}, nil},
+		"platform is not":        {atc.Source{"repository": "tool", "debug": true, "platform": map[string]any{"architecture": "arm64"}}, []string{"platform"}},
 		"numeric tag":            {atc.Source{"repository": "tool", "tag": float64(7)}, []string{"tag"}},
 		"insecure not a boolean": {atc.Source{"repository": "tool", "insecure": "true"}, []string{"insecure"}},
 	} {

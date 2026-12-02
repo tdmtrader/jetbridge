@@ -356,7 +356,18 @@ func (delegate *buildStepDelegate) FetchImage(
 	if result.ResourceCache != nil {
 		version = result.ResourceCache.Version()
 	}
-	imageURL := imageURLFromSource(getPlan.Get.Type, getPlan.Get.Source, version)
+	// A registry-image URL is built from the evaluated source, as the
+	// metadata path's is: a repository of ((registry))/thing must reach
+	// kubelet as the registry. Other types yield no URL, so their source is
+	// not evaluated again here.
+	var imageURL string
+	if getPlan.Get.Type == "registry-image" {
+		source, err := creds.NewSource(delegate.state, getPlan.Get.Source).Evaluate()
+		if err != nil {
+			return runtime.ImageSpec{}, nil, fmt.Errorf("evaluate source: %w", err)
+		}
+		imageURL = imageURLFromSource(getPlan.Get.Type, source, version)
+	}
 
 	spec := runtime.ImageSpec{
 		ImageArtifact: artifact,
