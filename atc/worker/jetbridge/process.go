@@ -9,7 +9,6 @@ import (
 
 	"github.com/concourse/concourse/atc/runtime"
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 )
 
 // Compile-time checks that Process types satisfy runtime.Process.
@@ -124,19 +123,6 @@ func interruptionErrorForPod(pod *corev1.Pod, deleted bool, cause error) runtime
 		cause = fmt.Errorf("pod interrupted: %s", reason)
 	}
 	return runtime.NewInterruptionError(reason, cause)
-}
-
-func interruptionErrorForPodFailure(pod *corev1.Pod, fetchErr, cause error) runtime.InterruptionError {
-	if interruption := interruptionErrorForPod(pod, false, cause); interruption != nil {
-		return interruption
-	}
-	if apierrors.IsNotFound(fetchErr) {
-		return runtime.NewInterruptionError(
-			runtime.InterruptionPodDeleted,
-			fmt.Errorf("pod deleted while the process transport was active: %v: %w", fetchErr, cause),
-		)
-	}
-	return nil
 }
 
 func preferContextCancellation(ctx context.Context, err error) error {
