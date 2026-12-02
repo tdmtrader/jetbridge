@@ -15,17 +15,19 @@ var ErrMissingRepository = errors.New("missing repository in source")
 // Reference is an image by repository and either a tag to resolve (empty for
 // "latest") or, for a reference parsed from "repository@sha256:…", the digest
 // it already carries. Auth is the basic auth a registry-image source carries,
-// nil when it carries none.
+// nil when it carries none. Insecure is the source's insecure: true, which
+// lets the registry be spoken to over plain HTTP.
 type Reference struct {
 	Repository string
 	Tag        string
 	Digest     string
 	Auth       *BasicAuth
+	Insecure   bool
 }
 
 // ReferenceFromSource reads the registry-image source conventions once for
-// every native resolution path: repository, tag, and username/password. The
-// source must already have had its ((var)) references evaluated.
+// every native resolution path: repository, tag, username/password and
+// insecure. The source must already have had its ((var)) references evaluated.
 func ReferenceFromSource(source atc.Source) (Reference, error) {
 	repository, _ := source["repository"].(string)
 	if repository == "" {
@@ -43,7 +45,9 @@ func ReferenceFromSource(source atc.Source) (Reference, error) {
 		}
 	}
 
-	return Reference{Repository: repository, Tag: tag, Auth: auth}, nil
+	insecure, _ := source["insecure"].(bool)
+
+	return Reference{Repository: repository, Tag: tag, Auth: auth, Insecure: insecure}, nil
 }
 
 // Resolve asks the resolver for the digest the reference currently names. A
@@ -52,7 +56,7 @@ func (ref Reference) Resolve(ctx context.Context, resolver Resolver) (string, er
 	if ref.Digest != "" {
 		return ref.Digest, nil
 	}
-	return resolver.Resolve(ctx, ref.Repository, ref.Tag, ref.Auth)
+	return resolver.Resolve(ctx, ref.Repository, ref.Tag, Options{Auth: ref.Auth, Insecure: ref.Insecure})
 }
 
 // ParseReference reads an image reference such as "redis:7", "myrepo/myimage",

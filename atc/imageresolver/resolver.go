@@ -18,7 +18,15 @@ type Resolver interface {
 	// Resolve takes a repository and optional tag, returning the digest.
 	// If tag is empty, "latest" is assumed.
 	// If ref is already a digest (contains @sha256:), it is returned as-is.
-	Resolve(ctx context.Context, repository string, tag string, auth *BasicAuth) (string, error)
+	Resolve(ctx context.Context, repository string, tag string, opts Options) (string, error)
+}
+
+// Options are how one resolve reaches the registry: the basic auth to send,
+// nil to use the resolver's keychain, and whether the registry may be spoken
+// to over plain HTTP (a registry-image source's insecure: true).
+type Options struct {
+	Auth     *BasicAuth
+	Insecure bool
 }
 
 // BasicAuth holds optional username/password credentials for private registries.
@@ -55,7 +63,7 @@ func NewResolver(keychain authn.Keychain, options ...remote.Option) Resolver {
 // caller with a shorter bound, such as a check timeout, keeps it.
 var resolveTimeout = time.Minute
 
-func (r *registryResolver) Resolve(ctx context.Context, repository string, tag string, auth *BasicAuth) (string, error) {
+func (r *registryResolver) Resolve(ctx context.Context, repository string, tag string, resolveOpts Options) (string, error) {
 	if repository == "" {
 		return "", errors.New("empty repository")
 	}
@@ -72,7 +80,16 @@ func (r *registryResolver) Resolve(ctx context.Context, repository string, tag s
 	}
 	ref = ref + ":" + tag
 
-	imageRef, err := name.ParseReference(ref)
+	// An insecure registry is tried over HTTPS first and then over plain
+	// HTTP, as the registry-image resource does with insecure: true. Without
+	// it, go-containerregistry speaks HTTP only to localhost, loopback and
+	// RFC 1918 addresses.
+	var parseOpts []name.Option
+	if resolveOpts.Insecure {
+		parseOpts = append(parseOpts, name.Insecure)
+	}
+
+	imageRef, err := name.ParseReference(ref, parseOpts...)
 	if err != nil {
 		return "", fmt.Errorf("parsing image reference %q: %w", ref, err)
 	}
@@ -84,7 +101,7 @@ func (r *registryResolver) Resolve(ctx context.Context, repository string, tag s
 	opts := make([]remote.Option, 0, len(r.options)+2)
 	opts = append(opts, remote.WithContext(ctx))
 
-	if auth != nil && auth.Username != "" {
+	if auth := resolveOpts.Auth; auth != nil && auth.Username != "" {
 		// Use explicit basic auth credentials.
 		opts = append(opts, remote.WithAuth(&authn.Basic{
 			Username: auth.Username,

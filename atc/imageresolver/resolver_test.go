@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -58,7 +59,7 @@ func TestResolver_TagToDigest(t *testing.T) {
 	expectedDigest := pushImage(t, host, "myrepo/myimage", "v1.0")
 
 	resolver := imageresolver.NewResolver(authn.DefaultKeychain)
-	digest, err := resolver.Resolve(context.Background(), host+"/myrepo/myimage", "v1.0", nil)
+	digest, err := resolver.Resolve(context.Background(), host+"/myrepo/myimage", "v1.0", imageresolver.Options{})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -73,7 +74,7 @@ func TestResolver_DefaultTag(t *testing.T) {
 	expectedDigest := pushImage(t, host, "myrepo/myimage", "latest")
 
 	resolver := imageresolver.NewResolver(authn.DefaultKeychain)
-	digest, err := resolver.Resolve(context.Background(), host+"/myrepo/myimage", "", nil)
+	digest, err := resolver.Resolve(context.Background(), host+"/myrepo/myimage", "", imageresolver.Options{})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -90,7 +91,7 @@ func TestResolver_AlreadyPinnedDigest(t *testing.T) {
 		context.Background(),
 		"myregistry.io/repo@sha256:abc123def456",
 		"",
-		nil,
+		imageresolver.Options{},
 	)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -126,16 +127,16 @@ func TestResolver_BasicAuth(t *testing.T) {
 	resolver := imageresolver.NewResolver(authn.DefaultKeychain)
 
 	// Without auth should fail.
-	_, err := resolver.Resolve(context.Background(), host+"/private/image", "v2.0", nil)
+	_, err := resolver.Resolve(context.Background(), host+"/private/image", "v2.0", imageresolver.Options{})
 	if err == nil {
 		t.Fatal("expected error without auth, got nil")
 	}
 
 	// With auth should succeed.
-	digest, err := resolver.Resolve(context.Background(), host+"/private/image", "v2.0", &imageresolver.BasicAuth{
+	digest, err := resolver.Resolve(context.Background(), host+"/private/image", "v2.0", imageresolver.Options{Auth: &imageresolver.BasicAuth{
 		Username: "testuser",
 		Password: "testpass",
-	})
+	}})
 	if err != nil {
 		t.Fatalf("unexpected error with auth: %v", err)
 	}
@@ -148,7 +149,7 @@ func TestResolver_BasicAuth(t *testing.T) {
 func TestResolver_EmptyRepository(t *testing.T) {
 	resolver := imageresolver.NewResolver(authn.DefaultKeychain)
 
-	_, err := resolver.Resolve(context.Background(), "", "latest", nil)
+	_, err := resolver.Resolve(context.Background(), "", "latest", imageresolver.Options{})
 	if err == nil {
 		t.Fatal("expected error for empty repository, got nil")
 	}
@@ -163,7 +164,7 @@ func TestResolver_ImageNotFound(t *testing.T) {
 
 	resolver := imageresolver.NewResolver(authn.DefaultKeychain)
 
-	_, err := resolver.Resolve(context.Background(), host+"/nonexistent/image", "v1.0", nil)
+	_, err := resolver.Resolve(context.Background(), host+"/nonexistent/image", "v1.0", imageresolver.Options{})
 	if err == nil {
 		t.Fatal("expected error for nonexistent image, got nil")
 	}
@@ -178,7 +179,7 @@ func TestResolver_CancelledContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel() // Cancel immediately.
 
-	_, err := resolver.Resolve(ctx, host+"/myrepo/myimage", "v1.0", nil)
+	_, err := resolver.Resolve(ctx, host+"/myrepo/myimage", "v1.0", imageresolver.Options{})
 	if err == nil {
 		t.Fatal("expected error for cancelled context, got nil")
 	}
@@ -202,7 +203,7 @@ func TestResolver_StalledRegistryIsBounded(t *testing.T) {
 	resolver := imageresolver.NewResolver(authn.DefaultKeychain)
 
 	start := time.Now()
-	_, err := resolver.Resolve(context.Background(), host+"/myrepo/myimage", "v1.0", nil)
+	_, err := resolver.Resolve(context.Background(), host+"/myrepo/myimage", "v1.0", imageresolver.Options{})
 	elapsed := time.Since(start)
 
 	if !errors.Is(err, context.DeadlineExceeded) {
@@ -222,7 +223,7 @@ func TestResolver_NilKeychainUsesGCPMultiKeychain(t *testing.T) {
 	expectedDigest := pushImage(t, host, "myrepo/gcptest", "v1.0")
 
 	resolver := imageresolver.NewResolver(nil) // nil → GCP multi-keychain
-	digest, err := resolver.Resolve(context.Background(), host+"/myrepo/gcptest", "v1.0", nil)
+	digest, err := resolver.Resolve(context.Background(), host+"/myrepo/gcptest", "v1.0", imageresolver.Options{})
 	if err != nil {
 		t.Fatalf("unexpected error with nil keychain: %v", err)
 	}
@@ -239,12 +240,12 @@ func TestResolver_MultipleTags(t *testing.T) {
 
 	resolver := imageresolver.NewResolver(authn.DefaultKeychain)
 
-	got1, err := resolver.Resolve(context.Background(), host+"/myrepo/app", "v1", nil)
+	got1, err := resolver.Resolve(context.Background(), host+"/myrepo/app", "v1", imageresolver.Options{})
 	if err != nil {
 		t.Fatalf("resolve v1: %v", err)
 	}
 
-	got2, err := resolver.Resolve(context.Background(), host+"/myrepo/app", "v2", nil)
+	got2, err := resolver.Resolve(context.Background(), host+"/myrepo/app", "v2", imageresolver.Options{})
 	if err != nil {
 		t.Fatalf("resolve v2: %v", err)
 	}
@@ -254,5 +255,58 @@ func TestResolver_MultipleTags(t *testing.T) {
 	}
 	if got2 != digestV2 {
 		t.Errorf("v2: got %q, want %q", got2, digestV2)
+	}
+}
+
+// plainHTTPRegistryByName serves a registry over plain HTTP and returns a
+// hostname for it that go-containerregistry does not already treat as
+// insecure (it speaks HTTP to localhost, loopback and RFC 1918 addresses by
+// itself), with a transport that dials that name, and only that name, to the
+// listener. The registry holds team/tool:v1, whose digest is returned.
+func plainHTTPRegistryByName(t *testing.T) (host string, transport http.RoundTripper, digest string) {
+	t.Helper()
+
+	server := httptest.NewServer(registry.New())
+	t.Cleanup(server.Close)
+	listener := strings.TrimPrefix(server.URL, "http://")
+	digest = pushImage(t, listener, "team/tool", "v1")
+
+	_, port, err := net.SplitHostPort(listener)
+	if err != nil {
+		t.Fatalf("split listener address: %v", err)
+	}
+	host = net.JoinHostPort("registry.example", port)
+
+	dialer := &net.Dialer{}
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if addr != host {
+			return nil, fmt.Errorf("test transport dials only %s, not %s", host, addr)
+		}
+		return dialer.DialContext(ctx, network, listener)
+	}
+	return host, tr, digest
+}
+
+func TestResolver_InsecureReachesAPlainHTTPRegistryByName(t *testing.T) {
+	host, transport, expectedDigest := plainHTTPRegistryByName(t)
+	resolver := imageresolver.NewResolver(authn.DefaultKeychain, remote.WithTransport(transport))
+
+	digest, err := resolver.Resolve(context.Background(), host+"/team/tool", "v1", imageresolver.Options{Insecure: true})
+	if err != nil {
+		t.Fatalf("insecure resolve against a plain-HTTP registry: %v", err)
+	}
+	if digest != expectedDigest {
+		t.Fatalf("got digest %q, want %q", digest, expectedDigest)
+	}
+}
+
+func TestResolver_SecureNeverFallsBackToPlainHTTP(t *testing.T) {
+	host, transport, _ := plainHTTPRegistryByName(t)
+	resolver := imageresolver.NewResolver(authn.DefaultKeychain, remote.WithTransport(transport))
+
+	_, err := resolver.Resolve(context.Background(), host+"/team/tool", "v1", imageresolver.Options{})
+	if err == nil || !strings.Contains(err.Error(), "HTTP response to HTTPS client") {
+		t.Fatalf("a resolve without insecure must speak only HTTPS, got: %v", err)
 	}
 }

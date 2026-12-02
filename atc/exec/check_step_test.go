@@ -1159,7 +1159,8 @@ var _ = Describe("CheckStep", func() {
 				Expect(stepOk).To(BeTrue())
 
 				Expect(fakeResolver.ResolveCallCount()).To(Equal(1))
-				_, repo, tag, auth := fakeResolver.ResolveArgsForCall(0)
+				_, repo, tag, opts := fakeResolver.ResolveArgsForCall(0)
+				auth := opts.Auth
 				Expect(repo).To(Equal("gcr.io/my-project/my-image"))
 				Expect(tag).To(Equal("latest"))
 				Expect(auth).To(BeNil())
@@ -1204,10 +1205,29 @@ var _ = Describe("CheckStep", func() {
 			It("passes BasicAuth to the resolver", func() {
 				Expect(stepErr).ToNot(HaveOccurred())
 				Expect(fakeResolver.ResolveCallCount()).To(Equal(1))
-				_, _, _, auth := fakeResolver.ResolveArgsForCall(0)
+				_, _, _, opts := fakeResolver.ResolveArgsForCall(0)
+				auth := opts.Auth
 				Expect(auth).ToNot(BeNil())
 				Expect(auth.Username).To(Equal("my-user"))
 				Expect(auth.Password).To(Equal("my-pass"))
+				Expect(opts.Insecure).To(BeFalse())
+			})
+		})
+
+		Context("with insecure: true", func() {
+			BeforeEach(func() {
+				checkPlan.Source = atc.Source{
+					"repository": "registry.example:5000/image",
+					"insecure":   true,
+				}
+				fakeResolver.ResolveReturns("sha256:deadbeef", nil)
+			})
+
+			It("tells the resolver the registry is insecure", func() {
+				Expect(stepErr).ToNot(HaveOccurred())
+				Expect(fakeResolver.ResolveCallCount()).To(Equal(1))
+				_, _, _, opts := fakeResolver.ResolveArgsForCall(0)
+				Expect(opts.Insecure).To(BeTrue())
 			})
 		})
 
@@ -1237,7 +1257,7 @@ var _ = Describe("CheckStep", func() {
 			BeforeEach(func() {
 				resolveCtxErr = nil
 				checkPlan.Timeout = "100ms"
-				fakeResolver.ResolveStub(func(rctx context.Context, _ string, _ string, _ *imageresolver.BasicAuth) (string, error) {
+				fakeResolver.ResolveStub(func(rctx context.Context, _ string, _ string, _ imageresolver.Options) (string, error) {
 					select {
 					case <-rctx.Done():
 						resolveCtxErr = rctx.Err()

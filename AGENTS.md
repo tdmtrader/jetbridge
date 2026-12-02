@@ -57,10 +57,10 @@ check build's would be. A resource whose `((var))` does not evaluate gets an ord
 build, which reports why; a resource type whose `((var))` does not evaluate records
 nothing, and is evaluated and logged again on every scan.
 
-**Native resolution reads only `repository`, `tag`, `username` and `password`, and
-silently ignores everything else — including `insecure` and `ca_certs`.** `atc.Source` is
-an unvalidated `map[string]any`, so a pipeline setting `insecure: true` is accepted and
-does nothing. The symptom is an x509 error from a resource whose YAML plainly handles it,
+**Native resolution reads only `repository`, `tag`, `username`, `password` and
+`insecure`, and silently ignores everything else — including `ca_certs`.** `atc.Source` is
+an unvalidated `map[string]any`, so a pipeline setting `ca_certs` is accepted and does
+nothing. The symptom is an x509 error from a resource whose YAML plainly handles it,
 with no container to hijack.
 
 **A task step's `vars:` block is ignored unless the step uses `file:`.** The inline

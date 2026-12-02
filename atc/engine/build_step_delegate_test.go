@@ -640,7 +640,8 @@ var _ = Describe("BuildStepDelegate", func() {
 
 					By("calling the resolver with correct args")
 					Expect(fakeResolver.ResolveCallCount()).To(Equal(1))
-					_, repo, tag, auth := fakeResolver.ResolveArgsForCall(0)
+					_, repo, tag, opts := fakeResolver.ResolveArgsForCall(0)
+					auth := opts.Auth
 					Expect(repo).To(Equal("my-registry/no-cache"))
 					Expect(tag).To(Equal("latest"))
 					Expect(auth).To(BeNil())
@@ -693,7 +694,8 @@ var _ = Describe("BuildStepDelegate", func() {
 					Expect(err).ToNot(HaveOccurred())
 
 					Expect(fakeResolver.ResolveCallCount()).To(Equal(1))
-					_, repo, tag, auth := fakeResolver.ResolveArgsForCall(0)
+					_, repo, tag, opts := fakeResolver.ResolveArgsForCall(0)
+					auth := opts.Auth
 					Expect(repo).To(Equal("private-registry.com/my-image"))
 					Expect(tag).To(Equal("v2"))
 					Expect(auth).ToNot(BeNil())
@@ -701,6 +703,36 @@ var _ = Describe("BuildStepDelegate", func() {
 					Expect(auth.Password).To(Equal("mypass"))
 
 					Expect(spec.ImageURL).To(Equal("docker:///private-registry.com/my-image@sha256:authed123"))
+				})
+			})
+
+			Context("when on-demand resolve of an insecure registry", func() {
+				var fakeResolver *imageresolvertesting.FakeResolver
+
+				BeforeEach(func() {
+					fakeResolver = new(imageresolvertesting.FakeResolver)
+					fakeResolver.ResolveReturns("sha256:insecure123", nil)
+
+					registryGetPlan.Get.Source = atc.Source{
+						"repository": "registry.example:5000/my-image",
+						"insecure":   true,
+					}
+					registryCheckPlan.Check.Source = registryGetPlan.Get.Source
+
+					nativeDelegate = engine.NewBuildStepDelegate(
+						realBuild, planID, exec.NewRunState(func(p atc.Plan) exec.Step { return new(scriptedStep) }, nil), fakeClock, false,
+						engine.WithResourceFactories(fixture.ResourceConfigFactory, fixture.ResourceCacheFactory, fakeResolver),
+					)
+				})
+
+				It("tells the resolver the registry is insecure", func() {
+					spec, _, err := nativeDelegate.FetchImage(context.TODO(), *registryGetPlan, registryCheckPlan, false)
+					Expect(err).ToNot(HaveOccurred())
+
+					Expect(fakeResolver.ResolveCallCount()).To(Equal(1))
+					_, _, _, opts := fakeResolver.ResolveArgsForCall(0)
+					Expect(opts.Insecure).To(BeTrue())
+					Expect(spec.ImageURL).To(Equal("docker:///registry.example:5000/my-image@sha256:insecure123"))
 				})
 			})
 
