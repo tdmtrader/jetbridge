@@ -40,13 +40,20 @@ The pause container of a Run's finished task ends; its pod object stays.
   reads each such pod it retains again and, if it is the same pod (UID) and
   still running, sends the signal: at most ten pods within thirty seconds a
   pass, so pods on a node that does not answer an exec cannot hold up the
-  pass, and a pod that keeps failing is logged once. Once the pod is terminal
-  the mark is ignored.
+  pass, pods whose end has not failed before go first, and a pod that keeps
+  failing is logged once. Once the pod is terminal the mark is ignored. The
+  patch is tried twice, each on its own ten-second bound, so one transient
+  API error does not lose the exit status; the signal still waits for a
+  marked patch that landed.
 - **Never on a host.** `kill -TERM 1` run outside a pod signals that host's
   PID 1. Every test executor that runs execs as host processes refuses it
   (`IsPausePodFinish`); brine's local executor writes the Succeeded status a
-  kubelet would instead. A guard test fails for any new executor that does
-  neither nor says why it runs nothing on the host.
+  kubelet would instead. A guard test walks the whole repository, the root
+  module and the nested brine module, for every method named `ExecInPod`, and
+  fails for one that neither consults `IsPausePodFinish` nor is listed with
+  why it runs nothing on the host. It sees methods named `ExecInPod` only: an
+  executor built another way (a function adapter, a type from outside the
+  repository) is not covered.
 - **No delete.** The pod object, its annotations and the step params Secret
   it owns stay until the build ends and the reaper collects them, as before.
   The artifact daemon's sweeper spares a step directory while its pod object
@@ -106,7 +113,7 @@ selected capture.
   Ending it there is a follow-up.
 - Run answers a terminal pod that carries the mark; a pod that carries the
   mark and is not yet terminal -- the signal sent, the kubelet not done --
-  treated as a running pod. Run is reached only when Attach's read of the pod
+  is treated as a running pod. Run is reached only when Attach's read of the pod
   failed; reached in that instant, the step's recorded start keeps the
   command from running again, but the pod, once terminal, may be replaced.
   Closing that race is a follow-up.
