@@ -21,7 +21,7 @@ import (
 
 type stepPodsFunc func(context.Context) (map[string]struct{}, error)
 
-func (f stepPodsFunc) Live(ctx context.Context) (map[string]struct{}, error) { return f(ctx) }
+func (f stepPodsFunc) Present(ctx context.Context) (map[string]struct{}, error) { return f(ctx) }
 
 func liveHandles(handles ...string) daemon.StepPods {
 	return stepPodsFunc(func(context.Context) (map[string]struct{}, error) {
@@ -110,10 +110,11 @@ func TestSweeper_SparesEveryStepDirectoryWhenThePodViewFails(t *testing.T) {
 
 // The in-cluster view: this node's step pods in the task namespace, named by
 // the concourse.ci/handle label the web stamps on every step pod. A pod whose
-// containers have all terminated is no longer a writer; a pod on another node
-// is not this daemon's. The fake clientset ignores FieldSelector, so the
-// in-code Spec.NodeName re-check is what excludes the other node's pod here.
-func TestNodePods_ListsTheHandlesOfThisNodesUnterminatedStepPods(t *testing.T) {
+// containers have all terminated is still present -- its build's later steps
+// read its outputs until the build ends and the pod is deleted; a pod on
+// another node is not this daemon's. The fake clientset ignores FieldSelector,
+// so the in-code Spec.NodeName re-check is what excludes the other node's pod.
+func TestNodePods_ListsTheHandlesOfThisNodesStepPodsTerminalOrNot(t *testing.T) {
 	pod := func(name, handle, node string, terminated bool) *corev1.Pod {
 		state := corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}
 		if terminated {
@@ -132,21 +133,21 @@ func TestNodePods_ListsTheHandlesOfThisNodesUnterminatedStepPods(t *testing.T) {
 		&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "unlabelled", Namespace: "tasks"}, Spec: corev1.PodSpec{NodeName: "node-a"}},
 	)
 
-	live, err := outputplane.NewNodePods(client, "tasks", "node-a").Live(context.Background())
+	present, err := outputplane.NewNodePods(client, "tasks", "node-a").Present(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := live["h-running"]; !ok {
-		t.Errorf("the running step pod's handle is missing from %v", live)
+	if _, ok := present["h-running"]; !ok {
+		t.Errorf("the running step pod's handle is missing from %v", present)
 	}
-	if _, ok := live["h-done"]; ok {
-		t.Errorf("a terminated step pod's handle is reported live: %v", live)
+	if _, ok := present["h-done"]; !ok {
+		t.Errorf("a terminated step pod still on the node is missing from %v", present)
 	}
-	if _, ok := live["h-elsewhere"]; ok {
-		t.Errorf("another node's step pod is reported live here: %v", live)
+	if _, ok := present["h-elsewhere"]; ok {
+		t.Errorf("another node's step pod is reported present here: %v", present)
 	}
-	if len(live) != 1 {
-		t.Errorf("want exactly one live handle, got %v", live)
+	if len(present) != 2 {
+		t.Errorf("want exactly two present handles, got %v", present)
 	}
 }
 
@@ -163,5 +164,36 @@ func TestProbeStepPods_FailsWhenTheNodesStepPodsCannotBeListed(t *testing.T) {
 	}
 	if err := daemon.ProbeStepPods(context.Background(), outputplane.NewNodePods(fake.NewSimpleClientset(), "tasks", "node-a")); err != nil {
 		t.Fatalf("an empty, readable node probed unhealthy: %v", err)
+	}
+}
+
+// A finished step's pod may end before its build does: its container exits and
+// the pod is Succeeded, but the pod object stays on the node until the build
+// ends and the web deletes it. Its directory holds the outputs later steps of
+// that build still read, so the sweep spares it for as long as the pod object
+// is here, terminal or not. Once the pod is gone the directory ages by TTL.
+func TestSweeper_SparesTheDirectoryOfAStepWhosePodHasSucceededButIsStillOnTheNode(t *testing.T) {
+	storagePath := t.TempDir()
+	succeeded := expiredStepDir(t, storagePath, "succeeded-handle")
+	gone := expiredStepDir(t, storagePath, "gone-handle")
+
+	client := fake.NewSimpleClientset(&corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "succeeded", Namespace: "tasks", Labels: map[string]string{"concourse.ci/handle": "succeeded-handle"}},
+		Spec:       corev1.PodSpec{NodeName: "node-a", Containers: []corev1.Container{{Name: "main"}}},
+		Status: corev1.PodStatus{Phase: corev1.PodSucceeded, ContainerStatuses: []corev1.ContainerStatus{{
+			Name: "main", State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 0}},
+		}}},
+	})
+
+	sweeper := daemon.NewSweeper(lagertest.NewTestLogger("sweeper"), storagePath, 2*time.Hour, 5*time.Minute, nil)
+	sweeper.SetStepPods(outputplane.NewNodePods(client, "tasks", "node-a"))
+
+	sweeper.SweepOnce()
+
+	if _, err := os.Stat(filepath.Join(succeeded, "output", "file.txt")); err != nil {
+		t.Errorf("the directory of a Succeeded step pod still on the node was swept: %v", err)
+	}
+	if _, err := os.Stat(gone); !os.IsNotExist(err) {
+		t.Errorf("the expired directory of a step with no pod on the node was not swept (err=%v)", err)
 	}
 }
