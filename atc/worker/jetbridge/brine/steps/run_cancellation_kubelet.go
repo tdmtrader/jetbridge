@@ -54,7 +54,7 @@ func RunCancellationKubeletDefinitions() []brine.StepDefinition {
 			defer cancel()
 			return CancellationLeaseResult{Err: kubeletActiveCancellation(ctx, in.RunOutputRuntime, in.Executor, command == "TERM-resistant")}, nil
 		}),
-		CheckThat[CancellationLeaseResult]("the command stops with an exact acknowledgement and keeps its Pod", func(in CancellationLeaseResult) error { return in.Err }),
+		CheckThat[CancellationLeaseResult]("the command stops with an exact acknowledgement and its Pod object stays", func(in CancellationLeaseResult) error { return in.Err }),
 		brine.DefineMap[KubeletRun, CancellationLeaseResult]("cancellation meets a selected-output producer whose output daemon is down", func(in KubeletRun, _ brine.Params, _ *brine.Recorder) (CancellationLeaseResult, error) {
 			return CancellationLeaseResult{Err: kubeletProvisionalSourceSurvives(in)}, nil
 		}),
