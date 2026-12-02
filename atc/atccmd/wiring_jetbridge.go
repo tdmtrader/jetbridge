@@ -70,6 +70,9 @@ func (cmd *RunCommand) jetbridgeComponents(logger lager.Logger, dbConn db.DbConn
 		// only thing that lets a restarted web resume the plan instead of
 		// re-executing the step.
 		k8sReaper.SetBuildLookup(dbBuildFactory)
+		// A finished Run task's pause container is ended by the Wait that
+		// recorded its outcome; when that web died first, by the reaper.
+		k8sReaper.SetExecutor(jetbridge.NewSPDYExecutor(k8sClientset, rt.restConfig))
 		components = append(components, RunnableComponent{
 			Component: atc.Component{
 				Name: atc.ComponentK8sWorkerReaper,
