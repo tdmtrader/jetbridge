@@ -349,24 +349,9 @@ func TestACaptureSelectedExecPodIsDeletedGracefullySoTheSealCompletes(t *testing
 	}
 }
 
-// The other half: an exact execution that selected no capture keeps today's
-// behaviour. Its pause Pod outlives Wait (fly hijack can still exec into it)
-// and the reaper collects it once its build is over.
-func TestAnExactExecPodWithNoCaptureOutlivesItsCommand(t *testing.T) {
-	fixture := newExactPausePodFixture(t, false)
-	deletes := recordPodDeletes(fixture.clientset)
-
-	if result := fixture.wait(t); result.ExitStatus != 0 {
-		t.Fatalf("the step exited %d", result.ExitStatus)
-	}
-	if len(deletes.options) != 0 {
-		t.Fatalf("a step with no capture had its pause Pod deleted %d times", len(deletes.options))
-	}
-	if _, err := fixture.clientset.CoreV1().Pods("test-ns").Get(t.Context(), "capture-pod",
-		metav1.GetOptions{}); err != nil {
-		t.Fatalf("a step with no capture lost its pause Pod: %v", err)
-	}
-}
+// The other half -- an exact execution that selected no capture -- is in
+// pause_pod_finish_test.go: its pause container is ended, never deleted, and
+// its Pod object stays until its build is over.
 
 // The reaper is the retry. A capture-selected Pod with an exit status -- which
 // only an acknowledged outcome writes -- is deleted gracefully even while its
