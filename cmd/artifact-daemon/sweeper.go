@@ -14,10 +14,10 @@ import (
 // Sweeper periodically removes expired artifacts from the hostPath storage.
 // It sweeps /steps/<handle>/ directories: removed if the dir mtime exceeds the
 // TTL. Reads (resolve, GET) refresh the mtime, so only artifacts nothing has
-// touched for a full TTL are removed. A step whose pod is still running on
-// this node touches nothing while it runs, so the sweep asks the node and
-// refreshes the mtime itself: the TTL counts from the last pass that saw the
-// pod alive. Nothing else under the storage root is swept: a step directory
+// touched for a full TTL are removed. A step whose pod is still on this node
+// -- running, or finished and kept until its build ends -- may touch nothing
+// for hours, so the sweep asks the node and refreshes the mtime itself: the
+// TTL counts from the last pass that saw the pod object. Nothing else under the storage root is swept: a step directory
 // is the only thing the artifact daemon stores with a lifetime of its own.
 type Sweeper struct {
 	logger      lager.Logger
@@ -42,7 +42,7 @@ type Sweeper struct {
 	sourceLedger *outputplane.Classifier
 
 	// stepPods is this node's step pod view. Nil (a daemon with no Kubernetes
-	// client) protects no running step; main wires it whenever it can.
+	// client) protects no step whose pod is on the node; main wires it whenever it can.
 	stepPods StepPods
 }
 
@@ -101,12 +101,12 @@ func (s *Sweeper) sweep() {
 	entries, err := os.ReadDir(stepsDir)
 	if err == nil {
 		// One list per pass. A pod view that cannot be read spares every step
-		// directory this pass -- a running step's directory is not worth a
+		// directory this pass -- a present step's directory is not worth a
 		// disk's worth of expired ones -- and restarts no clock, so the next
 		// pass that can read it decides on the original mtimes.
-		live, liveErr := s.liveStepPods()
-		if liveErr != nil {
-			logger.Error("step-pods-unavailable", liveErr)
+		present, presentErr := s.presentStepPods()
+		if presentErr != nil {
+			logger.Error("step-pods-unavailable", presentErr)
 		}
 		now := time.Now()
 		for _, entry := range entries {
@@ -121,14 +121,14 @@ func (s *Sweeper) sweep() {
 			if !info.ModTime().Before(cutoff) {
 				continue
 			}
-			if liveErr != nil {
+			if presentErr != nil {
 				continue
 			}
-			if _, running := live[entry.Name()]; running {
+			if _, onNode := present[entry.Name()]; onNode {
 				if err := os.Chtimes(handleDir, now, now); err != nil {
-					logger.Error("failed-to-refresh-running-step-dir", err, lager.Data{"path": handleDir})
+					logger.Error("failed-to-refresh-present-step-dir", err, lager.Data{"path": handleDir})
 				}
-				logger.Debug("spared-running-step-dir", lager.Data{"path": handleDir})
+				logger.Debug("spared-present-step-dir", lager.Data{"path": handleDir})
 				continue
 			}
 			if s.removeStepDir(logger, handleDir, entry.Name(), cutoff) {
@@ -142,15 +142,15 @@ func (s *Sweeper) sweep() {
 	}
 }
 
-// liveStepPods asks the node which step pods are still running. Without a
-// view there are none to spare.
-func (s *Sweeper) liveStepPods() (map[string]struct{}, error) {
+// presentStepPods asks the node which step pods are still on it, terminal or
+// not. Without a view there are none to spare.
+func (s *Sweeper) presentStepPods() (map[string]struct{}, error) {
 	if s.stepPods == nil {
 		return nil, nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	return s.stepPods.Live(ctx)
+	return s.stepPods.Present(ctx)
 }
 
 // removeStepDir deletes an expired step directory, coordinating with

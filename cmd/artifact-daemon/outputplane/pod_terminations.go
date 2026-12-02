@@ -23,7 +23,7 @@ const handleLabelKey = "concourse.ci/handle"
 
 // NodePods is the daemon's one view of this node's own Pods in the step pod
 // namespace: the capture seal asks it whether a producing Pod has terminated,
-// the TTL sweep which step pods are still live. It has get/list on Pods and
+// the TTL sweep which step pods are still on the node. It has get/list on Pods and
 // nothing that changes one: neither ends a Pod to get its answer.
 type NodePods struct {
 	client    kubernetes.Interface
@@ -67,24 +67,28 @@ func (pods *NodePods) Terminated(ctx context.Context, uid executioncontrol.PodUI
 	return true, nil
 }
 
-// Live returns the handles of this node's step pods that have not terminated:
-// a container of each may still read its inputs or write its outputs under
-// steps/<handle>.
-func (pods *NodePods) Live(ctx context.Context) (map[string]struct{}, error) {
+// Present returns the handles of this node's step pods whose Pod object is
+// still on the node, terminal or not. A finished step's pod can be Succeeded
+// long before its build ends -- the web ends a finished Run task's pause pod
+// and keeps the object until the build does -- and later steps of that build
+// still read the outputs under steps/<handle>. So the sweep spares a directory
+// while its pod exists, not only while it runs. The capture seal asks
+// Terminated, never this: a Pod that is present but terminated has no writer.
+func (pods *NodePods) Present(ctx context.Context) (map[string]struct{}, error) {
 	items, err := pods.list(ctx, handleLabelKey)
 	if err != nil {
 		return nil, fmt.Errorf("listing this node's step pods: %w", err)
 	}
-	live := map[string]struct{}{}
+	present := map[string]struct{}{}
 	for i := range items {
 		pod := &items[i]
 		handle := pod.Labels[handleLabelKey]
-		if handle == "" || pod.Spec.NodeName != pods.node || PodTerminated(pod) {
+		if handle == "" || pod.Spec.NodeName != pods.node {
 			continue
 		}
-		live[handle] = struct{}{}
+		present[handle] = struct{}{}
 	}
-	return live, nil
+	return present, nil
 }
 
 // PodTerminated is the one definition of "every writer has stopped" for a Pod:
