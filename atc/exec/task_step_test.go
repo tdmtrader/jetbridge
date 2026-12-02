@@ -1735,7 +1735,7 @@ var _ = Describe("TaskStep", func() {
 
 			BeforeEach(func() {
 				fakeResolver = &imageresolvertesting.FakeResolver{}
-				fakeResolver.ResolveStub(func(ctx context.Context, repo string, tag string, auth *imageresolver.BasicAuth) (string, error) {
+				fakeResolver.ResolveStub(func(ctx context.Context, repo string, tag string, auth imageresolver.Options) (string, error) {
 					return "sha256:resolved" + repo + tag, nil
 				})
 
@@ -1811,7 +1811,7 @@ var _ = Describe("TaskStep", func() {
 
 			BeforeEach(func() {
 				fakeResolver = &imageresolvertesting.FakeResolver{}
-				fakeResolver.ResolveStub(func(ctx context.Context, repo string, tag string, auth *imageresolver.BasicAuth) (string, error) {
+				fakeResolver.ResolveStub(func(ctx context.Context, repo string, tag string, auth imageresolver.Options) (string, error) {
 					return "sha256:stripped" + repo + tag, nil
 				})
 
@@ -1845,7 +1845,7 @@ var _ = Describe("TaskStep", func() {
 
 			BeforeEach(func() {
 				fakeResolver = &imageresolvertesting.FakeResolver{}
-				fakeResolver.ResolveStub(func(ctx context.Context, repo string, tag string, auth *imageresolver.BasicAuth) (string, error) {
+				fakeResolver.ResolveStub(func(ctx context.Context, repo string, tag string, auth imageresolver.Options) (string, error) {
 					return "sha256:stripped" + repo + tag, nil
 				})
 
@@ -1874,7 +1874,7 @@ var _ = Describe("TaskStep", func() {
 
 			BeforeEach(func() {
 				fakeResolver = &imageresolvertesting.FakeResolver{}
-				fakeResolver.ResolveStub(func(ctx context.Context, repo string, tag string, auth *imageresolver.BasicAuth) (string, error) {
+				fakeResolver.ResolveStub(func(ctx context.Context, repo string, tag string, auth imageresolver.Options) (string, error) {
 					return "sha256:stripped" + repo + tag, nil
 				})
 

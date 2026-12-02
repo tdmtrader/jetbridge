@@ -9,7 +9,7 @@ import (
 
 type FakeResolver struct {
 	mutex       sync.Mutex
-	resolveStub func(context.Context, string, string, *imageresolver.BasicAuth) (string, error)
+	resolveStub func(context.Context, string, string, imageresolver.Options) (string, error)
 	calls       []resolveCall
 	returns     struct {
 		digest string
@@ -21,23 +21,23 @@ type resolveCall struct {
 	Ctx        context.Context
 	Repository string
 	Tag        string
-	Auth       *imageresolver.BasicAuth
+	Opts       imageresolver.Options
 }
 
-func (f *FakeResolver) Resolve(ctx context.Context, repository string, tag string, auth *imageresolver.BasicAuth) (string, error) {
+func (f *FakeResolver) Resolve(ctx context.Context, repository string, tag string, opts imageresolver.Options) (string, error) {
 	f.mutex.Lock()
 	f.calls = append(f.calls, resolveCall{
 		Ctx:        ctx,
 		Repository: repository,
 		Tag:        tag,
-		Auth:       auth,
+		Opts:       opts,
 	})
 	stub := f.resolveStub
 	ret := f.returns
 	f.mutex.Unlock()
 
 	if stub != nil {
-		return stub(ctx, repository, tag, auth)
+		return stub(ctx, repository, tag, opts)
 	}
 	return ret.digest, ret.err
 }
@@ -48,11 +48,11 @@ func (f *FakeResolver) ResolveCallCount() int {
 	return len(f.calls)
 }
 
-func (f *FakeResolver) ResolveArgsForCall(i int) (context.Context, string, string, *imageresolver.BasicAuth) {
+func (f *FakeResolver) ResolveArgsForCall(i int) (context.Context, string, string, imageresolver.Options) {
 	f.mutex.Lock()
 	defer f.mutex.Unlock()
 	c := f.calls[i]
-	return c.Ctx, c.Repository, c.Tag, c.Auth
+	return c.Ctx, c.Repository, c.Tag, c.Opts
 }
 
 func (f *FakeResolver) ResolveReturns(digest string, err error) {
@@ -63,7 +63,7 @@ func (f *FakeResolver) ResolveReturns(digest string, err error) {
 	f.resolveStub = nil
 }
 
-func (f *FakeResolver) ResolveStub(stub func(context.Context, string, string, *imageresolver.BasicAuth) (string, error)) {
+func (f *FakeResolver) ResolveStub(stub func(context.Context, string, string, imageresolver.Options) (string, error)) {
 	f.mutex.Lock()
 	defer f.mutex.Unlock()
 	f.resolveStub = stub

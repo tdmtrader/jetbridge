@@ -424,7 +424,8 @@ var _ = Describe("Scanner Resource Type Resolution", func() {
 			lagertest.NewTestLogger("test"),
 		)).To(Succeed())
 		Expect(resolver.ResolveCallCount()).To(Equal(1))
-		_, repository, tag, auth := resolver.ResolveArgsForCall(0)
+		_, repository, tag, opts := resolver.ResolveArgsForCall(0)
+		auth := opts.Auth
 		Expect(repository).To(Equal("my-registry/my-image"))
 		Expect(tag).To(Equal("latest"))
 		Expect(auth).To(BeNil())
@@ -568,7 +569,8 @@ var _ = Describe("Scanner Resource Type Resolution", func() {
 			lagertest.NewTestLogger("test"),
 		)).To(Succeed())
 		Expect(resolver.ResolveCallCount()).To(Equal(1))
-		_, repository, tag, auth := resolver.ResolveArgsForCall(0)
+		_, repository, tag, opts := resolver.ResolveArgsForCall(0)
+		auth := opts.Auth
 		Expect(repository).To(Equal("private-registry/image"))
 		Expect(tag).To(Equal("v2"))
 		Expect(auth).NotTo(BeNil())
@@ -576,6 +578,28 @@ var _ = Describe("Scanner Resource Type Resolution", func() {
 		Expect(auth.Password).To(Equal("pass"))
 		scope := resolvedLidarResourceTypeScope(fixture, lidarPipelineResourceType(pipeline, resourceTypeName))
 		expectLidarLatestVersion(scope, atc.Version{"digest": "sha256:private"})
+	})
+
+	It("tells the resolver a resource type's registry is insecure", func() {
+		fixture := useLidarDB()
+		config := defaultResourceType()
+		config.Source = atc.Source{
+			"repository": "registry.example:5000/type",
+			"insecure":   true,
+		}
+		pipeline, _ := persistResourceType(fixture, teamName, pipelineName, config)
+		resolver := new(imageresolvertesting.FakeResolver)
+		resolver.ResolveReturns("sha256:insecure", nil)
+
+		Expect(runScanner(
+			fixture, fixture.CheckFactory, resolver, fixture.ResourceConfigFactory,
+			lagertest.NewTestLogger("test"),
+		)).To(Succeed())
+		Expect(resolver.ResolveCallCount()).To(Equal(1))
+		_, _, _, opts := resolver.ResolveArgsForCall(0)
+		Expect(opts.Insecure).To(BeTrue())
+		scope := resolvedLidarResourceTypeScope(fixture, lidarPipelineResourceType(pipeline, resourceTypeName))
+		expectLidarLatestVersion(scope, atc.Version{"digest": "sha256:insecure"})
 	})
 
 	It("resolves a resource type over the base resource type defaults", func() {
@@ -595,7 +619,8 @@ var _ = Describe("Scanner Resource Type Resolution", func() {
 			lagertest.NewTestLogger("test"),
 		)).To(Succeed())
 		Expect(resolver.ResolveCallCount()).To(Equal(1))
-		_, _, _, auth := resolver.ResolveArgsForCall(0)
+		_, _, _, opts := resolver.ResolveArgsForCall(0)
+		auth := opts.Auth
 		Expect(auth).NotTo(BeNil())
 		Expect(auth.Username).To(Equal("default-user"))
 		Expect(auth.Password).To(Equal("default-pass"))
@@ -876,7 +901,8 @@ var _ = Describe("Scanner Native Resource Resolution", func() {
 			lagertest.NewTestLogger("test"),
 		)).To(Succeed())
 		Expect(resolver.ResolveCallCount()).To(Equal(1))
-		_, repository, tag, auth := resolver.ResolveArgsForCall(0)
+		_, repository, tag, opts := resolver.ResolveArgsForCall(0)
+		auth := opts.Auth
 		Expect(repository).To(Equal("us-docker.pkg.dev/my-project/repo/app"))
 		Expect(tag).To(Equal("latest"))
 		Expect(auth).To(BeNil())
@@ -1014,14 +1040,39 @@ var _ = Describe("Scanner Native Resource Resolution", func() {
 			lagertest.NewTestLogger("test"),
 		)).To(Succeed())
 		Expect(resolver.ResolveCallCount()).To(Equal(1))
-		_, repository, tag, auth := resolver.ResolveArgsForCall(0)
+		_, repository, tag, opts := resolver.ResolveArgsForCall(0)
+		auth := opts.Auth
 		Expect(repository).To(Equal("private-registry/app"))
 		Expect(tag).To(Equal("v2"))
 		Expect(auth).NotTo(BeNil())
 		Expect(auth.Username).To(Equal("myuser"))
 		Expect(auth.Password).To(Equal("mypass"))
+		Expect(opts.Insecure).To(BeFalse())
 		scope := resolvedLidarResourceScope(fixture, lidarPipelineResource(pipeline, resourceName))
 		expectLidarLatestVersion(scope, atc.Version{"digest": "sha256:private"})
+	})
+
+	It("tells the resolver a native resource's registry is insecure", func() {
+		fixture := useLidarDB()
+		config := defaultResource()
+		config.Source = atc.Source{
+			"repository": "registry.example:5000/app",
+			"insecure":   true,
+		}
+		pipeline, _ := persistResource(fixture, config)
+		resolver := new(imageresolvertesting.FakeResolver)
+		resolver.ResolveReturns("sha256:insecure", nil)
+
+		Expect(runScanner(
+			fixture, fixture.CheckFactory, resolver, fixture.ResourceConfigFactory,
+			lagertest.NewTestLogger("test"),
+		)).To(Succeed())
+		Expect(resolver.ResolveCallCount()).To(Equal(1))
+		_, repository, _, opts := resolver.ResolveArgsForCall(0)
+		Expect(repository).To(Equal("registry.example:5000/app"))
+		Expect(opts.Insecure).To(BeTrue())
+		scope := resolvedLidarResourceScope(fixture, lidarPipelineResource(pipeline, resourceName))
+		expectLidarLatestVersion(scope, atc.Version{"digest": "sha256:insecure"})
 	})
 
 	It("checks a native resource whose ((var)) does not evaluate instead of resolving it", func() {
@@ -1068,7 +1119,8 @@ var _ = Describe("Scanner Native Resource Resolution", func() {
 			lagertest.NewTestLogger("test"),
 		)).To(Succeed())
 		Expect(resolver.ResolveCallCount()).To(Equal(1))
-		_, _, _, auth := resolver.ResolveArgsForCall(0)
+		_, _, _, opts := resolver.ResolveArgsForCall(0)
+		auth := opts.Auth
 		Expect(auth).NotTo(BeNil())
 		Expect(auth.Username).To(Equal("myuser"))
 		Expect(auth.Password).To(Equal("default-pass"))
@@ -1236,7 +1288,7 @@ var _ = Describe("Scanner Native Resource Resolution", func() {
 		Expect(err).NotTo(HaveOccurred())
 		resolving := make(chan struct{})
 		resolver := new(imageresolvertesting.FakeResolver)
-		resolver.ResolveStub(func(ctx context.Context, _, _ string, _ *imageresolver.BasicAuth) (string, error) {
+		resolver.ResolveStub(func(ctx context.Context, _, _ string, _ imageresolver.Options) (string, error) {
 			close(resolving)
 			<-ctx.Done()
 			return "", ctx.Err()
@@ -1522,7 +1574,8 @@ var _ = Describe("Scanner native resolution of a ((var)) source", func() {
 	expectEvaluatedResolve := func(resolver *imageresolvertesting.FakeResolver) {
 		GinkgoHelper()
 		Expect(resolver.ResolveCallCount()).To(Equal(1))
-		_, repository, tag, auth := resolver.ResolveArgsForCall(0)
+		_, repository, tag, opts := resolver.ResolveArgsForCall(0)
+		auth := opts.Auth
 		Expect(repository).To(Equal("registry.example.com/team/app"))
 		Expect(tag).To(Equal("latest"))
 		Expect(auth).NotTo(BeNil())

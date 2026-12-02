@@ -28,6 +28,33 @@ func TestReferenceFromSource(t *testing.T) {
 	}
 }
 
+func TestReferenceFromSource_InsecureReachesTheResolver(t *testing.T) {
+	ref, err := imageresolver.ReferenceFromSource(atc.Source{"repository": "registry.example/tool", "insecure": true})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !ref.Insecure {
+		t.Fatalf("insecure: true was not read, got %+v", ref)
+	}
+
+	resolver := &imageresolvertesting.FakeResolver{}
+	resolver.ResolveReturns("sha256:ab", nil)
+	if _, err := ref.Resolve(context.Background(), resolver); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if _, _, _, opts := resolver.ResolveArgsForCall(0); !opts.Insecure {
+		t.Fatalf("the resolver was not told the registry is insecure, got %+v", opts)
+	}
+
+	plain, err := imageresolver.ReferenceFromSource(atc.Source{"repository": "registry.example/tool"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if plain.Insecure {
+		t.Fatalf("a source without insecure is secure, got %+v", plain)
+	}
+}
+
 func TestReferenceFromSource_NoTagNoAuth(t *testing.T) {
 	ref, err := imageresolver.ReferenceFromSource(atc.Source{"repository": "tool"})
 	if err != nil {
@@ -82,9 +109,9 @@ func TestParseReference(t *testing.T) {
 
 func TestPin(t *testing.T) {
 	resolver := &imageresolvertesting.FakeResolver{}
-	resolver.ResolveStub(func(_ context.Context, repository, tag string, auth *imageresolver.BasicAuth) (string, error) {
-		if auth != nil {
-			t.Fatalf("a bare reference carries no auth, got %+v", auth)
+	resolver.ResolveStub(func(_ context.Context, repository, tag string, opts imageresolver.Options) (string, error) {
+		if opts != (imageresolver.Options{}) {
+			t.Fatalf("a bare reference carries no auth and is not insecure, got %+v", opts)
 		}
 		return "sha256:" + repository + "-" + tag, nil
 	})
