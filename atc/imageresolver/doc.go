@@ -4,7 +4,8 @@
 //
 //   - a registry-image source → the digest its repository and tag currently
 //     name (Reference, ReferenceFromSource, Reference.Resolve), used by lidar,
-//     the check step's native path and the delegate's on-demand resolve;
+//     the check step's native path and the delegate's on-demand resolve, each
+//     only for a source ResolvesNatively accepts;
 //   - a registry reference → the same reference pinned to its digest
 //     (ParseReference, Pin), used by the task step for sidecar images;
 //   - a resource type → the image its step pod runs (Image,

@@ -46,8 +46,8 @@ as a batch/v1 Job instead (`step_job.go`, `Container.jobRuntime`), with no exec 
 Read `execProcess` (`exec_process.go`, `exec_readiness.go`) or `step_job.go` when
 reasoning about pod lifecycle; `Process` lives apart in `direct_process.go`.
 
-**Images are resolved in-process against the OCI registry — no check pod is ever
-created.** This diverges from upstream Concourse. A failed native resolve makes no check
+**Images are resolved in-process against the OCI registry — no check pod is created
+for a source the native resolve wholly implements.** This diverges from upstream Concourse. A failed native resolve makes no check
 build and shows no error in the UI: diagnose from web logs (`resolve-resource`,
 `failed-to-evaluate-source`, `failed-to-resolve-digest`). A resolve the registry refuses
 records a failed check end time on the resource config scope, so the check interval gates
@@ -57,11 +57,14 @@ check build's would be. A resource whose `((var))` does not evaluate gets an ord
 build, which reports why; a resource type whose `((var))` does not evaluate records
 nothing, and is evaluated and logged again on every scan.
 
-**Native resolution reads only `repository`, `tag`, `username`, `password` and
-`insecure`, and silently ignores everything else — including `ca_certs`.** `atc.Source` is
-an unvalidated `map[string]any`, so a pipeline setting `ca_certs` is accepted and does
-nothing. The symptom is an x509 error from a resource whose YAML plainly handles it,
-with no container to hijack.
+**Native resolution implements only `repository`, `tag`, `username`, `password` and
+`insecure`.** A `registry-image` source that sets any other field to a non-zero value
+(`ca_certs`, `registry_mirror`, `aws_*`, `tag_regex`, `semver_constraint`, …), or one of
+those five with a value of the wrong type, is not resolved natively: lidar and the check
+step run the resource's ordinary check in a container, and an image fetch runs its check
+and get plans. The one predicate is `imageresolver.ResolvesNatively`; a field the native
+resolve learns to implement goes in `nativeSourceFields` beside it. This includes fields
+from the base resource type defaults.
 
 **A task step's `vars:` block is ignored unless the step uses `file:`.** The inline
 `config:` branch never reads `step.plan.Vars` and the validator does not warn. It

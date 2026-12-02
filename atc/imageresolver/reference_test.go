@@ -3,6 +3,7 @@ package imageresolver_test
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/concourse/concourse/atc"
@@ -52,6 +53,51 @@ func TestReferenceFromSource_InsecureReachesTheResolver(t *testing.T) {
 	}
 	if plain.Insecure {
 		t.Fatalf("a source without insecure is secure, got %+v", plain)
+	}
+}
+
+func TestSourceFieldsNotResolvedNatively(t *testing.T) {
+	for name, tc := range map[string]struct {
+		source atc.Source
+		want   []string
+	}{
+		"plain":                  {atc.Source{"repository": "tool", "tag": "v1"}, nil},
+		"auth and insecure":      {atc.Source{"repository": "tool", "username": "u", "password": "p", "insecure": true}, nil},
+		"insecure false":         {atc.Source{"repository": "tool", "insecure": false}, nil},
+		"empty tag":              {atc.Source{"repository": "tool", "tag": ""}, nil},
+		"no repository":          {atc.Source{}, nil},
+		"semver_constraint":      {atc.Source{"repository": "tool", "semver_constraint": "~1.2"}, []string{"semver_constraint"}},
+		"ca_certs":               {atc.Source{"repository": "tool", "ca_certs": []any{"-----BEGIN CERTIFICATE-----"}}, []string{"ca_certs"}},
+		"several, sorted":        {atc.Source{"repository": "tool", "tag_regex": "^1", "aws_region": "us-east-1", "registry_mirror": map[string]any{"host": "m"}}, []string{"aws_region", "registry_mirror", "tag_regex"}},
+		"zero values are unset":  {atc.Source{"repository": "tool", "debug": false, "ca_certs": []any{}, "tag_regex": "", "registry_mirror": map[string]any{}, "variant": nil}, nil},
+		"debug true":             {atc.Source{"repository": "tool", "debug": true}, []string{"debug"}},
+		"numeric tag":            {atc.Source{"repository": "tool", "tag": float64(7)}, []string{"tag"}},
+		"insecure not a boolean": {atc.Source{"repository": "tool", "insecure": "true"}, []string{"insecure"}},
+	} {
+		got := imageresolver.SourceFieldsNotResolvedNatively(tc.source)
+		if len(got) != len(tc.want) {
+			t.Errorf("%s: got %v, want %v", name, got, tc.want)
+			continue
+		}
+		for i := range got {
+			if got[i] != tc.want[i] {
+				t.Errorf("%s: got %v, want %v", name, got, tc.want)
+				break
+			}
+		}
+		if imageresolver.ResolvesNatively(tc.source) != (len(tc.want) == 0) {
+			t.Errorf("%s: ResolvesNatively disagrees with the fields %v", name, got)
+		}
+	}
+}
+
+func TestReferenceFromSource_RefusesASourceItDoesNotUnderstand(t *testing.T) {
+	_, err := imageresolver.ReferenceFromSource(atc.Source{"repository": "tool", "semver_constraint": "~1.2"})
+	if !errors.Is(err, imageresolver.ErrSourceNotResolvedNatively) {
+		t.Fatalf("want ErrSourceNotResolvedNatively, got %v", err)
+	}
+	if err == nil || !strings.Contains(err.Error(), "semver_constraint") {
+		t.Fatalf("the error should name the field, got %v", err)
 	}
 }
 
