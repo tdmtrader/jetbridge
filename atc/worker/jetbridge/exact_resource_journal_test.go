@@ -67,6 +67,10 @@ var errStreamReset = errors.New("stream reset: the web node went away")
 
 func (executor *hostPodExecutor) ExecInPod(ctx context.Context, _, _, _ string, command []string,
 	stdin io.Reader, stdout, stderr io.Writer, _ bool, attrs ExecAttrs) error {
+	// Never on the host: there PID 1 is not a pause shell (pause_pod_finish_guard_test.go).
+	if IsPausePodFinish(command, attrs) {
+		return nil
+	}
 	if attrs.Purpose == "step-command" {
 		executor.mu.Lock()
 		executor.stepCommands = append(executor.stepCommands, command)

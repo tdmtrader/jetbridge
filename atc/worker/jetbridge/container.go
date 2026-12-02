@@ -508,6 +508,15 @@ func (c *Container) SetProperty(name string, value string) error {
 	return nil
 }
 
+// rememberProperty sets a property in memory only, for a caller that persists
+// it itself (execProcess.recordExitStatus writes the exit status in the one
+// patch that may also mark the pause container's end owed).
+func (c *Container) rememberProperty(name, value string) {
+	c.mu.Lock()
+	c.properties[name] = value
+	c.mu.Unlock()
+}
+
 // loadPersistedAnnotations fetches the pod and loads any persisted properties
 // from annotations into the in-memory map. Only properties not already in
 // the map are loaded (in-memory values take precedence).

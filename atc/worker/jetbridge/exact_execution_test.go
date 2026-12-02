@@ -49,6 +49,10 @@ type controlExecutor struct {
 
 func (executor *controlExecutor) ExecInPod(_ context.Context, _, _, _ string, command []string,
 	stdin io.Reader, stdout, stderr io.Writer, _ bool, attrs ExecAttrs) error {
+	// Never on the host: there PID 1 is not a pause shell (pause_pod_finish_guard_test.go).
+	if IsPausePodFinish(command, attrs) {
+		return nil
+	}
 	if attrs.Purpose != "step-command" {
 		// This legacy transport has no supervisor filesystem. The real read
 		// and restart behavior is exercised by execution-outcome-recovery.feature.
@@ -912,6 +916,10 @@ type stoppedSupervisorExecutor struct {
 
 func (executor *stoppedSupervisorExecutor) ExecInPod(ctx context.Context, _, _, _ string, command []string,
 	stdin io.Reader, stdout, stderr io.Writer, _ bool, attrs ExecAttrs) error {
+	// Never on the host: there PID 1 is not a pause shell (pause_pod_finish_guard_test.go).
+	if IsPausePodFinish(command, attrs) {
+		return nil
+	}
 	if attrs.Purpose == "step-command" {
 		select {
 		case <-executor.stopDelivered:
@@ -958,6 +966,10 @@ type lateAnswerExecutor struct {
 
 func (executor *lateAnswerExecutor) ExecInPod(ctx context.Context, _, _, _ string, command []string,
 	stdin io.Reader, stdout, stderr io.Writer, _ bool, attrs ExecAttrs) error {
+	// Never on the host: there PID 1 is not a pause shell (pause_pod_finish_guard_test.go).
+	if IsPausePodFinish(command, attrs) {
+		return nil
+	}
 	if attrs.Purpose == "step-command" {
 		executor.commands++
 		if !executor.journal {
@@ -1002,6 +1014,10 @@ type restartedWebExecutor struct {
 
 func (executor *restartedWebExecutor) ExecInPod(ctx context.Context, _, _, _ string, command []string,
 	stdin io.Reader, stdout, stderr io.Writer, _ bool, attrs ExecAttrs) error {
+	// Never on the host: there PID 1 is not a pause shell (pause_pod_finish_guard_test.go).
+	if IsPausePodFinish(command, attrs) {
+		return nil
+	}
 	if attrs.Purpose == "step-command" {
 		executor.mu.Lock()
 		executor.count++
