@@ -48,7 +48,7 @@ func TestVerdictRefusesHighAndBlockerAndPassesMediumAndLow(t *testing.T) {
 		"review-high.json":        {1, []string{"f-001 [high] Overdue Run is never cancelled", "review gate failed: 1 finding(s) at or above high"}, []string{"Long function"}},
 		"review-medium-low.json":  {0, []string{"review gate passed: verdict findings, 2 finding(s), none at or above high"}, nil},
 		"review-no-findings.json": {0, []string{"review gate passed: verdict no_findings, 0 finding(s)"}, nil},
-		"review-incomplete.json":  {3, []string{"the review is incomplete", "Changed files not listed as reviewed", "review gate: no verdict"}, []string{"review gate passed", "review gate failed"}},
+		"review-incomplete.json":  {1, []string{"the review is incomplete", "Changed files not listed as reviewed", "review gate failed: the review is incomplete"}, []string{"review gate passed", "no verdict"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			out, exit := worker(t, nil, "verdict", "--report", filepath.Join("testdata", name), "--block-at", "high")

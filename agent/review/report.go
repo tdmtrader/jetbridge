@@ -125,9 +125,9 @@ func BuildReport(bundle *Bundle, data []byte, meta Metadata) (*Report, error) {
 		assessment.Complete = false
 		assessment.Limitations = append(assessment.Limitations, "Changed files not listed as reviewed: "+strings.Join(missing, ", "))
 	}
-	assessment.Limitations = append(assessment.Limitations, "Tests and repository code were not executed.")
+	assessment.Limitations = appendLimitation(assessment.Limitations, "Tests and repository code were not executed.")
 	if bundle.Manifest.PlanDigest == nil {
-		assessment.Limitations = append(assessment.Limitations, "No plan was supplied; plan compliance was not assessed.")
+		assessment.Limitations = appendLimitation(assessment.Limitations, "No plan was supplied; plan compliance was not assessed.")
 	}
 	for i := range assessment.Findings {
 		assessment.Findings[i].ID = fmt.Sprintf("f-%03d", i+1)
@@ -292,4 +292,17 @@ func (r *Report) Markdown() string {
 		fmt.Fprintf(&b, "- %s\n", session.MarkdownText(s))
 	}
 	return b.String()
+}
+
+// appendLimitation adds a standing limitation unless the model already wrote
+// it, which it does when the prompt names it: compared without case,
+// surrounding space or a final period.
+func appendLimitation(limitations []string, limitation string) []string {
+	key := func(s string) string { return strings.ToLower(strings.TrimSuffix(strings.TrimSpace(s), ".")) }
+	for _, existing := range limitations {
+		if key(existing) == key(limitation) {
+			return limitations
+		}
+	}
+	return append(limitations, limitation)
 }

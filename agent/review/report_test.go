@@ -53,6 +53,26 @@ func TestReportVerdictsAndIdentity(t *testing.T) {
 	}
 }
 
+// The standing limitations are added once: a model that already wrote one,
+// as the prompt invites, does not get it twice.
+func TestReportDoesNotRepeatALimitationTheModelWrote(t *testing.T) {
+	b := captureTest(t)
+	raw := strings.Replace(cleanAssessment, `"limitations":[]`, `"limitations":["tests and repository code were not executed"]`, 1)
+	r, err := reportTest(t, b, raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	count := 0
+	for _, l := range r.Assessment.Limitations {
+		if strings.Contains(strings.ToLower(l), "not executed") {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Fatalf("the not-executed limitation appears %d times: %q", count, r.Assessment.Limitations)
+	}
+}
+
 func TestRejectInvalidAssessments(t *testing.T) {
 	b := captureTest(t)
 	for name, raw := range map[string]string{

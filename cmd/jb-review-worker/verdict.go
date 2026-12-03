@@ -17,11 +17,14 @@ import (
 //
 //   - 0, passed: the review is complete and no finding is at or above
 //     --block-at.
-//   - 1, failed: a finding is at or above --block-at, complete review or not;
-//     each is listed with its id, severity and title. This is the only answer
-//     that rejects a candidate.
-//   - 3, no verdict: the review is incomplete and none of its findings reaches
-//     the floor, or verdict cannot read the report or its flags. The gate
+//   - 1, failed: a finding is at or above --block-at, complete review or not,
+//     each listed with its id, severity and title; or the review says it is
+//     incomplete, with its limitations listed. Either rejects the candidate.
+//     An incomplete review is a statement about this candidate (files it
+//     could not see, a change it could not follow), and a gate Run of the same
+//     candidate would say the same: as no verdict it paused the whole queue
+//     on every retry (pin-image-job-3, 2026-12-02).
+//   - 3, no verdict: verdict cannot read the report or its flags. The gate
 //     neither passes nor rejects on it.
 //
 // The floor is review.Evaluate's ranking (low < medium < high < blocker); a
@@ -101,7 +104,7 @@ func judge(args []string, out io.Writer) error {
 		for _, limitation := range report.Assessment.Limitations {
 			fmt.Fprintf(out, "  - %s\n", oneLine(limitation))
 		}
-		return fmt.Errorf("the review is incomplete and none of its %d finding(s) is at or above %s", len(report.Assessment.Findings), *blockAt)
+		return blockedError{fmt.Errorf("review gate failed: the review is incomplete, and none of its %d finding(s) is at or above %s", len(report.Assessment.Findings), *blockAt)}
 	}
 	fmt.Fprintf(out, "review gate passed: verdict %s, %d finding(s), none at or above %s\n", report.Verdict, len(report.Assessment.Findings), *blockAt)
 	return nil

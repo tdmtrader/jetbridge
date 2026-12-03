@@ -483,7 +483,7 @@ printf '# Code review\n' > "$out/review.md"
 				return code, out, record
 			}
 
-			DescribeTable("fails only on a finding of severity high or blocker, naming each; passes medium and low; an incomplete review is no verdict",
+			DescribeTable("fails on a finding of severity high or blocker, naming each, and on an incomplete review; passes medium and low",
 				func(fixture string, exit int, pass bool, says ...string) {
 					code, out, _ := review(fixture, secret)
 					Expect(code).To(Equal(exit), out)
@@ -501,7 +501,7 @@ printf '# Code review\n' > "$out/review.md"
 				Entry("a high", "review-high.json", 1, false, "f-001 [high] Overdue Run is never cancelled", "review gate failed"),
 				Entry("medium and low", "review-medium-low.json", 0, true, "review gate passed"),
 				Entry("no findings", "review-no-findings.json", 0, true, "review gate passed: verdict no_findings"),
-				Entry("incomplete", "review-incomplete.json", 0, false, "the review is incomplete", "review: no verdict"),
+				Entry("incomplete", "review-incomplete.json", 1, false, "the review is incomplete", "review gate failed: the review is incomplete"),
 			)
 
 			It("is no verdict when change built no bundle", func() {
