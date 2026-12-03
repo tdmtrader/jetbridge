@@ -23,10 +23,14 @@ jobs:
 - name: build-kind-runner
   serial: true
   plan:
+  # A github.com brownout on the fetch used to fail the whole nightly here;
+  # one retry rides it out.
   - get: trigger
     trigger: true
+    attempts: 2
   - get: repo
     trigger: true
+    attempts: 2
   - task: build-kind-runner-image
     timeout: 45m
     privileged: true
