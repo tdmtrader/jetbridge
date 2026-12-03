@@ -60,13 +60,13 @@
 #               writes gate/passed, the last step loads it and the Run
 #               succeeds, publishing the report as its `review` result.
 #   failed      a finding of severity high or blocker, complete review or
-#               not, each listed by id, severity and title. verdict fails,
-#               so the Run fails and the queue ejects the entry. This is the
-#               only way the review gate rejects a candidate.
+#               not, each listed by id, severity and title; or a review that
+#               says it is incomplete, its limitations listed. verdict fails,
+#               so the Run fails and the queue ejects the entry: another Run
+#               of the same candidate would be incomplete again.
 #   no verdict  the review could not run (an empty or stale codex-auth
 #               secret, a worker or model error, a bundle change could not
-#               build) or did not complete (an incomplete review with nothing
-#               at or above high). Each task says why and exits 0, verdict
+#               build, no report published). Each task says why and exits 0, verdict
 #               writes no gate/passed, and the last step errors the Run. The
 #               queue counts an errored Run as no verdict: it retries the gate
 #               once, then pauses until `fly resume-landing-queue`.
@@ -226,9 +226,10 @@ jobs:
               - -eu
               - -c
               - |
-                # verdict: only a finding at or above high fails this task, which
-                # rejects the candidate. A passed review writes gate/passed; anything
-                # else is no verdict, and without gate/passed the last step errors.
+                # verdict: a finding at or above high, or an incomplete review, fails
+                # this task, which rejects the candidate. A passed review writes
+                # gate/passed; anything else is no verdict, and without gate/passed
+                # the last step errors.
                 [ -f review/review.json ] || { echo "review: no verdict: the review published no report" >&2; exit 0; }
                 status=0
                 /usr/local/bin/jb-review-worker verdict --report review/review.json --block-at high || status=$?
