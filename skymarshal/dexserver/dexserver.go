@@ -53,6 +53,16 @@ func NewDexServer(config *DexConfig) (*server.Server, error) {
 	return server.NewServerWithKey(context.Background(), newDexServerConfig, config.SigningKey)
 }
 
+// allowedGrantTypes are the grants the token endpoint serves: a browser or fly
+// login, its renewal, fly's password login, and the implicit flow the
+// supported response types offer. Dex serves every grant it knows unless
+// told otherwise, and two of those are not safe here. Token exchange turns a
+// token the oidc connector's issuer minted for any client into a session,
+// since Dex checks no audience on it. Client credentials mint a token for
+// any client whose secret is known, and fly's is public. A workload
+// authenticates with --workload-issuer instead.
+var allowedGrantTypes = []string{"authorization_code", "refresh_token", "password", "implicit"}
+
 func NewDexServerConfig(config *DexConfig) (server.Config, error) {
 
 	var clients []storage.Client
@@ -155,6 +165,7 @@ func NewDexServerConfig(config *DexConfig) (server.Config, error) {
 		RefreshTokenPolicy:     policy,
 		PasswordConnector:      config.PasswordConnector,
 		SupportedResponseTypes: []string{"code", "token", "id_token"},
+		AllowedGrantTypes:      allowedGrantTypes,
 		SkipApprovalScreen:     true,
 		IDTokensValidFor:       config.Expiration,
 		Issuer:                 config.IssuerURL,
