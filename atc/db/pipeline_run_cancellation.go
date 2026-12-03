@@ -84,3 +84,20 @@ func (f *pipelineRunFactory) RequestRunCancellation(ctx context.Context, runID i
 	}
 	return outcome, tx.Commit()
 }
+
+// TruncateRunCancellationReason cuts a reason composed from parts to what
+// NormalizeRunCancellationReason accepts: NFC, at most 512 bytes, cut at a
+// rune boundary. It does not remove control characters.
+func TruncateRunCancellationReason(reason string) string {
+	reason = norm.NFC.String(reason)
+	for len(reason) > 512 {
+		cut := 512
+		for cut > 0 && !utf8.RuneStart(reason[cut]) {
+			cut--
+		}
+		// A cut inside a combining sequence can compose differently; the
+		// loop cuts again in the rare case that grows it back past 512.
+		reason = norm.NFC.String(reason[:cut])
+	}
+	return reason
+}

@@ -226,7 +226,10 @@ func (e *Engine) admitLand(ctx context.Context, queue db.LandingQueue, intent db
 		e.Logger.Info("landing-land-admission-refused", lager.Data{"queue": queue.Name, "entry": entry.EntryID, "error": err.Error()})
 		return true, nil
 	}
-	if err := e.Queues.RecordLand(ctx, dbTx, intent, run.ID); err != nil {
+	recorded, err := e.Queues.RecordLand(ctx, dbTx, intent, run.ID)
+	if err != nil || !recorded {
+		// Not recorded: the intent moved (ejected by hand) since it was read;
+		// the deferred rollback takes the land Run's admission back.
 		return true, err
 	}
 	return true, tx.Commit()

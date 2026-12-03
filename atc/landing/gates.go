@@ -245,9 +245,7 @@ func (e *Engine) noVerdict(ctx context.Context, queue db.LandingQueue, intent db
 // cancel asks a gate Run to stop, as the queue. A Run already terminal or
 // already asked is an outcome, not an error.
 func (e *Engine) cancel(ctx context.Context, tx db.Tx, queue db.LandingQueue, runID int, reason string) error {
-	if runes := []rune(reason); len(runes) > 500 {
-		reason = string(runes[:500])
-	}
+	reason = db.TruncateRunCancellationReason(reason)
 	_, err := e.Runs.AcceptRunCancellation(ctx, tx, runID, "landing-queue/"+queue.TeamName+"/"+queue.Name, &reason)
 	return err
 }

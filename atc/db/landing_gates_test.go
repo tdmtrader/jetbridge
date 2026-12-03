@@ -328,11 +328,50 @@ var _ = Describe("The landing queue's gates", func() {
 			Expect(status().Entries[1].State).To(Equal(atc.LandingEntryEjected))
 		})
 
+		It("An engine pass that read the candidate before the eject records neither its land Run nor a gate's next Run", func() {
+			recordGates()
+			stale := openIntents()[0]
+			first := gates()[0]
+			inTx(func(tx db.Tx) {
+				retried, err := factory.RetryGate(ctx, tx, first, "tests Run errored; retrying once")
+				Expect(err).NotTo(HaveOccurred())
+				Expect(retried).To(BeTrue())
+			})
+			due := gates()[0]
+
+			_, err := factory.Eject(ctx, queue.ID, "fix-1", "alice", "")
+			Expect(err).NotTo(HaveOccurred())
+
+			landRun, gateRun := newRun(), newRun()
+			inTx(func(tx db.Tx) {
+				recorded, err := factory.RecordLand(ctx, tx, stale, landRun)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(recorded).To(BeFalse(), "an ejected candidate is not taken to landing")
+				recorded, err = factory.RecordGateRun(ctx, tx, due, gateRun)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(recorded).To(BeFalse(), "an ejected candidate's gate gets no next Run")
+			})
+			Expect(openIntents()).To(BeEmpty())
+			Expect(status().Entries[0].State).To(Equal(atc.LandingEntryEjected))
+		})
+
+		It("A reason at the API's limit in multibyte text still stops the Runs", func() {
+			reason := strings.Repeat("漢", 170)
+			ejection, err := factory.Eject(ctx, queue.ID, "fix-1", strings.Repeat("u", 100), reason)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(ejection.CancelledRuns).To(Equal([]int{composeRun}))
+			Expect(status().Entries[0].SettleReason).To(HaveSuffix(reason))
+		})
+
 		It("An entry whose land Run is admitted, or that is not in the queue, is refused", func() {
 			recordGates()
 			landRun := newRun()
+			var gating db.LandingIntent
+			for _, open := range openIntents() {
+				gating = open
+			}
 			inTx(func(tx db.Tx) {
-				Expect(factory.RecordLand(ctx, tx, intent, landRun)).To(Succeed())
+				Expect(factory.RecordLand(ctx, tx, gating, landRun)).To(BeTrue())
 			})
 			_, err := factory.Eject(ctx, queue.ID, "fix-1", "alice", "")
 			Expect(err).To(MatchError(db.ErrLandingEntryLanding))

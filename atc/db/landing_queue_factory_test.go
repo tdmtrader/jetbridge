@@ -112,7 +112,7 @@ var _ = Describe("The landing queue's tables", func() {
 			intent = intents[0]
 			Expect(intent.ComposeRunID).To(Equal(composeRun))
 			Expect(intent.State).To(Equal(db.LandingIntentComposing))
-			Expect(factory.RecordLand(ctx, tx, intent, landRun)).To(Succeed())
+			Expect(factory.RecordLand(ctx, tx, intent, landRun)).To(BeTrue())
 		})
 		inTx(func(tx db.Tx) {
 			intents, err := factory.OpenIntents(ctx, tx, queue.ID)
@@ -147,7 +147,7 @@ var _ = Describe("The landing queue's tables", func() {
 			Expect(factory.RecordCompose(ctx, tx, entry, composeRun)).To(Succeed())
 			intents, err := factory.OpenIntents(ctx, tx, queue.ID)
 			Expect(err).NotTo(HaveOccurred())
-			Expect(factory.RecordLand(ctx, tx, intents[0], landRun)).To(Succeed())
+			Expect(factory.RecordLand(ctx, tx, intents[0], landRun)).To(BeTrue())
 		})
 		inTx(func(tx db.Tx) {
 			intents, err := factory.OpenIntents(ctx, tx, queue.ID)
