@@ -11,6 +11,7 @@ JetBridge 0.4.7 follows jb-0.4.6 (ae366b2cf8). These are running notes, kept as 
 - **A build a workload triggers records the workload.** `created_by` on a job build, a rerun, a pause and a landing submission is `<issuer name>:<sub>`. A token with no `sub` is refused. The workload is kept among the web's users (`GET /api/v1/users`), and the web log (`workload-identity.authenticated`) names the pod its token is bound to, each at most once an hour per workload and pod.
 - **A token naming a trusted issuer is that issuer's or it is refused.** One for another audience, expired, or signed by another key is a 401; it is never tried as a session. Use an audience no other service accepts: any token the issuer signs for that audience is accepted.
 - **The chart sets these through `web.env`** (`CONCOURSE_WORKLOAD_ISSUER`, comma-separated `NAME=URL`; `CONCOURSE_WORKLOAD_AUDIENCE`), as it does the login connectors.
+- **The OIDC connector's `prompt` parameter is configurable.** A login that asks for a renewable session always sent `prompt=consent` to the provider. `--oidc-prompt-type` (`CONCOURSE_OIDC_PROMPT_TYPE`) sets it, e.g. `login` or `select_account`; `omit` sends no `prompt` parameter at all, so a provider that has already recorded consent does not ask again. Unset is `consent`, as before. Not live-verified against a provider.
 
 ### Step runtime
 

@@ -37,6 +37,12 @@ type DexConfig struct {
 //go:embed web
 var webFS embed.FS
 
+// Dex opens the oidc connector through JetBridge's configuration type, which
+// is Dex's own plus the choice to send no prompt parameter.
+func init() {
+	server.ConnectorsConfig["oidc"] = func() server.ConnectorConfig { return new(skycmd.OIDCConnectorConfig) }
+}
+
 func NewDexServer(config *DexConfig) (*server.Server, error) {
 
 	newDexServerConfig, err := NewDexServerConfig(config)
