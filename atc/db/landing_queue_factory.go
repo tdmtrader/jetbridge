@@ -98,6 +98,7 @@ type LandingQueueFactory interface {
 	RetryGate(context.Context, Tx, LandingGateRow, string) (bool, error)
 	HoldGate(context.Context, Tx, LandingIntent, LandingGateRow, string) (bool, error)
 	Resume(context.Context, int) (bool, error)
+	Eject(ctx context.Context, queueID int, entryID, requester, reason string) (LandingEjection, error)
 }
 
 // LandingGateRow is one row of landing_gates: one gate of one candidate.
@@ -441,4 +442,146 @@ func (f *landingQueueFactory) Status(ctx context.Context, queue LandingQueue) (a
 		return status, err
 	}
 	return status, nil
+}
+
+// ErrLandingEntryNotFound means the queue has no entry by that id.
+var ErrLandingEntryNotFound = errors.New("landing entry not found")
+
+// ErrLandingEntrySettled means the entry already landed or was ejected.
+var ErrLandingEntrySettled = errors.New("landing entry is already settled")
+
+// ErrLandingEntryLanding means the entry's land Run is admitted: it may push
+// the trunk at any moment, so ejecting it now could not stop the landing.
+var ErrLandingEntryLanding = errors.New("landing entry is landing")
+
+// LandingEjection is what ejecting an entry by hand did.
+type LandingEjection struct {
+	// CancelledRuns is the compose or gate Runs asked to stop.
+	CancelledRuns []int
+	// Resumed is whether the queue was paused on this entry's gate and the
+	// ejection cleared the pause.
+	Resumed bool
+}
+
+// Eject settles an entry as ejected at a person's request: a queued entry
+// before it composes, or an in-flight one while it composes or gates. Its
+// compose or pending gate Runs are asked to stop, and a queue paused on one
+// of its gates resumes when no other open candidate holds it, so a candidate
+// whose gate can never give a verdict leaves the queue without a database
+// edit. An entry whose land Run is admitted is refused (ErrLandingEntryLanding).
+func (f *landingQueueFactory) Eject(ctx context.Context, queueID int, entryID, requester, reason string) (LandingEjection, error) {
+	if runes := []rune(reason); len(runes) > 500 {
+		reason = string(runes[:500])
+	}
+	// The entry can move under us between the read and the write (the engine
+	// composes a queued one, or settles an in-flight one); each write is
+	// conditioned on the state read, and a lost race reads again.
+	for range 3 {
+		ejection, retry, err := f.ejectOnce(ctx, queueID, entryID, requester, reason)
+		if !retry {
+			return ejection, err
+		}
+	}
+	return LandingEjection{}, errors.New("landing entry kept changing while it was ejected; try again")
+}
+
+func (f *landingQueueFactory) ejectOnce(ctx context.Context, queueID int, entryID, requester, reason string) (LandingEjection, bool, error) {
+	entry, err := scanLandingEntry(landingEntriesQuery.Where(sq.Eq{"queue_id": queueID, "entry_id": entryID}).RunWith(f.conn).QueryRowContext(ctx))
+	if err == sql.ErrNoRows {
+		return LandingEjection{}, false, ErrLandingEntryNotFound
+	}
+	if err != nil {
+		return LandingEjection{}, false, err
+	}
+	settleReason := "ejected by " + requester
+	if reason != "" {
+		settleReason += ": " + reason
+	}
+
+	tx, err := f.conn.BeginTx(ctx, nil)
+	if err != nil {
+		return LandingEjection{}, false, err
+	}
+	defer Rollback(tx)
+
+	switch entry.State {
+	case atc.LandingEntryLanded, atc.LandingEntryEjected:
+		return LandingEjection{}, false, ErrLandingEntrySettled
+
+	case atc.LandingEntryQueued:
+		ejected, err := affectedOne(psql.Update("landing_entries").
+			Set("state", atc.LandingEntryEjected).Set("settle_reason", settleReason).Set("settled_at", sq.Expr("now()")).
+			Where(sq.Eq{"id": entry.ID, "state": atc.LandingEntryQueued}).RunWith(tx).ExecContext(ctx))
+		if err != nil || !ejected {
+			return LandingEjection{}, err == nil, err
+		}
+		return LandingEjection{}, false, tx.Commit()
+	}
+
+	// In flight: the engine's lock order, the intent first.
+	intent, err := scanLandingIntent(landingIntentsQuery.
+		Where(sq.And{sq.Eq{"entry_id": entry.ID}, sq.NotEq{"state": LandingIntentDone}}).
+		Suffix("FOR UPDATE").RunWith(tx).QueryRowContext(ctx))
+	if err == sql.ErrNoRows {
+		return LandingEjection{}, true, nil
+	}
+	if err != nil {
+		return LandingEjection{}, false, err
+	}
+	if intent.State == LandingIntentLanding {
+		return LandingEjection{}, false, ErrLandingEntryLanding
+	}
+
+	var ejection LandingEjection
+	runs := []int{}
+	if intent.State == LandingIntentComposing {
+		runs = append(runs, intent.ComposeRunID)
+	}
+	gates, err := f.gatesTx(ctx, tx, intent.ComposeRunID)
+	if err != nil {
+		return LandingEjection{}, false, err
+	}
+	for _, gate := range gates {
+		if gate.Verdict == atc.LandingGatePending && gate.RunID != nil {
+			runs = append(runs, *gate.RunID)
+		}
+	}
+	cancelReason := "the landing entry was " + settleReason
+	if runes := []rune(cancelReason); len(runes) > 500 {
+		cancelReason = string(runes[:500])
+	}
+	for _, runID := range runs {
+		outcome, err := acceptRunCancellation(ctx, tx, runID, requester, &cancelReason)
+		if err != nil {
+			return LandingEjection{}, false, err
+		}
+		if outcome == atc.RunCancelAccepted {
+			ejection.CancelledRuns = append(ejection.CancelledRuns, runID)
+		}
+	}
+
+	settled, err := f.settle(ctx, tx, intent, atc.LandingEntryEjected, settleReason, true)
+	if err != nil || !settled {
+		return LandingEjection{}, err == nil, err
+	}
+
+	// A queue paused on this candidate's gate has nothing left to wait for,
+	// unless another open candidate also holds it.
+	var held bool
+	err = psql.Select("1").Prefix("SELECT EXISTS (").
+		From("landing_gates g").Join("landing_intents i ON i.compose_run_id = g.compose_run_id").
+		Where(sq.And{sq.Eq{"i.queue_id": queueID, "g.verdict": atc.LandingGateNoVerdict}, sq.NotEq{"i.state": LandingIntentDone}}).
+		Suffix(")").RunWith(tx).QueryRowContext(ctx).Scan(&held)
+	if err != nil {
+		return LandingEjection{}, false, err
+	}
+	if !held {
+		ejection.Resumed, err = affectedOne(psql.Update("landing_queues").
+			Set("paused", false).Set("pause_reason", "").Set("updated_at", sq.Expr("now()")).
+			Where(sq.Eq{"id": queueID, "paused": true}).RunWith(tx).ExecContext(ctx))
+		if err != nil {
+			return LandingEjection{}, false, err
+		}
+	}
+	return ejection, false, tx.Commit()
 }

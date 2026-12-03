@@ -219,6 +219,131 @@ var _ = Describe("The landing queue's gates", func() {
 		Expect(got.LastError).To(ContainSubstring("errored"), "the last Run's outcome stays readable")
 	})
 
+	Describe("Ejecting an entry by hand", func() {
+		cancelRequestedBy := func(runID int) string {
+			GinkgoHelper()
+			var by *string
+			Expect(dbConn.QueryRow(`SELECT cancel_requested_by FROM pipeline_runs WHERE id = $1`, runID).Scan(&by)).To(Succeed())
+			if by == nil {
+				return ""
+			}
+			return *by
+		}
+		openIntents := func() []db.LandingIntent {
+			GinkgoHelper()
+			var intents []db.LandingIntent
+			inTx(func(tx db.Tx) {
+				var err error
+				intents, err = factory.OpenIntents(ctx, tx, queue.ID)
+				Expect(err).NotTo(HaveOccurred())
+			})
+			return intents
+		}
+
+		It("A composing entry is ejected naming who asked and why, and its compose Run is asked to stop", func() {
+			ejection, err := factory.Eject(ctx, queue.ID, "fix-1", "alice", "superseded by fix-2")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(ejection.CancelledRuns).To(Equal([]int{composeRun}))
+			Expect(ejection.Resumed).To(BeFalse())
+			Expect(cancelRequestedBy(composeRun)).To(Equal("alice"))
+			Expect(openIntents()).To(BeEmpty())
+			entry := status().Entries[0]
+			Expect(entry.State).To(Equal(atc.LandingEntryEjected))
+			Expect(entry.SettleReason).To(Equal("ejected by alice: superseded by fix-2"))
+
+			_, err = factory.Eject(ctx, queue.ID, "fix-1", "alice", "")
+			Expect(err).To(MatchError(db.ErrLandingEntrySettled), "an ejected entry is settled")
+		})
+
+		It("A gating entry the queue is paused on is ejected, its pending gate Runs are asked to stop, and the queue resumes", func() {
+			tests, review := recordGates()
+			first := gates()[0]
+			inTx(func(tx db.Tx) {
+				held, err := factory.HoldGate(ctx, tx, intent, first, "gate tests: Run errored; no verdict after one retry, so the queue is paused")
+				Expect(err).NotTo(HaveOccurred())
+				Expect(held).To(BeTrue())
+			})
+
+			ejection, err := factory.Eject(ctx, queue.ID, "fix-1", "alice", "")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(ejection.CancelledRuns).To(Equal([]int{review}), "the held gate's Run gave its verdict; only the pending one is stopped")
+			Expect(ejection.Resumed).To(BeTrue())
+			Expect(cancelRequestedBy(tests)).To(BeEmpty())
+			Expect(cancelRequestedBy(composeRun)).To(BeEmpty(), "a composed candidate's compose Run has finished its part")
+			reloadQueue()
+			Expect(queue.Paused).To(BeFalse())
+			Expect(queue.PauseReason).To(BeEmpty())
+			Expect(status().Entries[0].SettleReason).To(Equal("ejected by alice"))
+		})
+
+		It("A paused queue stays paused when another open candidate holds it", func() {
+			recordGates()
+			_, err := dbConn.Exec(`UPDATE landing_queues SET paused = true, pause_reason = 'held elsewhere' WHERE id = $1`, queue.ID)
+			Expect(err).NotTo(HaveOccurred())
+			_, err = factory.Submit(ctx, queue.ID, atc.LandingSubmission{ID: "fix-2", Commit: strings.Repeat("b", 40)}, "")
+			Expect(err).NotTo(HaveOccurred())
+			otherCompose := newRun()
+			inTx(func(tx db.Tx) {
+				entry, _, err := factory.NextQueued(ctx, tx, queue.ID)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(factory.RecordCompose(ctx, tx, entry, otherCompose)).To(Succeed())
+			})
+			var other db.LandingIntent
+			for _, open := range openIntents() {
+				if open.ComposeRunID == otherCompose {
+					other = open
+				}
+			}
+			otherGate := newRun()
+			inTx(func(tx db.Tx) {
+				_, err := factory.RecordGates(ctx, tx, other, []db.LandingGateAdmission{{Ordinal: 0, Template: "tests", Wait: time.Minute, RunID: otherGate}})
+				Expect(err).NotTo(HaveOccurred())
+			})
+			otherGates, err := factory.Gates(ctx, otherCompose)
+			Expect(err).NotTo(HaveOccurred())
+			inTx(func(tx db.Tx) {
+				held, err := factory.HoldGate(ctx, tx, other, otherGates[0], "held by fix-2")
+				Expect(err).NotTo(HaveOccurred())
+				Expect(held).To(BeTrue())
+			})
+
+			ejection, err := factory.Eject(ctx, queue.ID, "fix-1", "alice", "")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(ejection.Resumed).To(BeFalse())
+			reloadQueue()
+			Expect(queue.Paused).To(BeTrue())
+		})
+
+		It("A queued entry is ejected before it composes", func() {
+			_, err := factory.Submit(ctx, queue.ID, atc.LandingSubmission{ID: "fix-2", Commit: strings.Repeat("b", 40)}, "")
+			Expect(err).NotTo(HaveOccurred())
+			ejection, err := factory.Eject(ctx, queue.ID, "fix-2", "alice", "not needed")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(ejection.CancelledRuns).To(BeEmpty())
+			inTx(func(tx db.Tx) {
+				_, found, err := factory.NextQueued(ctx, tx, queue.ID)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(found).To(BeFalse())
+			})
+			Expect(status().Entries[1].State).To(Equal(atc.LandingEntryEjected))
+		})
+
+		It("An entry whose land Run is admitted, or that is not in the queue, is refused", func() {
+			recordGates()
+			landRun := newRun()
+			inTx(func(tx db.Tx) {
+				Expect(factory.RecordLand(ctx, tx, intent, landRun)).To(Succeed())
+			})
+			_, err := factory.Eject(ctx, queue.ID, "fix-1", "alice", "")
+			Expect(err).To(MatchError(db.ErrLandingEntryLanding))
+			Expect(cancelRequestedBy(landRun)).To(BeEmpty())
+			Expect(status().Entries[0].State).To(Equal(atc.LandingEntryInFlight))
+
+			_, err = factory.Eject(ctx, queue.ID, "no-such-entry", "alice", "")
+			Expect(err).To(MatchError(db.ErrLandingEntryNotFound))
+		})
+	})
+
 	It("A candidate's gates go with its intent when the compose Run is deleted", func() {
 		recordGates()
 		_, err := dbConn.Exec(`DELETE FROM landing_intents WHERE compose_run_id = $1`, composeRun)

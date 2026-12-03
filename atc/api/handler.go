@@ -213,6 +213,7 @@ func NewHandler(
 		atc.SubmitLanding:      teamHandlerFactory.HandlerFor(landingServer.SubmitLanding),
 		atc.GetLandingQueue:    teamHandlerFactory.HandlerFor(landingServer.GetLandingQueue),
 		atc.ResumeLandingQueue: teamHandlerFactory.HandlerFor(landingServer.ResumeLandingQueue),
+		atc.EjectLandingEntry:  teamHandlerFactory.HandlerFor(landingServer.EjectLandingEntry),
 		atc.SetTeam:            http.HandlerFunc(teamServer.SetTeam),
 		atc.RenameTeam:         teamHandlerFactory.HandlerFor(teamServer.RenameTeam),
 		atc.DestroyTeam:        teamHandlerFactory.HandlerFor(teamServer.DestroyTeam),

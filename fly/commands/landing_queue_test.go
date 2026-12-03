@@ -24,7 +24,14 @@ type recordingLandingClient struct {
 	found       bool
 	resumed     bool
 	resumes     []string
+	ejection    atc.LandingEjection
+	ejects      [][3]string
 	err         error
+}
+
+func (c *recordingLandingClient) EjectLandingEntry(queue, entry, reason string) (atc.LandingEjection, error) {
+	c.ejects = append(c.ejects, [3]string{queue, entry, reason})
+	return c.ejection, c.err
 }
 
 func (c *recordingLandingClient) ResumeLandingQueue(name string) (bool, error) {
@@ -57,8 +64,8 @@ func git(dir string, args ...string) string {
 }
 
 var _ = Describe("The landing queue commands", func() {
-	It("register set-landing-queue, land, landing-queue and resume-landing-queue", func() {
-		for _, name := range []string{"set-landing-queue", "land", "landing-queue", "resume-landing-queue"} {
+	It("register set-landing-queue, land, landing-queue, resume-landing-queue and eject-landing-entry", func() {
+		for _, name := range []string{"set-landing-queue", "land", "landing-queue", "resume-landing-queue", "eject-landing-entry"} {
 			parser := flags.NewParser(&FlyCommand{}, flags.HelpFlag)
 			_, err := parser.ParseArgs([]string{name, "--help"})
 			Expect(err).To(MatchError(ContainSubstring("[" + name + " command options]")))
@@ -179,5 +186,20 @@ var _ = Describe("The landing queue commands", func() {
 
 		missing := &recordingLandingClient{err: concourse.ErrLandingQueueNotFound}
 		Expect((&ResumeLandingQueueCommand{Queue: "trunk"}).run(missing, out)).To(MatchError(`landing queue "trunk" not found`))
+	})
+
+	It("eject-landing-entry sends the reason, and reports the Runs it stopped and a queue it resumed", func() {
+		client := &recordingLandingClient{ejection: atc.LandingEjection{CancelledRuns: 1, Resumed: true}}
+		out := &bytes.Buffer{}
+		Expect((&EjectLandingEntryCommand{Queue: "trunk", ID: "fix-1", Reason: "superseded"}).run(client, out)).To(Succeed())
+		Expect(client.ejects).To(Equal([][3]string{{"trunk", "fix-1", "superseded"}}))
+		Expect(out.String()).To(Equal("ejected \"fix-1\" from landing queue \"trunk\"\nasked 1 of its Runs to stop\nresumed landing queue \"trunk\", which was paused on it\n"))
+
+		out.Reset()
+		Expect((&EjectLandingEntryCommand{Queue: "trunk", ID: "fix-2"}).run(&recordingLandingClient{}, out)).To(Succeed())
+		Expect(out.String()).To(Equal("ejected \"fix-2\" from landing queue \"trunk\"\n"))
+
+		missing := &recordingLandingClient{err: concourse.ErrLandingEntryNotFound}
+		Expect((&EjectLandingEntryCommand{Queue: "trunk", ID: "fix-3"}).run(missing, out)).To(MatchError(`landing queue "trunk" has no entry "fix-3"`))
 	})
 })

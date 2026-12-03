@@ -1,6 +1,6 @@
 // Package landingserver is the landing queue's API (ADR-0011): a team sets a
-// queue, submits an entry, reads the queue's status, and resumes a paused
-// queue. The engine is the component; nothing here composes, gates or lands.
+// queue, submits an entry, reads the queue's status, resumes a paused queue,
+// and ejects an entry by hand. The engine is the component; nothing here composes, gates or lands.
 package landingserver
 
 import (
@@ -154,6 +154,66 @@ func (s *Server) ResumeLandingQueue(team db.Team) http.Handler {
 			return
 		}
 		w.WriteHeader(http.StatusOK)
+	})
+}
+
+// EjectLandingEntry settles an entry as ejected at a person's request,
+// naming them and their reason. 200 ejected it, with what that stopped and
+// whether the queue resumed; 404 names no such entry; 409 says it is already
+// settled, or landing and past stopping.
+func (s *Server) EjectLandingEntry(team db.Team) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		logger := s.logger.Session("eject-landing-entry")
+		queue, ok := s.queue(w, r, team)
+		if !ok {
+			return
+		}
+		entryID := r.FormValue(":entry_id")
+		var request atc.LandingEjectRequest
+		body, err := io.ReadAll(io.LimitReader(r.Body, maxBodyBytes))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if len(body) > 0 {
+			if err := json.Unmarshal(body, &request); err != nil {
+				http.Error(w, "eject request: "+err.Error(), http.StatusBadRequest)
+				return
+			}
+		}
+		reason := request.Reason
+		if reason != "" {
+			normalized, err := db.NormalizeRunCancellationReason(&reason)
+			if err != nil {
+				http.Error(w, "eject reason: must be at most 512 bytes of UTF-8 without control characters", http.StatusBadRequest)
+				return
+			}
+			reason = *normalized
+		}
+		requester := accessor.GetAccessor(r).UserInfo().DisplayUserId
+		if requester == "" {
+			requester = "an unnamed user"
+		}
+		ejection, err := s.queues.Eject(r.Context(), queue.ID, entryID, requester, reason)
+		switch {
+		case errors.Is(err, db.ErrLandingEntryNotFound):
+			http.Error(w, fmt.Sprintf("landing queue %q has no entry %q", queue.Name, entryID), http.StatusNotFound)
+			return
+		case errors.Is(err, db.ErrLandingEntrySettled):
+			http.Error(w, fmt.Sprintf("entry %q is already settled", entryID), http.StatusConflict)
+			return
+		case errors.Is(err, db.ErrLandingEntryLanding):
+			http.Error(w, fmt.Sprintf("entry %q is landing: its land Run may already be pushing the trunk", entryID), http.StatusConflict)
+			return
+		case err != nil:
+			logger.Error("failed-to-eject", err)
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if err := json.NewEncoder(w).Encode(atc.LandingEjection{CancelledRuns: len(ejection.CancelledRuns), Resumed: ejection.Resumed}); err != nil {
+			logger.Error("failed-to-encode-ejection", err)
+		}
 	})
 }
 

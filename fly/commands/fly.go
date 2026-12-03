@@ -65,6 +65,7 @@ type FlyCommand struct {
 	Land                      LandCommand                    `command:"land" description:"Submit a commit to a landing queue; every commit it holds off the trunk lands as its own commit, never squashed"`
 	LandingQueue              LandingQueueCommand            `command:"landing-queue" description:"Show a landing queue's entries, gates and landings"`
 	ResumeLandingQueue        ResumeLandingQueueCommand      `command:"resume-landing-queue" description:"Resume a landing queue paused on a gate that gave no verdict"`
+	EjectLandingEntry         EjectLandingEntryCommand       `command:"eject-landing-entry" description:"Eject a queued or in-flight entry from a landing queue, stopping its Runs"`
 
 	Resources              ResourcesCommand              `command:"resources"                  alias:"rs"   description:"List the resources in the pipeline"`
 	ResourceVersions       ResourceVersionsCommand       `command:"resource-versions"          alias:"rvs"  description:"List the versions of a resource"`

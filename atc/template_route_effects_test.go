@@ -140,6 +140,7 @@ var templateRouteEffects = map[string][]string{
 		atc.SubmitLanding,
 		atc.GetLandingQueue,
 		atc.ResumeLandingQueue,
+		atc.EjectLandingEntry,
 	},
 }
 

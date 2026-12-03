@@ -38,8 +38,17 @@ func scanLandingGate(row scannable) (LandingGateRow, error) {
 // Gates is every gate of the candidate its compose Run names, in the queue's
 // order.
 func (f *landingQueueFactory) Gates(ctx context.Context, composeRunID int) ([]LandingGateRow, error) {
-	rows, err := landingGatesQuery.Where(sq.Eq{"g.compose_run_id": composeRunID}).OrderBy("g.ordinal").
-		RunWith(f.conn).QueryContext(ctx)
+	return queryLandingGates(ctx, landingGatesQuery.Where(sq.Eq{"g.compose_run_id": composeRunID}).OrderBy("g.ordinal").RunWith(f.conn))
+}
+
+// gatesTx is Gates read and locked in the caller's transaction, which holds
+// the candidate's intent: the engine's order, intents then gates.
+func (f *landingQueueFactory) gatesTx(ctx context.Context, tx Tx, composeRunID int) ([]LandingGateRow, error) {
+	return queryLandingGates(ctx, landingGatesQuery.Where(sq.Eq{"g.compose_run_id": composeRunID}).OrderBy("g.ordinal").Suffix("FOR UPDATE").RunWith(tx))
+}
+
+func queryLandingGates(ctx context.Context, query sq.SelectBuilder) ([]LandingGateRow, error) {
+	rows, err := query.QueryContext(ctx)
 	if err != nil {
 		return nil, err
 	}

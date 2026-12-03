@@ -80,10 +80,37 @@ var _ = Describe("Landing queues API", func() {
 		Expect(status.Entries[0].State).To(Equal(atc.LandingEntryQueued))
 	})
 
-	It("A queue that is not set answers 404 to a submit, a status read and a resume", func() {
+	It("A queue that is not set answers 404 to a submit, a status read, a resume and an eject", func() {
 		Expect(do(http.MethodGet, base, "").StatusCode).To(Equal(http.StatusNotFound))
 		Expect(do(http.MethodPost, base+"/entries", `{"id":"x","commit":"`+shaA+`"}`).StatusCode).To(Equal(http.StatusNotFound))
 		Expect(do(http.MethodPut, base+"/resume", "").StatusCode).To(Equal(http.StatusNotFound))
+		Expect(do(http.MethodPut, base+"/entries/x/eject", "").StatusCode).To(Equal(http.StatusNotFound))
+	})
+
+	It("A queued entry is ejected with 200 naming the reason, a second eject is a 409, an unknown entry a 404, and a bad reason a 400", func() {
+		Expect(do(http.MethodPut, base, config).StatusCode).To(Equal(http.StatusCreated))
+		body, _ := json.Marshal(atc.LandingSubmission{ID: "fix-1", Commit: shaA})
+		Expect(do(http.MethodPost, base+"/entries", string(body)).StatusCode).To(Equal(http.StatusCreated))
+
+		response := do(http.MethodPut, base+"/entries/fix-1/eject", "{\"reason\":\"tab\\there\"}")
+		Expect(response.StatusCode).To(Equal(http.StatusBadRequest), "a reason is refused with a control character")
+		response = do(http.MethodPut, base+"/entries/fix-1/eject", `{"reason":"superseded"}`)
+		Expect(response.StatusCode).To(Equal(http.StatusOK))
+		var ejection atc.LandingEjection
+		Expect(json.NewDecoder(response.Body).Decode(&ejection)).To(Succeed())
+		Expect(ejection).To(Equal(atc.LandingEjection{}))
+
+		var status atc.LandingQueueStatus
+		Expect(json.NewDecoder(do(http.MethodGet, base, "").Body).Decode(&status)).To(Succeed())
+		Expect(status.Entries[0].State).To(Equal(atc.LandingEntryEjected))
+		Expect(status.Entries[0].SettleReason).To(MatchRegexp(`^ejected by .+: superseded$`))
+
+		response = do(http.MethodPut, base+"/entries/fix-1/eject", "")
+		Expect(response.StatusCode).To(Equal(http.StatusConflict))
+		Expect(text(response)).To(ContainSubstring(`entry "fix-1" is already settled`))
+		response = do(http.MethodPut, base+"/entries/fix-9/eject", "")
+		Expect(response.StatusCode).To(Equal(http.StatusNotFound))
+		Expect(text(response)).To(ContainSubstring(`landing queue "trunk" has no entry "fix-9"`))
 	})
 
 	It("A queue's gates must each name a template of the team, and are refused naming the gate otherwise", func() {

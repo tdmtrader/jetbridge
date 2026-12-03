@@ -91,6 +91,7 @@ func (rw *RejectArchivedWrappa) Wrap(handlers rata.Handlers) rata.Handlers {
 			atc.SubmitLanding,
 			atc.GetLandingQueue,
 			atc.ResumeLandingQueue,
+			atc.EjectLandingEntry,
 			atc.GetInfo,
 			atc.GetHealth,
 			atc.DownloadCLI,

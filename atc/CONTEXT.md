@@ -376,8 +376,17 @@ _Avoid_: flake (for no verdict), result (for the verdict)
 **Paused queue**:
 A landing queue held on a gate that gave no verdict twice in a row: it admits
 and settles nothing until `fly resume-landing-queue` clears it, which gives
-that gate a fresh Run and its retry back.
+that gate a fresh Run and its retry back, or until the held entry is ejected
+by hand, when no other open candidate holds it.
 _Avoid_: stopped, disabled
+
+**Ejected by hand**:
+An entry a member settled as ejected with `fly eject-landing-entry`, before
+it composed or while it composed or gated; its settle record names them and
+their reason. Its compose or pending gate Runs are asked to stop. An entry
+whose land Run is admitted cannot be ejected: that Run may already be
+pushing the trunk. Withdrawing the submit ref ejects nothing.
+_Avoid_: withdrawn, cancelled (for the entry)
 
 **Queue principal**:
 The third form of the run admission port's principal: a landing queue acting
@@ -387,7 +396,8 @@ _Avoid_: system principal, service account
 
 **Settle record**:
 Why an entry left the queue: landed with its land Run, or ejected naming the
-Run and status that ejected it, or the gate and its Run for a red verdict.
+Run and status that ejected it, the gate and its Run for a red verdict, or
+who ejected it by hand and why.
 `fly landing-queue` prints them, with each in-flight entry's gate Runs and
 verdicts.
 _Avoid_: event, notification

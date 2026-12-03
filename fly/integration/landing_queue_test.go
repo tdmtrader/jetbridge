@@ -15,7 +15,7 @@ import (
 	"github.com/tedsuo/rata"
 )
 
-var _ = Describe("landing-queue and resume-landing-queue", func() {
+var _ = Describe("landing-queue, resume-landing-queue and eject-landing-entry", func() {
 	path := func(route string) string {
 		GinkgoHelper()
 		p, err := atc.Routes.CreatePathForRoute(route, rata.Params{"team_name": "main", "queue_name": "core"})
@@ -57,6 +57,7 @@ var _ = Describe("landing-queue and resume-landing-queue", func() {
 		Expect(sess.Out).To(gbytes.Say(`gates: landing-gate-tests, landing-gate-review`))
 		Expect(sess.Out).To(gbytes.Say(`paused: gate landing-gate-tests Run #2 errored; no verdict after one retry, so the queue is paused`))
 		Expect(sess.Out).To(gbytes.Say(`resume with: fly resume-landing-queue -q core`))
+		Expect(sess.Out).To(gbytes.Say(`or, if its gate can never give a verdict, eject it: fly eject-landing-entry -q core --id fix-1`))
 		Expect(sess.Out).To(gbytes.Say(`fix-0\s+cccccccccccc\s+ejected\s+#1\s+-\s+gate landing-gate-review Run #1 failed`))
 		Expect(sess.Out).To(gbytes.Say(`fix-1\s+aaaaaaaaaaaa\s+in_flight\s+#2\s+-`))
 		Expect(sess.Out).To(gbytes.Say(`entry\s+gate\s+run\s+verdict\s+attempts\s+last`))
@@ -109,5 +110,44 @@ var _ = Describe("landing-queue and resume-landing-queue", func() {
 		sess := fly("resume-landing-queue", "-q", "core")
 		Expect(sess.ExitCode()).To(Equal(1))
 		Expect(sess.Err).To(gbytes.Say(`landing queue "core" not found`))
+	})
+
+	It("eject-landing-entry sends the reason and reports what the ejection did", func() {
+		ejectPath, err := atc.Routes.CreatePathForRoute(atc.EjectLandingEntry, rata.Params{"team_name": "main", "queue_name": "core", "entry_id": "fix-1"})
+		Expect(err).NotTo(HaveOccurred())
+		atcServer.AppendHandlers(ghttp.CombineHandlers(
+			ghttp.VerifyRequest("PUT", ejectPath),
+			ghttp.VerifyJSONRepresenting(atc.LandingEjectRequest{Reason: "gate can never finish"}),
+			ghttp.RespondWithJSONEncoded(http.StatusOK, atc.LandingEjection{CancelledRuns: 2, Resumed: true}),
+		))
+		sess := fly("eject-landing-entry", "-q", "core", "--id", "fix-1", "-r", "gate can never finish")
+		Expect(sess.ExitCode()).To(Equal(0))
+		Expect(sess.Out).To(gbytes.Say(`ejected "fix-1" from landing queue "core"`))
+		Expect(sess.Out).To(gbytes.Say(`asked 2 of its Runs to stop`))
+		Expect(sess.Out).To(gbytes.Say(`resumed landing queue "core", which was paused on it`))
+	})
+
+	It("eject-landing-entry fails naming an entry that is landing", func() {
+		ejectPath, err := atc.Routes.CreatePathForRoute(atc.EjectLandingEntry, rata.Params{"team_name": "main", "queue_name": "core", "entry_id": "fix-1"})
+		Expect(err).NotTo(HaveOccurred())
+		atcServer.AppendHandlers(ghttp.CombineHandlers(
+			ghttp.VerifyRequest("PUT", ejectPath),
+			ghttp.RespondWith(http.StatusConflict, `entry "fix-1" is landing: its land Run may already be pushing the trunk`),
+		))
+		sess := fly("eject-landing-entry", "-q", "core", "--id", "fix-1")
+		Expect(sess.ExitCode()).To(Equal(1))
+		Expect(sess.Err).To(gbytes.Say(`cannot be ejected: entry "fix-1" is landing`))
+	})
+
+	It("eject-landing-entry fails naming an entry that is not there", func() {
+		ejectPath, err := atc.Routes.CreatePathForRoute(atc.EjectLandingEntry, rata.Params{"team_name": "main", "queue_name": "core", "entry_id": "fix-1"})
+		Expect(err).NotTo(HaveOccurred())
+		atcServer.AppendHandlers(ghttp.CombineHandlers(
+			ghttp.VerifyRequest("PUT", ejectPath),
+			ghttp.RespondWith(http.StatusNotFound, ""),
+		))
+		sess := fly("eject-landing-entry", "-q", "core", "--id", "fix-1")
+		Expect(sess.ExitCode()).To(Equal(1))
+		Expect(sess.Err).To(gbytes.Say(`landing queue "core" has no entry "fix-1"`))
 	})
 })

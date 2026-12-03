@@ -120,6 +120,20 @@ type LandingSubmission struct {
 	Commit string `json:"commit"`
 }
 
+// LandingEjectRequest is what fly sends to eject an entry by hand: why, for
+// the entry's settle record. The reason may be empty.
+type LandingEjectRequest struct {
+	Reason string `json:"reason,omitempty"`
+}
+
+// LandingEjection is what ejecting an entry by hand did: how many of its
+// compose and gate Runs were asked to stop, and whether the queue, paused on
+// one of its gates, resumed.
+type LandingEjection struct {
+	CancelledRuns int  `json:"cancelled_runs"`
+	Resumed       bool `json:"resumed"`
+}
+
 // LandingGateVerdict is where one gate of a candidate is: pending (its Run is
 // admitted and running, or is about to be admitted again), passed, failed (a
 // red verdict, which ejected the entry), or no_verdict (its Run errored,
