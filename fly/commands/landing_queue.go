@@ -23,6 +23,7 @@ type landingQueueClient interface {
 	SubmitLanding(queueName string, submission atc.LandingSubmission) (bool, error)
 	LandingQueue(queueName string) (atc.LandingQueueStatus, bool, error)
 	ResumeLandingQueue(queueName string) (bool, error)
+	EjectLandingEntry(queueName, entryID, reason string) (atc.LandingEjection, error)
 }
 
 // SetLandingQueueCommand sets a team's landing queue from its YAML (ADR-0011).
@@ -191,6 +192,14 @@ func (command *LandingQueueCommand) run(client landingQueueClient, out io.Writer
 	if status.Paused {
 		fmt.Fprintf(out, "paused: %s\n", status.PauseReason)
 		fmt.Fprintf(out, "resume with: fly resume-landing-queue -q %s\n", status.Name)
+		for _, entry := range status.Entries {
+			for _, gate := range entry.Gates {
+				if entry.State == atc.LandingEntryInFlight && gate.Verdict == atc.LandingGateNoVerdict {
+					fmt.Fprintf(out, "or, if its gate can never give a verdict, eject it: fly eject-landing-entry -q %s --id %s\n", status.Name, entry.ID)
+					break
+				}
+			}
+		}
 	}
 	if status.FailedLands > 0 {
 		fmt.Fprintf(out, "failed landings in a row: %d (last: %s)\n", status.FailedLands, status.LastError)
@@ -254,6 +263,43 @@ func (command *ResumeLandingQueueCommand) run(client landingQueueClient, out io.
 		fmt.Fprintf(out, "resumed landing queue %q\n", command.Queue)
 	} else {
 		fmt.Fprintf(out, "landing queue %q is not paused\n", command.Queue)
+	}
+	return nil
+}
+
+// EjectLandingEntryCommand settles a queued or in-flight entry as ejected,
+// naming who asked and why. Its compose or gate Runs are asked to stop, and a
+// queue paused on one of its gates resumes: the way out for a candidate whose
+// gate can never give a verdict, where resuming would only pause again.
+type EjectLandingEntryCommand struct {
+	Queue  string               `short:"q" long:"queue" required:"true" description:"Name of the landing queue"`
+	ID     string               `long:"id" required:"true" description:"Id of the entry to eject"`
+	Reason string               `short:"r" long:"reason" description:"Why, recorded in the entry's settle record"`
+	Team   flaghelpers.TeamFlag `long:"team" description:"Name of the team the queue belongs to, if different from the target default"`
+}
+
+func (command *EjectLandingEntryCommand) Execute([]string) error {
+	team, err := loadTeam(command.Team)
+	if err != nil {
+		return err
+	}
+	return command.run(team, os.Stdout)
+}
+
+func (command *EjectLandingEntryCommand) run(client landingQueueClient, out io.Writer) error {
+	ejection, err := client.EjectLandingEntry(command.Queue, command.ID, command.Reason)
+	if errors.Is(err, concourse.ErrLandingEntryNotFound) {
+		return fmt.Errorf("landing queue %q has no entry %q", command.Queue, command.ID)
+	}
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(out, "ejected %q from landing queue %q\n", command.ID, command.Queue)
+	if ejection.CancelledRuns > 0 {
+		fmt.Fprintf(out, "asked %d of its Runs to stop\n", ejection.CancelledRuns)
+	}
+	if ejection.Resumed {
+		fmt.Fprintf(out, "resumed landing queue %q, which was paused on it\n", command.Queue)
 	}
 	return nil
 }

@@ -42,6 +42,7 @@ type Team interface {
 	SubmitLanding(queueName string, submission atc.LandingSubmission) (bool, error)
 	LandingQueue(queueName string) (atc.LandingQueueStatus, bool, error)
 	ResumeLandingQueue(queueName string) (bool, error)
+	EjectLandingEntry(queueName, entryID, reason string) (atc.LandingEjection, error)
 	PipelineRun(pipelineName string, number int) (atc.PipelineRun, bool, error)
 
 	CreatePipelineBuild(pipelineRef atc.PipelineRef, plan atc.Plan) (atc.Build, error)

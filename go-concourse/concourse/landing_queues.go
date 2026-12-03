@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 
 	"github.com/concourse/concourse/atc"
 	"github.com/concourse/concourse/go-concourse/concourse/internal"
@@ -87,5 +88,39 @@ func (team *team) ResumeLandingQueue(queueName string) (bool, error) {
 		return false, ErrLandingQueueNotFound
 	default:
 		return false, err
+	}
+}
+
+// ErrLandingEntryNotFound is the server's 404 for an eject: the queue, or
+// its entry, is not there.
+var ErrLandingEntryNotFound = errors.New("landing entry not found")
+
+// ErrLandingEntryNotEjectable is the server's 409 for an eject: the entry is
+// already settled, or landing.
+var ErrLandingEntryNotEjectable = errors.New("landing entry cannot be ejected")
+
+// EjectLandingEntry settles an entry as ejected, naming the reason.
+func (team *team) EjectLandingEntry(queueName, entryID, reason string) (atc.LandingEjection, error) {
+	var ejection atc.LandingEjection
+	body, err := json.Marshal(atc.LandingEjectRequest{Reason: reason})
+	if err != nil {
+		return ejection, err
+	}
+	params := rata.Params{"team_name": team.Name(), "queue_name": queueName, "entry_id": entryID}
+	err = team.connection.Send(internal.Request{
+		RequestName: atc.EjectLandingEntry, Params: params, Body: bytes.NewReader(body),
+		Header: http.Header{"Content-Type": {"application/json"}},
+	}, &internal.Response{Result: &ejection})
+	var unexpected internal.UnexpectedResponseError
+	var notFound internal.ResourceNotFoundError
+	switch {
+	case err == nil:
+		return ejection, nil
+	case errors.As(err, &unexpected) && unexpected.StatusCode == http.StatusConflict:
+		return ejection, fmt.Errorf("%w: %s", ErrLandingEntryNotEjectable, strings.TrimSpace(unexpected.Body))
+	case errors.As(err, &notFound):
+		return ejection, ErrLandingEntryNotFound
+	default:
+		return ejection, err
 	}
 }

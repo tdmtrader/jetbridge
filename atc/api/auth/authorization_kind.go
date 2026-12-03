@@ -87,6 +87,7 @@ func AuthorizationKindForAction(action string) (AuthorizationKind, bool) {
 		atc.SubmitLanding,
 		atc.GetLandingQueue,
 		atc.ResumeLandingQueue,
+		atc.EjectLandingEntry,
 		atc.SetTeam,
 		atc.RenameTeam,
 		atc.ListTeamBuilds,
