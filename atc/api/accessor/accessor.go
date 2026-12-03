@@ -104,7 +104,7 @@ func (a *access) rolesForTeam(auth atc.TeamAuth) []string {
 	}
 	var roles []string
 	for role, roleAuth := range auth {
-		if roleOnTeam(userID, userName, groups, roleAuth) {
+		if roleOnTeam(userID, userName, groups, roleAuth, subjectMatcher(connectorID)) {
 			roles = append(roles, role)
 		}
 	}
@@ -112,7 +112,19 @@ func (a *access) rolesForTeam(auth atc.TeamAuth) []string {
 	return roles
 }
 
-func roleOnTeam(userID string, userName string, groups []string, roleAuth map[string][]string) bool {
+// subjectMatcher is how a team's granted subject is compared with a caller's.
+// A login connector's names are matched without regard to case, as team
+// config lowercases them. A workload's subject is its token's `sub`, which is
+// case-sensitive: two subjects differing only in case are two workloads, so
+// only the exact subject holds the grant.
+func subjectMatcher(connectorID string) func(granted, claimed string) bool {
+	if connectorID == WorkloadConnectorID {
+		return func(granted, claimed string) bool { return granted == claimed }
+	}
+	return strings.EqualFold
+}
+
+func roleOnTeam(userID string, userName string, groups []string, roleAuth map[string][]string, matches func(granted, claimed string) bool) bool {
 	userAuth := roleAuth["users"]
 	groupAuth := roleAuth["groups"]
 
@@ -123,12 +135,12 @@ func roleOnTeam(userID string, userName string, groups []string, roleAuth map[st
 
 	for _, user := range userAuth {
 		if userID != "" {
-			if strings.EqualFold(user, userID) {
+			if matches(user, userID) {
 				return true
 			}
 		}
 		if userName != "" {
-			if strings.EqualFold(user, userName) {
+			if matches(user, userName) {
 				return true
 			}
 		}
@@ -137,7 +149,7 @@ func roleOnTeam(userID string, userName string, groups []string, roleAuth map[st
 	for _, group := range groupAuth {
 		for _, claimGroup := range groups {
 			if claimGroup != "" {
-				if strings.EqualFold(group, claimGroup) {
+				if matches(group, claimGroup) {
 					return true
 				}
 			}
