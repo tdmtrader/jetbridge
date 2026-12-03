@@ -3,7 +3,11 @@ package skycmd
 import (
 	"encoding/json"
 	"errors"
+	"io"
+	"log/slog"
+	"net/url"
 
+	"github.com/concourse/dex/connector"
 	"github.com/concourse/dex/connector/oidc"
 	"github.com/concourse/flag/v2"
 	"github.com/hashicorp/go-multierror"
@@ -30,7 +34,13 @@ type OIDCFlags struct {
 	DisableGroups             bool        `long:"disable-groups" description:"Disable OIDC groups claims"`
 	InsecureSkipEmailVerified bool        `long:"skip-email-verified-validation" description:"Ignore the email_verified claim from the upstream provider, treating all users as if email_verified were true."`
 	DisableGetUserInfo        bool        `long:"disable-get-user-info" description:"When disabled, the OpenID Connector will not query the UserInfo endpoint for additional claims, e.g. groups"`
+	PromptType                string      `long:"prompt-type" default:"consent" description:"The 'prompt' parameter sent to the provider when a login asks for a renewable session, e.g. consent, login, select_account. 'omit' sends no prompt parameter, leaving the choice to the provider."`
 }
+
+// OIDCPromptOmit is the --oidc-prompt-type value that sends no prompt
+// parameter. It is not a prompt value itself: 'none' is, and means something
+// else.
+const OIDCPromptOmit = "omit"
 
 func (flag *OIDCFlags) Name() string {
 	if flag.DisplayName != "" {
@@ -84,7 +94,77 @@ func (flag *OIDCFlags) Serialize(redirectURI string) ([]byte, error) {
 	config.ClaimMapping.GroupsKey = flag.GroupsKey
 	config.ClaimMapping.PreferredUsernameKey = flag.UserNameKey
 
-	return json.Marshal(config)
+	// Unset leaves Dex's own default, which is consent.
+	switch flag.PromptType {
+	case "":
+	case OIDCPromptOmit:
+		return json.Marshal(OIDCConnectorConfig{Config: config, OmitPrompt: true})
+	default:
+		config.PromptType = &flag.PromptType
+	}
+
+	return json.Marshal(OIDCConnectorConfig{Config: config})
+}
+
+// OIDCConnectorConfig is the oidc connector's stored configuration: Dex's
+// own, and whether to send no prompt parameter at all. Dex always sends one
+// with a login that asks for a renewable session, so omitting it is done
+// here, on the login URL Dex's connector builds. The Dex server opens the
+// oidc connector through this type.
+type OIDCConnectorConfig struct {
+	oidc.Config
+	OmitPrompt bool `json:"omitPrompt,omitempty"`
+}
+
+func (c *OIDCConnectorConfig) Open(id string, logger *slog.Logger) (connector.Connector, error) {
+	conn, err := c.Config.Open(id, logger)
+	if err != nil || !c.OmitPrompt {
+		return conn, err
+	}
+
+	callback, isCallback := conn.(connector.CallbackConnector)
+	refresh, isRefresh := conn.(connector.RefreshConnector)
+	tokenIdentity, isTokenIdentity := conn.(connector.TokenIdentityConnector)
+	if !isCallback || !isRefresh || !isTokenIdentity {
+		return nil, errors.New("the oidc connector no longer offers login, refresh and token identity; --oidc-prompt-type=omit must wrap all it offers")
+	}
+
+	return &promptlessOIDCConnector{
+		CallbackConnector:      callback,
+		RefreshConnector:       refresh,
+		TokenIdentityConnector: tokenIdentity,
+	}, nil
+}
+
+// promptlessOIDCConnector is Dex's oidc connector with the prompt parameter
+// taken off its login URL.
+type promptlessOIDCConnector struct {
+	connector.CallbackConnector
+	connector.RefreshConnector
+	connector.TokenIdentityConnector
+}
+
+func (c *promptlessOIDCConnector) LoginURL(s connector.Scopes, callbackURL, state string) (string, error) {
+	loginURL, err := c.CallbackConnector.LoginURL(s, callbackURL, state)
+	if err != nil {
+		return "", err
+	}
+
+	u, err := url.Parse(loginURL)
+	if err != nil {
+		return "", err
+	}
+	query := u.Query()
+	query.Del("prompt")
+	u.RawQuery = query.Encode()
+	return u.String(), nil
+}
+
+func (c *promptlessOIDCConnector) Close() error {
+	if closer, ok := c.CallbackConnector.(io.Closer); ok {
+		return closer.Close()
+	}
+	return nil
 }
 
 type OIDCTeamFlags struct {

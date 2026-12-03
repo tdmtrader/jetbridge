@@ -9,6 +9,7 @@ import (
 
 	"code.cloudfoundry.org/lager/v3"
 	"github.com/concourse/concourse/skymarshal/dexserver"
+	"github.com/concourse/concourse/skymarshal/skycmd"
 	store "github.com/concourse/concourse/skymarshal/storage"
 	"github.com/concourse/dex/server"
 	"github.com/concourse/dex/storage"
@@ -218,5 +219,11 @@ var _ = Describe("Dex Server", func() {
 				Expect(clients).To(ContainElement(And(HaveField("ID", "fly-browser"), HaveField("Public", true), HaveField("RedirectURIs", BeEmpty()))))
 			})
 		})
+	})
+})
+
+var _ = Describe("The oidc connector Dex opens", func() {
+	It("is JetBridge's, which can leave the prompt parameter off", func() {
+		Expect(server.ConnectorsConfig["oidc"]()).To(BeAssignableToTypeOf(&skycmd.OIDCConnectorConfig{}))
 	})
 })
