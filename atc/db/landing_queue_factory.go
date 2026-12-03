@@ -84,7 +84,7 @@ type LandingQueueFactory interface {
 	ComposeAttempts(context.Context, Tx, int) (int, error)
 	OpenIntents(context.Context, Tx, int) ([]LandingIntent, error)
 	RecordCompose(context.Context, Tx, LandingEntryRow, int) error
-	RecordLand(context.Context, Tx, LandingIntent, int) error
+	RecordLand(context.Context, Tx, LandingIntent, int) (bool, error)
 	LandEntry(context.Context, Tx, LandingIntent, string) (bool, error)
 	EjectEntry(context.Context, Tx, LandingIntent, string) (bool, error)
 	Recompose(context.Context, Tx, LandingIntent, string) (bool, error)
@@ -328,16 +328,19 @@ func (f *landingQueueFactory) RecordCompose(ctx context.Context, tx Tx, entry La
 	return err
 }
 
-// RecordLand names the land Run admitted for the candidate.
-func (f *landingQueueFactory) RecordLand(ctx context.Context, tx Tx, intent LandingIntent, landRunID int) error {
-	_, err := psql.Update("landing_intents").
+// RecordLand names the land Run admitted for the candidate and takes its
+// intent to landing. False means the intent is no longer in the state it was
+// read in (ejected by hand meanwhile, say): the caller rolls back, admission
+// and all, so an ejected candidate is never landed.
+func (f *landingQueueFactory) RecordLand(ctx context.Context, tx Tx, intent LandingIntent, landRunID int) (bool, error) {
+	recorded, err := affectedOne(psql.Update("landing_intents").
 		Set("state", LandingIntentLanding).Set("land_run_id", landRunID).Set("updated_at", sq.Expr("now()")).
-		Where(sq.Eq{"id": intent.ID}).RunWith(tx).ExecContext(ctx)
-	if err != nil {
-		return err
+		Where(sq.Eq{"id": intent.ID, "state": intent.State}).RunWith(tx).ExecContext(ctx))
+	if err != nil || !recorded {
+		return false, err
 	}
 	_, err = psql.Update("landing_entries").Set("land_run_id", landRunID).Where(sq.Eq{"id": intent.EntryRowID}).RunWith(tx).ExecContext(ctx)
-	return err
+	return err == nil, err
 }
 
 // settle closes an intent still in the state it was read in. False means
@@ -470,9 +473,7 @@ type LandingEjection struct {
 // whose gate can never give a verdict leaves the queue without a database
 // edit. An entry whose land Run is admitted is refused (ErrLandingEntryLanding).
 func (f *landingQueueFactory) Eject(ctx context.Context, queueID int, entryID, requester, reason string) (LandingEjection, error) {
-	if runes := []rune(reason); len(runes) > 500 {
-		reason = string(runes[:500])
-	}
+	reason = TruncateRunCancellationReason(reason)
 	// The entry can move under us between the read and the write (the engine
 	// composes a queued one, or settles an in-flight one); each write is
 	// conditioned on the state read, and a lost race reads again.
@@ -546,10 +547,7 @@ func (f *landingQueueFactory) ejectOnce(ctx context.Context, queueID int, entryI
 			runs = append(runs, *gate.RunID)
 		}
 	}
-	cancelReason := "the landing entry was " + settleReason
-	if runes := []rune(cancelReason); len(runes) > 500 {
-		cancelReason = string(runes[:500])
-	}
+	cancelReason := TruncateRunCancellationReason("the landing entry was " + settleReason)
 	for _, runID := range runs {
 		outcome, err := acceptRunCancellation(ctx, tx, runID, requester, &cancelReason)
 		if err != nil {

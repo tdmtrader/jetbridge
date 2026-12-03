@@ -89,11 +89,14 @@ func (f *landingQueueFactory) RecordGates(ctx context.Context, tx Tx, intent Lan
 	return true, nil
 }
 
-// RecordGateRun names the next Run of a gate that was due one.
+// RecordGateRun names the next Run of a gate that was due one, while its
+// candidate is still gating: false for one ejected meanwhile, and the caller
+// rolls the admission back.
 func (f *landingQueueFactory) RecordGateRun(ctx context.Context, tx Tx, gate LandingGateRow, runID int) (bool, error) {
 	return affectedOne(psql.Update("landing_gates").
 		Set("run_id", runID).Set("admitted_at", sq.Expr("now()")).Set("attempts", sq.Expr("attempts + 1")).Set("updated_at", sq.Expr("now()")).
-		Where(sq.And{sq.Eq{"id": gate.ID, "verdict": atc.LandingGatePending}, sq.Expr("run_id IS NULL")}).
+		Where(sq.And{sq.Eq{"id": gate.ID, "verdict": atc.LandingGatePending}, sq.Expr("run_id IS NULL"),
+			sq.Expr("EXISTS (SELECT 1 FROM landing_intents i WHERE i.compose_run_id = landing_gates.compose_run_id AND i.state = ?)", LandingIntentGating)}).
 		RunWith(tx).ExecContext(ctx))
 }
 
