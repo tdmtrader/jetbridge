@@ -25,6 +25,9 @@ func init() {
 		id:         WorkloadConnectorID,
 		config:     workloadFlags,
 		teamConfig: &WorkloadTeamFlags{},
+		// A token's `sub` is case-sensitive, and the API grants a workload
+		// only its exact subject.
+		exactSubjects: true,
 	})
 }
 
@@ -94,7 +97,7 @@ func (flag *WorkloadFlags) Validate() error {
 }
 
 type WorkloadTeamFlags struct {
-	Users []string `long:"user" description:"A workload allowed on the team, as '<issuer name>:<sub>', e.g. 'prod:system:serviceaccount:<namespace>:<name>'" value-name:"ISSUER:SUBJECT"`
+	Users []string `long:"user" description:"A workload allowed on the team, as '<issuer name>:<sub>', e.g. 'prod:system:serviceaccount:<namespace>:<name>'. Matched exactly, case included." value-name:"ISSUER:SUBJECT"`
 }
 
 func (flag *WorkloadTeamFlags) GetUsers() []string {

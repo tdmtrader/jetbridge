@@ -178,6 +178,34 @@ var _ = Describe("WorkloadTokenVerifier", func() {
 		Expect(access.UserInfo().DisplayUserId).To(Equal("prod:" + subject))
 	})
 
+	It("grants a role only to the exact subject, not one differing in case", func() {
+		fixture := useRealTeamFixture()
+		_, err := fixture.TeamFactory.CreateTeam(atc.Team{
+			Name: "deployers",
+			Auth: atc.TeamAuth{"owner": {"users": {"workload:prod:ReleaseBot"}}},
+		})
+		Expect(err).NotTo(HaveOccurred())
+
+		generator, err := skycmd.NewSkyDisplayUserIdGenerator(nil)
+		Expect(err).NotTo(HaveOccurred())
+
+		authorized := func(sub string) bool {
+			GinkgoHelper()
+			claims["sub"] = sub
+			req, _ := http.NewRequest("GET", "/", nil)
+			req.Header.Set("Authorization", "Bearer "+issuer.sign(issuer.key, claims))
+			access, err := accessor.NewAccessFactory(verifier, fixture.TeamFactory, "aud", []string{"concourse-worker"}, generator).
+				Create(req, accessor.OwnerRole)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(access.IsAuthenticated()).To(BeTrue())
+			return access.IsAuthorized("deployers")
+		}
+
+		Expect(authorized("ReleaseBot")).To(BeTrue())
+		Expect(authorized("releasebot")).To(BeFalse())
+		Expect(authorized("RELEASEBOT")).To(BeFalse())
+	})
+
 	DescribeTable("refuses a token of its issuer that",
 		func(spoil func()) {
 			spoil()

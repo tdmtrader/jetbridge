@@ -1,6 +1,9 @@
 package skycmd_test
 
 import (
+	"os"
+	"path/filepath"
+
 	"github.com/concourse/concourse/atc"
 	"github.com/concourse/concourse/skymarshal/skycmd"
 	flags "github.com/jessevdk/go-flags"
@@ -122,6 +125,34 @@ var _ = Describe("Workload identity flags", func() {
 				"users":  {"workload:prod:system:serviceaccount:deploy:releaser"},
 				"groups": {},
 			}}))
+		})
+
+		It("keeps a workload's subject as written, while a login connector's is lowercased", func() {
+			var team skycmd.AuthTeamFlags
+			parser := flags.NewParser(nil, flags.None)
+			parser.NamespaceDelimiter = "-"
+			group, err := parser.AddGroup("Authentication", "", &team)
+			Expect(err).NotTo(HaveOccurred())
+			skycmd.WireTeamConnectors(group)
+
+			_, err = parser.ParseArgs([]string{"--workload-user", "prod:ReleaseBot", "--oidc-user", "Some.User"})
+			Expect(err).NotTo(HaveOccurred())
+
+			auth, err := team.Format()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(auth["owner"]["users"]).To(ConsistOf("workload:prod:ReleaseBot", "oidc:some.user"))
+		})
+
+		It("keeps a workload's subject as written in a team file", func() {
+			path := filepath.Join(GinkgoT().TempDir(), "team.yml")
+			Expect(os.WriteFile(path, []byte("roles:\n- name: member\n  workload:\n    users: [\"prod:ReleaseBot\"]\n  oidc:\n    users: [\"Some.User\"]\n"), 0o600)).To(Succeed())
+
+			var team skycmd.AuthTeamFlags
+			Expect(team.Config.UnmarshalFlag(path)).To(Succeed())
+
+			auth, err := team.Format()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(auth["member"]["users"]).To(ConsistOf("workload:prod:ReleaseBot", "oidc:some.user"))
 		})
 	})
 })

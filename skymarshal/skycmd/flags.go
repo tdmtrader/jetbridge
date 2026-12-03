@@ -119,13 +119,13 @@ func (flag *AuthTeamFlags) formatFromFile() (atc.TeamAuth, error) {
 
 			for _, user := range teamConfig.GetUsers() {
 				if user != "" {
-					users = append(users, connector.ID()+":"+strings.ToLower(user))
+					users = append(users, connector.subject(user))
 				}
 			}
 
 			for _, group := range teamConfig.GetGroups() {
 				if group != "" {
-					groups = append(groups, connector.ID()+":"+strings.ToLower(group))
+					groups = append(groups, connector.subject(group))
 				}
 			}
 		}
@@ -170,13 +170,13 @@ func (flag *AuthTeamFlags) formatFromFlags() (atc.TeamAuth, error) {
 
 		for _, user := range teamConfig.GetUsers() {
 			if user != "" {
-				users = append(users, connector.ID()+":"+strings.ToLower(user))
+				users = append(users, connector.subject(user))
 			}
 		}
 
 		for _, group := range teamConfig.GetGroups() {
 			if group != "" {
-				groups = append(groups, connector.ID()+":"+strings.ToLower(group))
+				groups = append(groups, connector.subject(group))
 			}
 		}
 	}
@@ -213,6 +213,19 @@ type Connector struct {
 	id         string
 	config     Config
 	teamConfig TeamConfig
+
+	// exactSubjects keeps a team's subjects as written. Unset, they are
+	// lowercased, and authorization matches them without regard to case.
+	exactSubjects bool
+}
+
+// subject qualifies a user or group named in team config with the connector
+// that vouches for it.
+func (con *Connector) subject(name string) string {
+	if !con.exactSubjects {
+		name = strings.ToLower(name)
+	}
+	return con.id + ":" + name
 }
 
 func (con *Connector) ID() string {
