@@ -240,6 +240,45 @@ web:
       value: platform-admins
 ```
 
+#### Workload identity
+
+A pod can call the API as itself, with its projected ServiceAccount token as
+the bearer and no login. Name the issuer and the audience through `web.env`,
+then grant the workload a role on a team:
+
+```yaml
+web:
+  env:
+    - name: CONCOURSE_WORKLOAD_ISSUER
+      value: prod=https://container.googleapis.com/v1/projects/<project>/locations/<location>/clusters/<cluster>
+    - name: CONCOURSE_WORKLOAD_AUDIENCE
+      value: jetbridge
+```
+
+```bash
+fly -t ci set-team -n deployers \
+  --workload-user prod:system:serviceaccount:<namespace>:<serviceaccount>
+```
+
+The pod mounts a token for that audience and sends it as
+`Authorization: Bearer <token>`:
+
+```yaml
+volumes:
+  - name: jetbridge-token
+    projected:
+      sources:
+        - serviceAccountToken:
+            audience: jetbridge
+            expirationSeconds: 3600
+            path: token
+```
+
+The issuer's discovery document and keys must be reachable from the web over
+HTTPS without credentials. Use an audience no other service accepts. A build
+the workload triggers records `prod:system:serviceaccount:<namespace>:<serviceaccount>`
+as its author.
+
 ### Web Security Context
 
 | Parameter | Default | Description |

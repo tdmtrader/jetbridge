@@ -16,6 +16,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"code.cloudfoundry.org/clock"
@@ -102,7 +103,7 @@ func (cmd *RunCommand) constructAPIMembers(
 	dbClock := db.NewClock()
 	dbWall := db.NewWall(dbConn, &dbClock)
 
-	tokenVerifier := cmd.constructTokenVerifier()
+	tokenVerifier := cmd.constructTokenVerifier(logger.Session("workload-identity"), userFactory)
 
 	teamsCacher := accessor.NewTeamsCacher(
 		logger,
@@ -547,7 +548,7 @@ func deriveStateSigningKey(clientID, clientSecret, dbUser, dbPassword string) []
 	return mac.Sum(nil)
 }
 
-func (cmd *RunCommand) constructTokenVerifier() accessor.TokenVerifier {
+func (cmd *RunCommand) constructTokenVerifier(logger lager.Logger, userFactory db.UserFactory) accessor.TokenVerifier {
 	validClients := []string{flyClientID, "fly-browser"}
 	for clientId := range cmd.Auth.AuthFlags.Clients {
 		validClients = append(validClients, clientId)
@@ -556,7 +557,55 @@ func (cmd *RunCommand) constructTokenVerifier() accessor.TokenVerifier {
 	issuerPath, _ := url.Parse("/sky/issuer/keys")
 	jwksURL := cmd.ExternalURL.URL.ResolveReference(issuerPath)
 
-	return accessor.NewTrustedTokenVerifier(accessor.NewJWKSVerifier(jwksURL.String(), validClients))
+	var verifier accessor.TokenVerifier = accessor.NewJWKSVerifier(jwksURL.String(), validClients)
+
+	// A workload's token is verified against its own issuer, ahead of the
+	// sessions Dex signs. With no issuer configured nothing is added.
+	workload := skycmd.WorkloadIdentity()
+	if len(workload.Issuers) > 0 {
+		var issuers []accessor.WorkloadIssuer
+		for _, name := range workload.IssuerNames() {
+			issuers = append(issuers, accessor.WorkloadIssuer{Name: name, URL: workload.Issuers[name]})
+		}
+		verifier = accessor.NewWorkloadTokenVerifier(issuers, workload.Audience, recordWorkloads(logger, userFactory, time.Hour), verifier)
+	}
+
+	return accessor.NewTrustedTokenVerifier(verifier)
+}
+
+// recordWorkloads keeps a workload among the users the web has seen, as a
+// login keeps a person there, and logs the pod its token is bound to. A
+// workload authenticates on every request, so each identity is recorded at
+// most once per interval.
+func recordWorkloads(logger lager.Logger, userFactory db.UserFactory, interval time.Duration) func(accessor.WorkloadIdentity) {
+	var mu sync.Mutex
+	recorded := map[string]time.Time{}
+
+	return func(identity accessor.WorkloadIdentity) {
+		key := identity.ID + "\x00" + identity.PodUID
+
+		mu.Lock()
+		last, ok := recorded[key]
+		due := !ok || time.Since(last) >= interval
+		if due {
+			for k, at := range recorded {
+				if time.Since(at) >= interval {
+					delete(recorded, k)
+				}
+			}
+			recorded[key] = time.Now()
+		}
+		mu.Unlock()
+
+		if !due {
+			return
+		}
+
+		logger.Info("authenticated", lager.Data{"workload": identity.ID, "pod": identity.Pod, "pod-uid": identity.PodUID})
+		if err := userFactory.CreateOrUpdateUser(identity.ID, accessor.WorkloadConnectorID, identity.ID); err != nil {
+			logger.Error("record-workload", err, lager.Data{"workload": identity.ID})
+		}
+	}
 }
 
 func (cmd *RunCommand) constructAPIHandler(

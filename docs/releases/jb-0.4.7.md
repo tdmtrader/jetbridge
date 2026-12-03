@@ -4,6 +4,14 @@ JetBridge 0.4.7 follows jb-0.4.6 (ae366b2cf8). These are running notes, kept as 
 
 ## Changes
 
+### Authentication
+
+- **A workload authenticates to the API with its own identity token.** `--workload-issuer NAME=URL` (repeatable) names a token issuer the API trusts, such as a cluster's ServiceAccount issuer, and `--workload-audience` the audience its tokens must be issued for. A pod sends its projected ServiceAccount token as the bearer on each API call; there is no login, no token exchange and no session, and nothing is added to the login page. The web reads the issuer's `/.well-known/openid-configuration` and keys over HTTPS, so the issuer must be reachable from the web without credentials. Signatures are RS256 only. Not live-verified.
+- **A team grants a workload a role by name.** The workload is `<issuer name>:<sub>`: `fly set-team --workload-user prod:system:serviceaccount:<namespace>:<name>`, `workload: {users: [...]}` in a team file, or `CONCOURSE_MAIN_TEAM_WORKLOAD_USER`. Only users are matched; a workload's token carries no group into authorization, whatever claims it has.
+- **A build a workload triggers records the workload.** `created_by` on a job build, a rerun, a pause and a landing submission is `<issuer name>:<sub>`. A token with no `sub` is refused. The workload is kept among the web's users (`GET /api/v1/users`), and the web log (`workload-identity.authenticated`) names the pod its token is bound to, each at most once an hour per workload and pod.
+- **A token naming a trusted issuer is that issuer's or it is refused.** One for another audience, expired, or signed by another key is a 401; it is never tried as a session. Use an audience no other service accepts: any token the issuer signs for that audience is accepted.
+- **The chart sets these through `web.env`** (`CONCOURSE_WORKLOAD_ISSUER`, comma-separated `NAME=URL`; `CONCOURSE_WORKLOAD_AUDIENCE`), as it does the login connectors.
+
 ### Step runtime
 
 - **A task's `run.user` is honoured.** `root` or a decimal uid (0 to 2147483647, leading zeros accepted) becomes the main container's `runAsUser`, under both step runtimes and on a Run's exact executions. Before, it was ignored and the task ran as its image's user. A task with `user: root` on an image whose USER is non-root now runs as uid 0. A task that sets no `run.user` runs as its image's user, as before.

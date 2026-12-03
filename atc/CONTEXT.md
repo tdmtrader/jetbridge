@@ -123,6 +123,13 @@ connector that vouches for it.
 The identity provider that authenticates users (GitHub, LDAP, OIDC and so
 on). The local password store is a connector too.
 
+**Workload**:
+A non-human caller, such as a pod, that authenticates each API request with
+a token from a trusted external issuer instead of logging in. Its subject is
+the issuer's configured name and the token's `sub`, qualified by the
+`workload` connector id; it holds no session.
+_Avoid_: service account (that is the Kubernetes object), machine user, bot
+
 **Local user**:
 A user declared on the command line and authenticated by the local
 connector.
