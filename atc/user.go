@@ -19,6 +19,10 @@ type UserInfo struct {
 	Teams         map[string][]string `json:"teams"`
 	Connector     string              `json:"connector"`
 	DisplayUserId string              `json:"display_user_id"`
+	// Groups are the groups the connector vouched for at login, as they
+	// arrived: what a team's group grant is matched against, without the
+	// connector prefix.
+	Groups []string `json:"groups,omitempty"`
 }
 
 type DisplayUserIdGenerator interface {

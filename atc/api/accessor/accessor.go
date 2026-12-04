@@ -297,6 +297,10 @@ func (a *access) Claims() Claims {
 
 func (a *access) UserInfo() atc.UserInfo {
 	claims := a.Claims()
+	var groups []string
+	if claimed := a.groups(); len(claimed) > 0 {
+		groups = claimed
+	}
 	return atc.UserInfo{
 		Sub:       claims.Sub,
 		Name:      claims.UserName,
@@ -307,6 +311,7 @@ func (a *access) UserInfo() atc.UserInfo {
 		IsAdmin:   a.IsAdmin(),
 		IsSystem:  a.IsSystem(),
 		Teams:     a.TeamRoles(),
+		Groups:    groups,
 		DisplayUserId: a.displayUserIdGenerator.DisplayUserId(
 			claims.Connector,
 			claims.UserID,

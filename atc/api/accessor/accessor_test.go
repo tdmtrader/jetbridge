@@ -758,6 +758,16 @@ var _ = Describe("Accessor", func() {
 				}
 			})
 
+			Context("when the token carries groups", func() {
+				BeforeEach(func() {
+					verification.RawClaims["groups"] = []any{"some-group", "Other-Group"}
+				})
+
+				It("reports them as they arrived", func() {
+					Expect(result.Groups).To(Equal([]string{"some-group", "Other-Group"}))
+				})
+			})
+
 			It("returns the result", func() {
 				Expect(result).To(Equal(atc.UserInfo{
 					Sub:           "some-sub",

@@ -40,6 +40,7 @@ var _ = Describe("userinfo", func() {
 						},
 						"connector":       "some-connector",
 						"display_user_id": "test_id",
+						"groups":          []string{"some-group", "other-group"},
 					}),
 				),
 			)
@@ -54,9 +55,10 @@ var _ = Describe("userinfo", func() {
 				Headers: ui.TableRow{
 					{Contents: "username", Color: color.New(color.Bold)},
 					{Contents: "team/role", Color: color.New(color.Bold)},
+					{Contents: "groups", Color: color.New(color.Bold)},
 				},
 				Data: []ui.TableRow{
-					{{Contents: "test_id"}, {Contents: "other_team/owner,test_team/owner,test_team/viewer"}},
+					{{Contents: "test_id"}, {Contents: "other_team/owner,test_team/owner,test_team/viewer"}, {Contents: "some-group,other-group"}},
 				},
 			}))
 		})
@@ -84,7 +86,8 @@ var _ = Describe("userinfo", func() {
 								"test_team": ["owner", "viewer"]
 							},
 							"connector": "some-connector",
-							"display_user_id": "test_id"
+							"display_user_id": "test_id",
+							"groups": ["some-group", "other-group"]
 					}`))
 			})
 		})
