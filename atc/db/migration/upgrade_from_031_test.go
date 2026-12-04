@@ -2,6 +2,7 @@ package migration_test
 
 import (
 	"database/sql"
+	"encoding/json"
 	"time"
 
 	"github.com/concourse/concourse/atc/postgresrunner"
@@ -76,12 +77,18 @@ var _ = Describe("upgrade from 0.3.1", func() {
 		Expect(decrypted(`SELECT var_sources, nonce FROM pipelines WHERE id = 1`)).To(MatchJSON(varSources))
 	})
 
-	It("keeps the idtoken signing keys", func() {
+	It("keeps the idtoken signing keys, encrypted under the key", func() {
 		var kty, jwk string
+		var nonce sql.NullString
 		var created time.Time
-		Expect(database.QueryRow(`SELECT kty, jwk, created_at FROM signing_keys WHERE kid = 'key-1'`).Scan(&kty, &jwk, &created)).To(Succeed())
+		Expect(database.QueryRow(`SELECT kty, jwk, nonce, created_at FROM signing_keys WHERE kid = 'key-1'`).Scan(&kty, &jwk, &nonce, &created)).To(Succeed())
 		Expect(kty).To(Equal("RSA"))
-		Expect(jwk).To(MatchJSON(signingJWK))
+		Expect(nonce.Valid).To(BeTrue(), "the upgrade left the key in plaintext")
+		var ciphertext string
+		Expect(json.Unmarshal([]byte(jwk), &ciphertext)).To(Succeed(), "an encrypted jwk is a JSON string")
+		plain, err := postgresrunner.EncryptionKey().Decrypt(ciphertext, &nonce.String)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(plain).To(MatchJSON(signingJWK))
 		Expect(created).To(BeTemporally("==", time.Date(2026, 8, 1, 0, 0, 0, 0, time.UTC)))
 	})
 

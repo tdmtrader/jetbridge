@@ -13,15 +13,16 @@ import (
 // encrypted under the database encryption key: the signing key factory
 // encrypts what it writes, and the start-up pass encrypts plaintext rows.
 // Rotation and decryption cover encrypted rows either way, and reads decrypt
-// them either way.
+// them either way. Without an encryption key both stay plaintext.
 //
-// It stays false until no web that may run against this database predates
-// the nonce column (1789793169). Such a web json-decodes jwk directly, so an
-// encrypted row breaks its JWKS and token signing, and its lifecycler mints
-// a fresh key. Turn it on in a release whose every supported predecessor
-// reads encrypted keys. signing_keys' RotateOnly follows it; drop RotateOnly
-// from the entry below when this goes, as it then has no other reader.
-const SigningKeysEncryptedAtRest = false
+// It is on from 0.4.7. A web that predates the nonce column (1789793169,
+// first released in 0.4.5) json-decodes jwk directly, so an encrypted row
+// breaks its JWKS and token signing, and its lifecycler mints a fresh key:
+// 0.4.5 and 0.4.6 read encrypted keys, 0.4.4 and older do not, and going
+// back past 0.4.6 already means restoring the database (1789793171 is
+// forward-only). signing_keys' RotateOnly follows it; drop RotateOnly from
+// the entry below when this goes, as it then has no other reader.
+const SigningKeysEncryptedAtRest = true
 
 var encryptedColumns = []encryptedColumn{
 	{Table: "teams", Column: "legacy_auth", PrimaryKey: "id"},

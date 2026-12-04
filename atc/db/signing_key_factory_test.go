@@ -1,12 +1,17 @@
 package db_test
 
 import (
+	"crypto/aes"
+	"crypto/cipher"
 	"encoding/json"
+	"strings"
 	"time"
 
 	"github.com/concourse/concourse/atc/creds/idtoken"
 	"github.com/concourse/concourse/atc/db"
+	"github.com/concourse/concourse/atc/db/encryption"
 	"github.com/concourse/concourse/atc/db/migration"
+	"github.com/concourse/concourse/atc/postgresrunner"
 	"github.com/go-jose/go-jose/v4"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -126,55 +131,67 @@ var _ = Describe("SigningKey factory at rest", func() {
 		return key
 	}
 
-	keyless := func() db.DbConn {
+	// open is another web's connection to this spec's database, started with
+	// the given keys: opening it runs the start-up encryption pass.
+	open := func(name string, newKey, oldKey *encryption.Key) db.DbConn {
 		GinkgoHelper()
-		conn, err := db.Open(logger, "pgx", postgresRunner.DataSourceName(), nil, nil, "keyless", nil)
+		conn, err := db.Open(logger, "pgx", postgresRunner.DataSourceName(), newKey, oldKey, name, nil)
 		Expect(err).ToNot(HaveOccurred())
 		conn.SetMaxOpenConns(1)
 		DeferCleanup(conn.Close)
 		return conn
 	}
 
-	It("ships with signing keys stored in plaintext, while a replica may predate encrypted keys", func() {
-		Expect(migration.SigningKeysEncryptedAtRest).To(BeFalse())
+	keyless := func() db.DbConn {
+		GinkgoHelper()
+		return open("keyless", nil, nil)
+	}
+
+	otherKey := func() *encryption.Key {
+		GinkgoHelper()
+		block, err := aes.NewCipher([]byte("AES256Key-32Characters0987654321"))
+		Expect(err).ToNot(HaveOccurred())
+		aead, err := cipher.NewGCM(block)
+		Expect(err).ToNot(HaveOccurred())
+		return encryption.NewKey(aead)
+	}
+
+	// sign is a token the key signed, as a relying party holds it.
+	sign := func(key jose.JSONWebKey) string {
+		GinkgoHelper()
+		signer, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.ES256, Key: key}, nil)
+		Expect(err).ToNot(HaveOccurred())
+		signed, err := signer.Sign([]byte(`{"sub":"main/deploy"}`))
+		Expect(err).ToNot(HaveOccurred())
+		token, err := signed.CompactSerialize()
+		Expect(err).ToNot(HaveOccurred())
+		return token
+	}
+
+	// verifies checks the token against the public part of a stored key, as
+	// a relying party does with the JWKS.
+	verifies := func(token string, key db.SigningKey) {
+		GinkgoHelper()
+		parsed, err := jose.ParseSigned(token, []jose.SignatureAlgorithm{jose.ES256})
+		Expect(err).ToNot(HaveOccurred())
+		jwk := key.JWK()
+		_, err = parsed.Verify(jwk.Public())
+		Expect(err).ToNot(HaveOccurred())
+	}
+
+	logged := func() string {
+		return string(logger.Buffer().Contents())
+	}
+
+	It("stores signing keys encrypted, as every web one release back reads them", func() {
+		Expect(migration.SigningKeysEncryptedAtRest).To(BeTrue())
 	})
 
-	Context("as this release writes", func() {
+	Context("with an encryption key", func() {
 		var factory db.SigningKeyFactory
 
 		BeforeEach(func() {
 			factory = db.NewSigningKeyFactory(logger, dbConn)
-		})
-
-		It("stores a key that a web predating encryption can read, even with an encryption key configured", func() {
-			key := generate()
-			Expect(factory.CreateKey(key)).To(Succeed())
-
-			_, nonce := stored(dbConn, key.KeyID)
-			Expect(nonce).To(BeNil())
-			Expect(encoded(readLegacy(dbConn, key.KeyID))).To(MatchJSON(encoded(key)))
-		})
-
-		It("reads a key a later release stored encrypted", func() {
-			key := generate()
-			Expect(db.NewSigningKeyFactoryEncryptingWrites(logger, dbConn).CreateKey(key)).To(Succeed())
-
-			all, err := factory.GetAllKeys()
-			Expect(err).ToNot(HaveOccurred())
-			Expect(all).To(HaveLen(1))
-			Expect(encoded(all[0].JWK())).To(MatchJSON(encoded(key)))
-
-			newest, err := factory.GetNewestKey(db.SigningKeyTypeEC)
-			Expect(err).ToNot(HaveOccurred())
-			Expect(encoded(newest.JWK())).To(MatchJSON(encoded(key)))
-		})
-	})
-
-	Context("once every web can decrypt a signing key", func() {
-		var factory db.SigningKeyFactory
-
-		BeforeEach(func() {
-			factory = db.NewSigningKeyFactoryEncryptingWrites(logger, dbConn)
 		})
 
 		It("stores the key encrypted and reads it back unchanged", func() {
@@ -194,6 +211,8 @@ var _ = Describe("SigningKey factory at rest", func() {
 			newest, err := factory.GetNewestKey(db.SigningKeyTypeEC)
 			Expect(err).ToNot(HaveOccurred())
 			Expect(encoded(newest.JWK())).To(MatchJSON(encoded(key)))
+
+			Expect(logged()).NotTo(ContainSubstring(privatePart(key)))
 		})
 
 		It("reads a plaintext key without rewriting it", func() {
@@ -224,47 +243,137 @@ var _ = Describe("SigningKey factory at rest", func() {
 			Expect(all).To(BeEmpty())
 		})
 
-		Context("without an encryption key", func() {
-			var conn db.DbConn
+		It("encrypts the plaintext keys of an upgraded database on start, and a token signed before still verifies", func() {
+			key := generate()
+			insertLegacy(dbConn, key)
+			token := sign(key)
 
-			BeforeEach(func() {
-				conn = keyless()
-				factory = db.NewSigningKeyFactoryEncryptingWrites(logger, conn)
-			})
+			upgraded := open("upgraded", postgresrunner.EncryptionKey(), nil)
 
-			It("stores and reads keys in plaintext, as before", func() {
-				created := generate()
-				Expect(factory.CreateKey(created)).To(Succeed())
-				legacy := generate()
-				insertLegacy(conn, legacy)
+			jwk, nonce := stored(upgraded, key.KeyID)
+			Expect(nonce).NotTo(BeNil())
+			Expect(jwk).NotTo(ContainSubstring(privatePart(key)))
 
-				all, err := factory.GetAllKeys()
-				Expect(err).ToNot(HaveOccurred())
-				Expect(all).To(HaveLen(2))
-
-				for _, key := range []jose.JSONWebKey{created, legacy} {
-					_, nonce := stored(conn, key.KeyID)
-					Expect(nonce).To(BeNil())
-					Expect(encoded(readLegacy(conn, key.KeyID))).To(MatchJSON(encoded(key)))
-				}
-			})
-
-			It("leaves out and logs a key it cannot decrypt, and still serves the others", func() {
-				unreadable := generate()
-				Expect(db.NewSigningKeyFactoryEncryptingWrites(logger, dbConn).CreateKey(unreadable)).To(Succeed())
-				readable := generate()
-				insertLegacy(conn, readable)
-
-				all, err := factory.GetAllKeys()
+			for _, web := range []db.DbConn{upgraded, dbConn} {
+				f := db.NewSigningKeyFactory(logger, web)
+				all, err := f.GetAllKeys()
 				Expect(err).ToNot(HaveOccurred())
 				Expect(all).To(HaveLen(1))
-				Expect(all[0].ID()).To(Equal(readable.KeyID))
+				verifies(token, all[0])
 
-				Expect(logger.Logs()).To(ContainElement(SatisfyAll(
-					HaveField("Message", "test.signing-key-factory.skipped-unreadable-signing-key"),
-					HaveField("Data", HaveKeyWithValue("kid", unreadable.KeyID)),
-				)))
-			})
+				// The lifecycler mints a key only when it finds no newest one.
+				newest, err := f.GetNewestKey(db.SigningKeyTypeEC)
+				Expect(err).ToNot(HaveOccurred())
+				Expect(newest.ID()).To(Equal(key.KeyID))
+				verifies(sign(newest.JWK()), all[0])
+			}
+
+			Expect(logged()).NotTo(ContainSubstring(privatePart(key)))
+		})
+
+		It("re-encrypts keys when the encryption key is rotated, and the old encryption key no longer reads them", func() {
+			created := generate()
+			Expect(factory.CreateKey(created)).To(Succeed())
+			legacy := generate()
+			insertLegacy(dbConn, legacy)
+			token := sign(created)
+
+			rotated := open("rotated", otherKey(), postgresrunner.EncryptionKey())
+
+			for _, key := range []jose.JSONWebKey{created, legacy} {
+				jwk, _ := stored(rotated, key.KeyID)
+				Expect(jwk).NotTo(ContainSubstring(privatePart(key)))
+				Expect(decrypted(rotated, key.KeyID)).To(MatchJSON(encoded(key)))
+			}
+			all, err := db.NewSigningKeyFactory(logger, rotated).GetAllKeys()
+			Expect(err).ToNot(HaveOccurred())
+			Expect(all).To(HaveLen(2))
+			verifies(token, all[0])
+
+			// dbConn still holds the old encryption key.
+			all, err = factory.GetAllKeys()
+			Expect(err).ToNot(HaveOccurred())
+			Expect(all).To(BeEmpty())
+
+			for _, key := range []jose.JSONWebKey{created, legacy} {
+				Expect(logged()).NotTo(ContainSubstring(privatePart(key)))
+			}
+		})
+
+		It("stores a key no web that predates the nonce can read, until the database is decrypted", func() {
+			key := generate()
+			Expect(factory.CreateKey(key)).To(Succeed())
+
+			var raw []byte
+			Expect(dbConn.QueryRow(`SELECT jwk FROM signing_keys WHERE kid = $1`, key.KeyID).Scan(&raw)).To(Succeed())
+			var legacy jose.JSONWebKey
+			Expect(json.Unmarshal(raw, &legacy)).NotTo(Succeed())
+
+			plain := open("decrypted", nil, postgresrunner.EncryptionKey())
+
+			_, nonce := stored(plain, key.KeyID)
+			Expect(nonce).To(BeNil())
+			Expect(encoded(readLegacy(plain, key.KeyID))).To(MatchJSON(encoded(key)))
+		})
+	})
+
+	Context("without an encryption key", func() {
+		var (
+			conn    db.DbConn
+			factory db.SigningKeyFactory
+		)
+
+		BeforeEach(func() {
+			conn = keyless()
+			factory = db.NewSigningKeyFactory(logger, conn)
+		})
+
+		It("stores and reads keys in plaintext, as before", func() {
+			created := generate()
+			Expect(factory.CreateKey(created)).To(Succeed())
+			legacy := generate()
+			insertLegacy(conn, legacy)
+
+			all, err := factory.GetAllKeys()
+			Expect(err).ToNot(HaveOccurred())
+			Expect(all).To(HaveLen(2))
+
+			for _, key := range []jose.JSONWebKey{created, legacy} {
+				_, nonce := stored(conn, key.KeyID)
+				Expect(nonce).To(BeNil())
+				Expect(encoded(readLegacy(conn, key.KeyID))).To(MatchJSON(encoded(key)))
+			}
+		})
+
+		It("leaves out and logs a key it cannot decrypt, and still serves the others", func() {
+			unreadable := generate()
+			Expect(db.NewSigningKeyFactory(logger, dbConn).CreateKey(unreadable)).To(Succeed())
+			readable := generate()
+			insertLegacy(conn, readable)
+
+			all, err := factory.GetAllKeys()
+			Expect(err).ToNot(HaveOccurred())
+			Expect(all).To(HaveLen(1))
+			Expect(all[0].ID()).To(Equal(readable.KeyID))
+
+			Expect(logger.Logs()).To(ContainElement(SatisfyAll(
+				HaveField("Message", "test.signing-key-factory.skipped-unreadable-signing-key"),
+				HaveField("Data", HaveKeyWithValue("kid", unreadable.KeyID)),
+			)))
+
+			ciphertext, _ := stored(conn, unreadable.KeyID)
+			Expect(logged()).NotTo(ContainSubstring(strings.Trim(ciphertext, `"`)))
+		})
+
+		It("finds no newest key when the newest is one it cannot decrypt, so the lifecycler mints another", func() {
+			older := generate()
+			insertLegacy(conn, older)
+			_, err := conn.Exec(`UPDATE signing_keys SET created_at = now() - interval '1 hour' WHERE kid = $1`, older.KeyID)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(db.NewSigningKeyFactory(logger, dbConn).CreateKey(generate())).To(Succeed())
+
+			_, err = factory.GetNewestKey(db.SigningKeyTypeEC)
+			Expect(err).To(MatchError("no signing key found with specified type"))
 		})
 	})
 })
