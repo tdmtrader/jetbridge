@@ -192,9 +192,10 @@ func handoff(in LiveTaskPlan, rec *brine.Recorder, name, content, encoding, faul
 			return out, fmt.Errorf("destination collision not preserved: %q err=%v", kept, err)
 		}
 		var exit *jetbridge.ExecExitError
-		// StreamIn does not request stderr from SPDY. Require the real exit
-		// plus exact partial extraction and preserved collision bytes, not
-		// a diagnostic manufactured by the old host executor.
+		// Require the real exit plus exact partial extraction and preserved
+		// collision bytes, not a diagnostic manufactured by the old host
+		// executor. StreamIn appends BusyBox tar's own stderr to the error;
+		// its wording is BusyBox's to change and is not asserted.
 		if !errors.As(transferErr, &exit) || exit.ExitCode != 1 {
 			return out, fmt.Errorf("expected real BusyBox tar to refuse nonempty destination: %v", transferErr)
 		}

@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	"strings"
+	"sync"
 	"time"
 
 	"code.cloudfoundry.org/lager/v3"
@@ -205,15 +207,89 @@ func (v *Volume) StreamIn(ctx context.Context, path string, enc compression.Comp
 	// shell metacharacters.
 	cmd := streamInCommand(v.mountPath, targetPath)
 
-	err := v.executor.ExecInPod(ctx, v.namespace, v.podName, v.containerName, cmd, actualReader, nil, nil, false,
+	// The exec transport copies stdin on a goroutine of its own and, when
+	// the reader fails, closes the remote stdin and tells nobody. tar then
+	// sees an archive that merely ended: cut inside a member it exits
+	// non-zero, cut between members it exits zero. Either way the source's
+	// failure is the cause, so it is kept here and outranks tar's verdict.
+	source := &streamInSource{reader: actualReader}
+	complaint := &tailBuffer{limit: streamInStderrTail}
+
+	err := v.executor.ExecInPod(ctx, v.namespace, v.podName, v.containerName, cmd, source, nil, complaint, false,
 		ExecAttrs{Purpose: "stream-in", VolumeMountPath: v.mountPath})
+	if sourceErr := source.failure(); sourceErr != nil {
+		logger.Error("failed-to-read-stream-in-source", sourceErr)
+		spanErr = sourceErr
+		if err != nil {
+			return fmt.Errorf("stream in: read source: %w (tar in the pod: %w)", sourceErr, err)
+		}
+		return fmt.Errorf("stream in: read source: %w", sourceErr)
+	}
 	if err != nil {
-		logger.Error("failed-to-stream-in", err)
+		logger.Error("failed-to-stream-in", err, lager.Data{"stderr": complaint.String()})
 		spanErr = err
+		if said := strings.TrimSpace(complaint.String()); said != "" {
+			return fmt.Errorf("stream in via exec: %w: %s", err, said)
+		}
 		return fmt.Errorf("stream in via exec: %w", err)
 	}
 
 	return nil
+}
+
+// streamInStderrTail bounds how much of tar's stderr an error carries. tar
+// names every member it could not write; the last lines say why it stopped.
+const streamInStderrTail = 1024
+
+// streamInSource remembers the first failure of the reader feeding a
+// StreamIn. The exec transport reads it on another goroutine.
+type streamInSource struct {
+	reader io.Reader
+
+	mu  sync.Mutex
+	err error
+}
+
+func (s *streamInSource) Read(p []byte) (int, error) {
+	n, err := s.reader.Read(p)
+	if err != nil && err != io.EOF {
+		s.mu.Lock()
+		if s.err == nil {
+			s.err = err
+		}
+		s.mu.Unlock()
+	}
+	return n, err
+}
+
+func (s *streamInSource) failure() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.err
+}
+
+// tailBuffer keeps the last limit bytes written to it.
+type tailBuffer struct {
+	limit int
+
+	mu   sync.Mutex
+	tail []byte
+}
+
+func (b *tailBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.tail = append(b.tail, p...)
+	if over := len(b.tail) - b.limit; over > 0 {
+		b.tail = append(b.tail[:0], b.tail[over:]...)
+	}
+	return len(p), nil
+}
+
+func (b *tailBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return string(b.tail)
 }
 
 // StreamOut extracts data from the Pod by exec-ing `tar cf -` at the target path.
