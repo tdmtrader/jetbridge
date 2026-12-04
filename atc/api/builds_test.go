@@ -36,7 +36,7 @@ type buildsAPITeam struct {
 	state *buildsAPITeamState
 }
 
-func (team *buildsAPITeam) CreateStartedBuild(plan atc.Plan) (db.Build, error) {
+func (team *buildsAPITeam) CreateStartedBuild(plan atc.Plan, createdBy string) (db.Build, error) {
 	team.state.mu.Lock()
 	err := team.state.createStartedBuildErr
 	team.state.mu.Unlock()
@@ -44,7 +44,7 @@ func (team *buildsAPITeam) CreateStartedBuild(plan atc.Plan) (db.Build, error) {
 	if err != nil {
 		return nil, err
 	}
-	return team.Team.CreateStartedBuild(plan)
+	return team.Team.CreateStartedBuild(plan, createdBy)
 }
 
 type buildsAPITeamFactory struct {
@@ -655,6 +655,23 @@ var _ = Describe("Builds API", func() {
 						Expect(persisted.PrivatePlan()).To(Equal(plan))
 						Expect(persisted.PublicPlan()).To(Equal(plan.Public()))
 						Expect(buildsAPIRequireTeamBuilds(team)).To(HaveLen(buildCount + 1))
+					})
+
+					Context("when the caller has a name", func() {
+						BeforeEach(func() {
+							scriptedAccess.userInfo = atc.UserInfo{DisplayUserId: "one-off-user"}
+						})
+
+						It("records the caller as the build's author", func() {
+							var actual atc.Build
+							Expect(json.NewDecoder(response.Body).Decode(&actual)).To(Succeed())
+							Expect(actual.CreatedBy).To(HaveValue(Equal("one-off-user")))
+
+							persisted, found, err := database.Deps.buildFactory.Build(actual.ID)
+							Expect(err).NotTo(HaveOccurred())
+							Expect(found).To(BeTrue())
+							Expect(persisted.CreatedBy()).To(HaveValue(Equal("one-off-user")))
+						})
 					})
 
 					It("returns the created build", func() {

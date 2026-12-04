@@ -73,7 +73,9 @@ type Pipeline interface {
 	GetBuildsWithVersionAsOutput(int, int) ([]Build, error)
 
 	CreateOneOffBuild() (Build, error)
-	CreateStartedBuild(plan atc.Plan) (Build, error)
+	// CreateStartedBuild creates a one-off build that is already started.
+	// createdBy is the display name of whoever asked for it.
+	CreateStartedBuild(plan atc.Plan, createdBy string) (Build, error)
 
 	BuildsFiltered(job string, status atc.BuildStatus, page Page) ([]BuildForAPI, Pagination, error)
 	Builds(page Page) ([]BuildForAPI, Pagination, error)
@@ -938,7 +940,7 @@ func (p *pipeline) CreateOneOffBuild() (Build, error) {
 	return build, nil
 }
 
-func (p *pipeline) CreateStartedBuild(plan atc.Plan) (Build, error) {
+func (p *pipeline) CreateStartedBuild(plan atc.Plan, createdBy string) (Build, error) {
 	tx, err := p.conn.Begin()
 	if err != nil {
 		return nil, err
@@ -969,7 +971,7 @@ func (p *pipeline) CreateStartedBuild(plan atc.Plan) (Build, error) {
 	}
 
 	build := newEmptyBuild(p.conn, p.lockFactory)
-	err = createBuild(tx, build, map[string]any{
+	vals := map[string]any{
 		"name":         sq.Expr("nextval('one_off_name')"),
 		"pipeline_id":  p.id,
 		"team_id":      p.teamID,
@@ -979,7 +981,11 @@ func (p *pipeline) CreateStartedBuild(plan atc.Plan) (Build, error) {
 		"private_plan": encryptedPlan,
 		"public_plan":  plan.Public(),
 		"nonce":        nonce,
-	})
+	}
+	if createdBy != "" {
+		vals["created_by"] = createdBy
+	}
+	err = createBuild(tx, build, vals)
 	if err != nil {
 		return nil, err
 	}

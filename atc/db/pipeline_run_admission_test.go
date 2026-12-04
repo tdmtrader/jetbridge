@@ -189,7 +189,7 @@ var _ = Describe("run build admission", func() {
 	It("rejects pipeline one-offs while team one-offs stay ordinary", func() {
 		_, err := payload.CreateOneOffBuild()
 		Expect(err).To(MatchError(runOneOffMessage))
-		_, err = payload.CreateStartedBuild(atc.Plan{})
+		_, err = payload.CreateStartedBuild(atc.Plan{}, "some-user")
 		Expect(err).To(MatchError(runOneOffMessage))
 
 		oneOff, err := defaultTeam.CreateOneOffBuild()
@@ -208,7 +208,7 @@ var _ = Describe("run build admission", func() {
 		Expect(templateJob.EnsurePendingBuildExists(context.Background())).To(MatchError(templateBuildMessage))
 		_, err = template.CreateOneOffBuild()
 		Expect(err).To(MatchError(templateBuildMessage))
-		_, err = template.CreateStartedBuild(atc.Plan{})
+		_, err = template.CreateStartedBuild(atc.Plan{}, "some-user")
 		Expect(err).To(MatchError(templateBuildMessage))
 
 		oneOff, err := defaultTeam.CreateOneOffBuild()
