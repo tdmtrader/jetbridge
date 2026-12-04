@@ -396,6 +396,51 @@ var _ = Describe("A login through the oidc connector", func() {
 			Expect(login.access(token).TeamRoles()).To(HaveKey("deploy"))
 		})
 
+		Context("when the user is in more groups than the token may list", func() {
+			BeforeEach(func() {
+				delete(provider.idToken, "groups")
+				provider.idToken["_claim_names"] = map[string]string{"groups": "src1"}
+				provider.idToken["_claim_sources"] = map[string]any{
+					"src1": map[string]string{"endpoint": "https://graph.example.com/users/some-user/getMemberObjects"},
+				}
+			})
+
+			It("refuses the login and says the groups were left out, rather than log the user in without them", func() {
+				login := newOIDCLogin(provider, entraFlags...)
+
+				_, err := login.logIn()
+				Expect(err).To(MatchError(ContainSubstring("login stopped with 500")))
+				Expect(err).To(MatchError(ContainSubstring("group overage")))
+				Expect(err).To(MatchError(ContainSubstring("--oidc-groups-key=roles")))
+			})
+
+			It("refuses it the same without a prompt parameter", func() {
+				login := newOIDCLogin(provider, append(entraFlags, "--oidc-prompt-type", "omit")...)
+
+				_, err := login.logIn()
+				Expect(err).To(MatchError(ContainSubstring("group overage")))
+			})
+
+			It("logs in a user granted by app role, whose groups are not read", func() {
+				provider.idToken["roles"] = []string{"Deployer"}
+				login := newOIDCLogin(provider, append(entraFlags, "--oidc-groups-key", "roles")...)
+				login.grant("deploy", accessor.MemberRole, "groups", "oidc:deployer")
+
+				token, err := login.logIn()
+				Expect(err).NotTo(HaveOccurred())
+				Expect(login.access(token).TeamRoles()).To(HaveKey("deploy"))
+			})
+
+			It("logs in when groups are disabled", func() {
+				login := newOIDCLogin(provider, append(entraFlags, "--oidc-disable-groups")...)
+				login.grant("deploy", accessor.OwnerRole, "users", "oidc:some.user@example.com")
+
+				token, err := login.logIn()
+				Expect(err).NotTo(HaveOccurred())
+				Expect(login.access(token).TeamRoles()).To(HaveKey("deploy"))
+			})
+		})
+
 		Context("when the token carries both groups and app roles", func() {
 			BeforeEach(func() {
 				provider.idToken["roles"] = []string{"Deployer"}

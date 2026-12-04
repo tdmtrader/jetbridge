@@ -120,8 +120,19 @@ type OIDCConnectorConfig struct {
 
 func (c *OIDCConnectorConfig) Open(id string, logger *slog.Logger) (connector.Connector, error) {
 	conn, err := c.Config.Open(id, logger)
-	if err != nil || !c.OmitPrompt {
-		return conn, err
+	if err != nil {
+		return nil, err
+	}
+
+	// Overage is of the standard groups claim, so it matters only to a
+	// connector that reads groups from it.
+	groupsKey := c.ClaimMapping.GroupsKey
+	if c.InsecureEnableGroups && (groupsKey == "" || groupsKey == "groups") && !guardOIDCGroupOverage(conn) {
+		logger.Warn("the oidc connector's token requests could not be watched for group overage; a user in too many groups will log in without them")
+	}
+
+	if !c.OmitPrompt {
+		return conn, nil
 	}
 
 	callback, isCallback := conn.(connector.CallbackConnector)
