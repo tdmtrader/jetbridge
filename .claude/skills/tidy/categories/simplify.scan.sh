@@ -2,7 +2,7 @@
 # Scan for the tidy `simplify` card (.claude/skills/tidy/categories/simplify.md).
 # Run from the repo root with bash (zsh does not split $X):
 #   bash .claude/skills/tidy/categories/simplify.scan.sh
-# Installs staticcheck 2026.2.1 (v0.8.1) into /tmp/tidy-simplify outside the repo
+# Installs staticcheck 2026.2.2 (v0.8.2) into /tmp/tidy-simplify outside the repo
 # (never `go run` it: with GOOS set, that builds a binary this host cannot run),
 # writes the gate helper /tmp/tidy-simplify/g.sh, then runs the admitted codes over
 # four builds (darwin live,hangar_live; darwin untagged, for the //go:build !live
@@ -22,9 +22,9 @@ SC=/tmp/tidy-simplify/staticcheck
 EOF
 cat > $D/scan.sh <<'EOF'
 set -euo pipefail
-D=/tmp/tidy-simplify; SC=$D/staticcheck; V='staticcheck 2026.2.1 (0.8.1)'
-[ "$("$SC" -version 2>/dev/null)" = "$V" ] ||   # v0.8.1 needs go >= 1.26; GOTOOLCHAIN=auto fetches it
-  GOTOOLCHAIN=auto GOBIN=$D go install honnef.co/go/tools/cmd/staticcheck@v0.8.1
+D=/tmp/tidy-simplify; SC=$D/staticcheck; V='staticcheck 2026.2.2 (0.8.2)'
+[ "$("$SC" -version 2>/dev/null)" = "$V" ] ||   # v0.8.2 reads go 1.27 packages and needs go >= 1.26; GOTOOLCHAIN=auto fetches it
+  GOTOOLCHAIN=auto GOBIN=$D go install honnef.co/go/tools/cmd/staticcheck@v0.8.2
 [ "$("$SC" -version)" = "$V" ]
 C=S1000,S1002,S1003,S1004,S1005,S1006,S1008,S1009,S1010,S1012,S1017,S1019,S1020,S1023,S1024,S1028,S1029,S1031,S1032,S1033,S1035,S1037,S1038,S1039,ST1019
 X=$(go list -tags live,hangar_live -f '{{if .IgnoredGoFiles}}{{.ImportPath}}{{end}}' ./...)

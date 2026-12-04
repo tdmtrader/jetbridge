@@ -19,7 +19,7 @@ and its note quotes the same flagged line; every note quotes it in backticks.
 ## Scan
 
 `bash .claude/skills/tidy/categories/simplify.scan.sh` from the repo root
-installs staticcheck 2026.2.1 into `/tmp/tidy-simplify` (never `go run` it), runs
+installs staticcheck 2026.2.2 into `/tmp/tidy-simplify` (never `go run` it), runs
 the admitted codes over the four builds that reach every constrained file,
 merged so S1002, S1019, S1031 and S1039 count only when every build compiling the
 file reports them, writes the gate helper `/tmp/tidy-simplify/g.sh`, and prints
