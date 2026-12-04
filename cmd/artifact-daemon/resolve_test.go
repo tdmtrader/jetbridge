@@ -2,6 +2,7 @@ package main_test
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -60,7 +61,7 @@ func TestRegisterEndpoint_MissingFields(t *testing.T) {
 func TestRegisterEndpoint_PathOutsideStorageRootRefused(t *testing.T) {
 	ts, _ := setupServer(t)
 
-	body := `{"key":"nope","local_path":existingOutsideDir(t)}`
+	body := fmt.Sprintf(`{"key":"nope","local_path":%q}`, existingOutsideDir(t))
 	resp, err := http.Post(ts.URL+"/register", "application/json", strings.NewReader(body))
 	if err != nil {
 		t.Fatal(err)
