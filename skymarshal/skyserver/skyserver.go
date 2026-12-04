@@ -191,7 +191,7 @@ func (s *SkyServer) Redirect(w http.ResponseWriter, r *http.Request, oauth2Token
 	err = s.config.TokenMiddleware.SetAuthToken(w, "bearer "+idToken, oauth2Token.Expiry)
 	if err != nil {
 		logger.Error("failed-to-set-auth-token", err)
-		w.WriteHeader(http.StatusInternalServerError)
+		http.Error(w, "login failed: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
 
@@ -338,7 +338,7 @@ func (s *SkyServer) Logout(w http.ResponseWriter, r *http.Request) {
 	}
 	// Clear local browser state even when remote revocation is unavailable, but
 	// report that distinction instead of claiming a completed remote logout.
-	s.config.TokenMiddleware.UnsetAuthToken(w)
+	s.config.TokenMiddleware.UnsetAuthToken(w, r)
 	s.config.TokenMiddleware.UnsetCSRFToken(w)
 	s.config.TokenMiddleware.UnsetRefreshToken(w)
 	if refresh == "" {
