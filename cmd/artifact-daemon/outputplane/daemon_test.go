@@ -12,7 +12,6 @@ import (
 
 	"github.com/fsouza/fake-gcs-server/fakestorage"
 
-	"github.com/concourse/concourse/hangar"
 	"github.com/concourse/concourse/hangar/output"
 	"github.com/concourse/concourse/hangar/output/publisher"
 )
@@ -226,8 +225,4 @@ func listKeys(t *testing.T, server *fakestorage.Server, bucket string) []string 
 	}
 
 	return keys
-}
-
-func hangarDigest(fill string) hangar.Digest {
-	return hangar.Digest("sha256:" + strings.Repeat(fill, 32))
 }

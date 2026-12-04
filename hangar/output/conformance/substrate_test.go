@@ -292,18 +292,6 @@ func remoteTier2(t *testing.T, endpoint string) substrate {
 	return tier
 }
 
-// adapterFor builds the production seam: hangar's own storage client against
-// the emulator endpoint, then hangar/gcs's exported object adapter over it.
-// Nothing in this file constructs a *storage.Client any other way, so a break
-// in that seam is a failure here rather than a surprise in the daemon.
-func adapterFor(t *testing.T, endpoint string) (objectstore.Client, objectstore.DeleteClient) {
-	t.Helper()
-
-	client, deleter, _ := adapterAndClient(t, endpoint)
-
-	return client, deleter
-}
-
 // conformanceProject is the project id a bucket insert needs. The emulator does
 // not check it and real GCS is never reached from here.
 const conformanceProject = "hangar-conformance"
