@@ -312,6 +312,7 @@ var _ = Describe("A login through the oidc connector", func() {
 		Expect(access.TeamRoles()).To(Equal(map[string][]string{"deploy": {accessor.MemberRole}}))
 		Expect(access.UserInfo().Connector).To(Equal("oidc"))
 		Expect(access.UserInfo().DisplayUserId).To(Equal("some.user"))
+		Expect(access.UserInfo().Groups).To(Equal([]string{"platform", "Deployers"}))
 	})
 
 	It("grants the role a team gives the user by name", func() {
@@ -393,6 +394,37 @@ var _ = Describe("A login through the oidc connector", func() {
 			token, err := login.logIn()
 			Expect(err).NotTo(HaveOccurred())
 			Expect(login.access(token).TeamRoles()).To(HaveKey("deploy"))
+		})
+
+		Context("when the token carries both groups and app roles", func() {
+			BeforeEach(func() {
+				provider.idToken["roles"] = []string{"Deployer"}
+			})
+
+			It("reads the groups claim despite --oidc-groups-key, as the standard claim wins", func() {
+				login := newOIDCLogin(provider, append(entraFlags, "--oidc-groups-key", "roles")...)
+				login.grant("deploy", accessor.MemberRole, "groups", "oidc:deployer")
+
+				token, err := login.logIn()
+				Expect(err).NotTo(HaveOccurred())
+
+				access := login.access(token)
+				Expect(access.TeamRoles()).To(BeEmpty())
+				Expect(access.UserInfo().Groups).To(Equal([]string{groupID}))
+			})
+
+			It("reads the roles claim with --oidc-override-claim-mapping", func() {
+				login := newOIDCLogin(provider, append(entraFlags, "--oidc-groups-key", "roles", "--oidc-override-claim-mapping")...)
+				login.grant("deploy", accessor.MemberRole, "groups", "oidc:deployer")
+
+				token, err := login.logIn()
+				Expect(err).NotTo(HaveOccurred())
+
+				access := login.access(token)
+				Expect(access.TeamRoles()).To(Equal(map[string][]string{"deploy": {accessor.MemberRole}}))
+				Expect(access.UserInfo().Groups).To(Equal([]string{"Deployer"}))
+				Expect(access.UserInfo().DisplayUserId).To(Equal("Some.User@example.com"))
+			})
 		})
 	})
 })
