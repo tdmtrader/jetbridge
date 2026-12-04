@@ -127,13 +127,6 @@ func expiredAccessToken() string {
 	return persistAccessToken("expired-token", accessTokenSubject, time.Now().Add(-time.Hour))
 }
 
-// systemAccessToken carries the subject the access factory is configured to
-// treat as the system user.
-func systemAccessToken() string {
-	GinkgoHelper()
-	return persistAccessToken("system-token", systemClaimValue, time.Now().Add(time.Hour))
-}
-
 func persistAccessToken(token, subject string, expiry time.Time) string {
 	GinkgoHelper()
 
@@ -247,16 +240,6 @@ func createJobBuild(team db.Team, pipelineName, jobName string) db.Build {
 	build, err := job.CreateBuild("some-user")
 	Expect(err).NotTo(HaveOccurred())
 	return build
-}
-
-// doomedWorkerFactory is the worker-side counterpart of doomedTeamFactory.
-func doomedWorkerFactory() db.WorkerFactory {
-	GinkgoHelper()
-
-	doomed := postgresRunner.OpenConn()
-	factory := db.NewWorkerFactory(doomed, db.NewStaticWorkerCache(logger, doomed, 0))
-	Expect(doomed.Close()).To(Succeed())
-	return factory
 }
 
 // doomedBuildFactory is the build-side counterpart of doomedTeamFactory.
