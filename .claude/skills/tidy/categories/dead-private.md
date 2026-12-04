@@ -14,7 +14,7 @@ Instance key: `<name>@<file>`, where a method's `<name>` is `<receiver type>.<me
 ## Scan
 
 `bash .claude/skills/tidy/categories/dead-private.scan.sh` installs the pinned
-staticcheck v0.8.1 if needed, runs one U1000 pass and applies every exclude
+staticcheck v0.8.2 if needed, runs one U1000 pass and applies every exclude
 below but the last. It prints `<tier> <file>:<line> <key> <span ranges>
 part|whole [<commit>]`, ordered production files (tier 1), `_test.go` files
 outside `topgun/` (tier 2), then `topgun/` (tier 3: CI-only suites, so

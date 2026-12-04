@@ -7,12 +7,12 @@
 # mean no scan, never an empty queue. SC overrides the staticcheck path.
 # Runs as written under bash or zsh, from anywhere in the root module.
 cd "$(git rev-parse --show-toplevel)"
-# staticcheck is pinned, not vendored. v0.8.1 builds only with go >= 1.26,
+# staticcheck is pinned, not vendored. v0.8.2 is the first release that reads go 1.27 packages; it builds only with go >= 1.26,
 # which GOTOOLCHAIN=auto downloads once. No binary is no scan, never an empty queue.
 SC=${SC:-$(go env GOPATH)/bin/staticcheck}
-want='staticcheck 2026.2.1 (0.8.1)'
+want='staticcheck 2026.2.2 (0.8.2)'
 [ "$("$SC" -version 2>/dev/null)" = "$want" ] \
-  || GOTOOLCHAIN=auto GOBIN=$(dirname "$SC") go install honnef.co/go/tools/cmd/staticcheck@v0.8.1
+  || GOTOOLCHAIN=auto GOBIN=$(dirname "$SC") go install honnef.co/go/tools/cmd/staticcheck@v0.8.2
 [ "$("$SC" -version 2>/dev/null)" = "$want" ] || { echo "VOID: $SC is not $want" >&2; exit 1; }
 
 # One U1000 pass in the host configuration, tests included; files with a build
