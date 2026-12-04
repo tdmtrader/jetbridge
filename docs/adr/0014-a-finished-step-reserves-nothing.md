@@ -28,9 +28,11 @@ The pause container of a Run's finished task ends; its pod object stays.
 - **Never without the annotation.** Attach answers a step from the
   annotation whatever the pod's phase, and Run replaces a terminal pause pod
   it cannot answer for, so a terminal pod without one would be replaced. A
-  patch that fails leaves the pod running. Run also answers a terminal pod
-  carrying the exit status and the owed mark from that status, since it is
-  reached when Attach's read of the pod fails.
+  patch that fails leaves the pod running. Run also answers a pod carrying
+  the exit status and the owed mark from that status, whatever its phase,
+  since it is reached when Attach's read of the pod fails: a terminal one is
+  not replaced, and one whose end is still in flight is not handed to a new
+  Wait, which would watch it end and replace it then.
 - **One patch, owed, then retried.** The same patch writes
   `concourse.ci/pause-finish-owed`, and it is the only patch that writes the
   exit status, on a bounded context detached from the step's: there is no
@@ -111,11 +113,5 @@ selected capture.
 - A Run task recovered across a web restart (the recovery path writes no
   exit status) is not ended and reserves its requests until its build ends.
   Ending it there is a follow-up.
-- Run answers a terminal pod that carries the mark; a pod that carries the
-  mark and is not yet terminal -- the signal sent, the kubelet not done --
-  is treated as a running pod. Run is reached only when Attach's read of the pod
-  failed; reached in that instant, the step's recorded start keeps the
-  command from running again, but the pod, once terminal, may be replaced.
-  Closing that race is a follow-up.
 - Ordinary builds, pods with sidecars, and get/put/check wait for the
   owner's ruling on `fly intercept` into a finished step.

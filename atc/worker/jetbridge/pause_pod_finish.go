@@ -141,14 +141,13 @@ func (p *execProcess) recordExitStatus(ctx context.Context, logger lager.Logger,
 	logger.Info("finished-pause-pod", lager.Data{"pod": p.podName})
 }
 
-// finishedPausePod is a terminal pause Pod that was owed its end: a Run task
-// whose outcome is acknowledged and whose exit status is on the Pod. Only
-// recordExitStatus writes the mark, in the exit status's own patch, so no
-// other Pod -- an ordinary build's, a check's reused handle -- answers to it.
+// finishedPausePod is a pause Pod that was owed its end: a Run task whose
+// outcome is acknowledged and whose exit status is on the Pod. Whatever its
+// phase: the end may have landed (Succeeded, or Failed when something else
+// ended the container), or still be in flight. Only recordExitStatus writes
+// the mark, in the exit status's own patch, so no other Pod -- an ordinary
+// build's, a check's reused handle -- answers to it.
 func finishedPausePod(pod *corev1.Pod) bool {
-	if pod.Status.Phase != corev1.PodSucceeded && pod.Status.Phase != corev1.PodFailed {
-		return false
-	}
 	_, owed := pod.Annotations[pauseFinishOwedAnnotationKey]
 	_, exited := pod.Annotations[exitStatusAnnotationKey]
 	return owed && exited
