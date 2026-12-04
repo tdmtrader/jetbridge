@@ -38,6 +38,7 @@ func (command *UserinfoCommand) Execute([]string) error {
 	headers := ui.TableRow{
 		{Contents: "username", Color: color.New(color.Bold)},
 		{Contents: "team/role", Color: color.New(color.Bold)},
+		{Contents: "groups", Color: color.New(color.Bold)},
 	}
 
 	table := ui.Table{Headers: headers}
@@ -54,6 +55,7 @@ func (command *UserinfoCommand) Execute([]string) error {
 	row := ui.TableRow{
 		{Contents: userinfo.DisplayUserId},
 		{Contents: strings.Join(teamRoles, ",")},
+		{Contents: strings.Join(userinfo.Groups, ",")},
 	}
 
 	table.Data = append(table.Data, row)
