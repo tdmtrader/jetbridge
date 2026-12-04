@@ -75,8 +75,7 @@ var _ = Describe("Task exec supervisor script execution", func() {
 			Path: "sh",
 			Args: []string{"-c", "echo run-marker; sleep 3; echo finished; exit 5"},
 		})
-		web1 := exec.Command(cmd1[0], cmd1[1], cmd1[2])
-		Expect(web1.Start()).To(Succeed())
+		web1 := startDoomedSupervisor(cmd1)
 
 		// Give the supervisor time to start the command, then kill web 1.
 		time.Sleep(1500 * time.Millisecond)
@@ -174,8 +173,7 @@ var _ = Describe("Task exec supervisor script execution", func() {
 			cmd := exactSupervisorCommand(stateID, runtime.ProcessSpec{
 				Path: "sh", Args: []string{"-c", command},
 			})
-			web1 := exec.Command(cmd[0], cmd[1], cmd[2])
-			Expect(web1.Start()).To(Succeed())
+			web1 := startDoomedSupervisor(cmd)
 
 			state := exactStateDir(command)
 			Eventually(func() bool {
@@ -209,8 +207,7 @@ var _ = Describe("Task exec supervisor script execution", func() {
 			cmd := exactSupervisorCommand(stateID, runtime.ProcessSpec{
 				Path: "sh", Args: []string{"-c", command},
 			})
-			web1 := exec.Command(cmd[0], cmd[1], cmd[2])
-			Expect(web1.Start()).To(Succeed())
+			web1 := startDoomedSupervisor(cmd)
 
 			time.Sleep(1500 * time.Millisecond)
 			Expect(web1.Process.Kill()).To(Succeed())
@@ -425,6 +422,30 @@ func liveInSession(sid int, comm string) []int {
 	}
 
 	return pids
+}
+
+// startDoomedSupervisor starts a supervisor that the spec will SIGKILL, in a
+// process group of its own, and kills what is left of that group when the
+// spec ends.
+//
+// A killed supervisor cannot stop its own `tail -f`. With no terminal to hang
+// it up, the tail is reparented to init and follows a deleted log for as long
+// as the machine is up: every run of these specs used to leave one behind.
+// The group is killed only at the end, so the command the next supervisor
+// takes over is untouched while the spec is watching it.
+func startDoomedSupervisor(command []string) *exec.Cmd {
+	GinkgoHelper()
+
+	supervisor := exec.Command(command[0], command[1:]...)
+	supervisor.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	Expect(supervisor.Start()).To(Succeed())
+
+	group := supervisor.Process.Pid
+	DeferCleanup(func() {
+		_ = syscall.Kill(-group, syscall.SIGKILL)
+	})
+
+	return supervisor
 }
 
 // awaitRunnerPid waits for the supervisor's pid file to hold a runner's pid.
