@@ -300,11 +300,11 @@ func (pipeline *pipelineAPIPipeline) Builds(page db.Page) ([]db.BuildForAPI, db.
 	return pipeline.Pipeline.Builds(page)
 }
 
-func (pipeline *pipelineAPIPipeline) CreateStartedBuild(plan atc.Plan) (db.Build, error) {
+func (pipeline *pipelineAPIPipeline) CreateStartedBuild(plan atc.Plan, createdBy string) (db.Build, error) {
 	if err := pipeline.state.snapshotFaults().createStartedBuildErr; err != nil {
 		return nil, err
 	}
-	return pipeline.Pipeline.CreateStartedBuild(plan)
+	return pipeline.Pipeline.CreateStartedBuild(plan, createdBy)
 }
 
 type pipelineAPIFaultFixture struct {
@@ -2633,6 +2633,23 @@ var _ = Describe("Pipelines API", func() {
 						Expect(found).To(BeTrue())
 						Expect(build.Status()).To(Equal(db.BuildStatusStarted))
 						Expect([]byte(*build.PublicPlan())).To(MatchJSON([]byte(*plan.Public())))
+					})
+
+					Context("when the caller has a name", func() {
+						BeforeEach(func() {
+							scriptedAccess.userInfo = atc.UserInfo{DisplayUserId: "pipeline-build-user"}
+						})
+
+						It("records the caller as the build's author", func() {
+							var actual atc.Build
+							Expect(json.NewDecoder(response.Body).Decode(&actual)).To(Succeed())
+							Expect(actual.CreatedBy).To(HaveValue(Equal("pipeline-build-user")))
+
+							build, found, err := postDB.Deps.buildFactory.Build(actual.ID)
+							Expect(err).NotTo(HaveOccurred())
+							Expect(found).To(BeTrue())
+							Expect(build.CreatedBy()).To(HaveValue(Equal("pipeline-build-user")))
+						})
 					})
 
 					It("returns the created build", func() {

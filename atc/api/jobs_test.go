@@ -93,11 +93,11 @@ type reclaimBeforePayloadLockPipeline struct {
 	reclaim func() error
 }
 
-func (pipeline reclaimBeforePayloadLockPipeline) CreateStartedBuild(plan atc.Plan) (db.Build, error) {
+func (pipeline reclaimBeforePayloadLockPipeline) CreateStartedBuild(plan atc.Plan, createdBy string) (db.Build, error) {
 	if err := pipeline.reclaim(); err != nil {
 		return nil, err
 	}
-	return pipeline.Pipeline.CreateStartedBuild(plan)
+	return pipeline.Pipeline.CreateStartedBuild(plan, createdBy)
 }
 
 type reclaimBeforePausePipeline struct {

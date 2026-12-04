@@ -583,7 +583,7 @@ var _ = Describe("run payload mutation guards", func() {
 		Expect(job.Pause("alice")).To(MatchError(db.ErrPipelineRunPayloadGone))
 		_, err = fixture.payload.CreateOneOffBuild()
 		Expect(err).To(MatchError(db.ErrPipelineRunPayloadGone))
-		_, err = fixture.payload.CreateStartedBuild(atc.Plan{})
+		_, err = fixture.payload.CreateStartedBuild(atc.Plan{}, "some-user")
 		Expect(err).To(MatchError(db.ErrPipelineRunPayloadGone))
 	})
 

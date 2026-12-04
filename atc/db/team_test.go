@@ -1265,8 +1265,16 @@ var _ = Describe("Team", func() {
 				},
 			}
 
-			startedBuild, err = team.CreateStartedBuild(plan)
+			startedBuild, err = team.CreateStartedBuild(plan, "some-user")
 			Expect(err).ToNot(HaveOccurred())
+		})
+
+		It("records who asked for it", func() {
+			Expect(startedBuild.CreatedBy()).To(HaveValue(Equal("some-user")))
+
+			unattributed, err := team.CreateStartedBuild(plan, "")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(unattributed.CreatedBy()).To(BeNil())
 		})
 
 		It("can create started builds with plans", func() {
