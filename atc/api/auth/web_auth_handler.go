@@ -7,20 +7,21 @@ import (
 	"github.com/concourse/concourse/skymarshal/token"
 )
 
-func newResponseWrapper(w http.ResponseWriter, m token.Middleware) *responseWrapper {
-	return &responseWrapper{w, m}
+func newResponseWrapper(w http.ResponseWriter, r *http.Request, m token.Middleware) *responseWrapper {
+	return &responseWrapper{w, m, r}
 }
 
 type responseWrapper struct {
 	http.ResponseWriter
 	token.Middleware
+	request *http.Request
 }
 
 func (r *responseWrapper) WriteHeader(statusCode int) {
 
 	// we need to unset cookies before writing the header
 	if statusCode == http.StatusUnauthorized {
-		r.Middleware.UnsetAuthToken(r.ResponseWriter)
+		r.Middleware.UnsetAuthToken(r.ResponseWriter, r.request)
 		r.Middleware.UnsetCSRFToken(r.ResponseWriter)
 	}
 
@@ -47,7 +48,7 @@ func (handler WebAuthHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 			r.Header.Set("Authorization", tokenString)
 		}
 
-		wrapper := newResponseWrapper(w, handler.Middleware)
+		wrapper := newResponseWrapper(w, r, handler.Middleware)
 		handler.Handler.ServeHTTP(wrapper, r)
 	} else {
 		handler.Handler.ServeHTTP(w, r)
