@@ -34,6 +34,7 @@ type OIDCFlags struct {
 	DisableGroups             bool        `long:"disable-groups" description:"Disable OIDC groups claims"`
 	InsecureSkipEmailVerified bool        `long:"skip-email-verified-validation" description:"Ignore the email_verified claim from the upstream provider, treating all users as if email_verified were true."`
 	DisableGetUserInfo        bool        `long:"disable-get-user-info" description:"When disabled, the OpenID Connector will not query the UserInfo endpoint for additional claims, e.g. groups"`
+	OverrideClaimMapping      bool        `long:"override-claim-mapping" description:"Read groups and the user name from the claims --oidc-groups-key and --oidc-user-name-key name even when the token also carries the standard 'groups' or 'preferred_username' claim. Without it a standard claim, when present, wins over the configured key."`
 	PromptType                string      `long:"prompt-type" default:"consent" description:"The 'prompt' parameter sent to the provider when a login asks for a renewable session, e.g. consent, login, select_account. 'omit' sends no prompt parameter, leaving the choice to the provider."`
 }
 
@@ -89,6 +90,7 @@ func (flag *OIDCFlags) Serialize(redirectURI string) ([]byte, error) {
 		InsecureEnableGroups:      !flag.DisableGroups,
 		InsecureSkipEmailVerified: flag.InsecureSkipEmailVerified,
 		GetUserInfo:               !flag.DisableGetUserInfo,
+		OverrideClaimMapping:      flag.OverrideClaimMapping,
 	}
 
 	config.ClaimMapping.GroupsKey = flag.GroupsKey
