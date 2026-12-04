@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"time"
 
+	"code.cloudfoundry.org/lager/v3/lagertest"
 	"github.com/concourse/concourse/atc/db/migration"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -114,24 +115,9 @@ var _ = Describe("idtoken signing key encryption", func() {
 		Expect(jwk).To(MatchJSON(signingKeyJWK))
 	})
 
-	// A web that predates the nonce cannot decrypt a signing key, so the
-	// start-up pass must not encrypt one behind its back during a rolling
-	// upgrade or after a rollback.
-	It("leaves a plaintext signing key alone when a key is configured", func() {
-		migrator := migration.NewMigrator(testLogger, conn, nil)
-		Expect(migrator.Up(nil, nil)).To(Succeed())
-		_, err := conn.Exec(`INSERT INTO signing_keys (kid, kty, jwk) VALUES ('k1', 'RSA', $1)`, signingKeyJWK)
-		Expect(err).NotTo(HaveOccurred())
-
-		Expect(migrator.Up(createKey("AES256Key-32Characters1234567890"), nil)).To(Succeed())
-
-		jwk, nonce := stored("k1")
-		Expect(nonce).To(BeNil())
-		Expect(jwk).To(MatchJSON(signingKeyJWK))
-	})
-
-	It("encrypts a plaintext signing key on start once signing keys are encrypted at rest, keeping the key", func() {
-		DeferCleanup(migration.EncryptSigningKeysOnStart())
+	// A web one release back (0.4.5 on) decrypts a signing key, so the
+	// start-up pass encrypts the plaintext ones a database was upgraded with.
+	It("encrypts a plaintext signing key on start when a key is configured, keeping the key", func() {
 		migrator := migration.NewMigrator(testLogger, conn, nil)
 		Expect(migrator.Up(nil, nil)).To(Succeed())
 		_, err := conn.Exec(`INSERT INTO signing_keys (kid, kty, jwk) VALUES ('k1', 'RSA', $1)`, signingKeyJWK)
@@ -146,6 +132,69 @@ var _ = Describe("idtoken signing key encryption", func() {
 		plaintext, err := key.Decrypt(ciphertextOf(jwk), nonce)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(plaintext).To(MatchJSON(signingKeyJWK))
+
+		By("leaving it as it is on the next start")
+		Expect(migrator.Up(key, nil)).To(Succeed())
+		again, nonceAgain := stored("k1")
+		Expect(again).To(Equal(jwk))
+		Expect(nonceAgain).To(Equal(nonce))
+	})
+
+	It("leaves a plaintext signing key in plaintext without a key", func() {
+		migrator := migration.NewMigrator(testLogger, conn, nil)
+		Expect(migrator.Up(nil, nil)).To(Succeed())
+		_, err := conn.Exec(`INSERT INTO signing_keys (kid, kty, jwk) VALUES ('k1', 'RSA', $1)`, signingKeyJWK)
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(migrator.Up(nil, nil)).To(Succeed())
+
+		jwk, nonce := stored("k1")
+		Expect(nonce).To(BeNil())
+		Expect(jwk).To(MatchJSON(signingKeyJWK))
+	})
+
+	It("encrypts a still-plaintext signing key under the new key in the start that rotates", func() {
+		migrator := migration.NewMigrator(testLogger, conn, nil)
+		Expect(migrator.Up(nil, nil)).To(Succeed())
+		first := createKey("AES256Key-32Characters1234567890")
+		second := createKey("AES256Key-32Characters0987654321")
+		_, err := conn.Exec(`INSERT INTO signing_keys (kid, kty, jwk) VALUES ('k1', 'RSA', $1)`, signingKeyJWK)
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(migrator.Up(second, first)).To(Succeed())
+
+		jwk, nonce := stored("k1")
+		Expect(nonce).NotTo(BeNil())
+		plaintext, err := second.Decrypt(ciphertextOf(jwk), nonce)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(plaintext).To(MatchJSON(signingKeyJWK))
+	})
+
+	It("logs no key material while encrypting, rotating, refusing an unknown key or decrypting", func() {
+		logger := lagertest.NewTestLogger("signing-key-pass")
+		migrator := migration.NewMigrator(logger, conn, nil)
+		Expect(migrator.Up(nil, nil)).To(Succeed())
+		first := createKey("AES256Key-32Characters1234567890")
+		second := createKey("AES256Key-32Characters0987654321")
+		_, err := conn.Exec(`INSERT INTO signing_keys (kid, kty, jwk) VALUES ('k1', 'RSA', $1)`, signingKeyJWK)
+		Expect(err).NotTo(HaveOccurred())
+
+		var ciphertexts []string
+		Expect(migrator.Up(first, nil)).To(Succeed())
+		jwk, _ := stored("k1")
+		ciphertexts = append(ciphertexts, ciphertextOf(jwk))
+		Expect(migrator.Up(second, first)).To(Succeed())
+		jwk, _ = stored("k1")
+		ciphertexts = append(ciphertexts, ciphertextOf(jwk))
+		Expect(migrator.Up(createKey("AES256Key-32Characters5555555555"), first)).To(MatchError(ContainSubstring("neither old nor new key")))
+		Expect(migrator.Up(nil, second)).To(Succeed())
+
+		logs := string(logger.Buffer().Contents())
+		Expect(logs).To(ContainSubstring("signing_keys"), "the passes logged what they did to the table")
+		Expect(logs).NotTo(ContainSubstring("c2lnbmluZy1rZXktc2VjcmV0"))
+		for _, ciphertext := range ciphertexts {
+			Expect(logs).NotTo(ContainSubstring(ciphertext))
+		}
 	})
 
 	It("rotates a database whose schema predates the nonce", func() {

@@ -63,13 +63,6 @@ func DecodedLogEventHits() int {
 	return decodedLogEvents.hits
 }
 
-// NewSigningKeyFactoryEncryptingWrites is the signing key factory as it
-// behaves once migration.SigningKeysEncryptedAtRest is on, so the encrypted
-// write path is proven before the release that turns it on.
-func NewSigningKeyFactoryEncryptingWrites(logger lager.Logger, conn DbConn) SigningKeyFactory {
-	return &signingKeyFactory{logger: logger.Session("signing-key-factory"), conn: conn, encryptOnWrite: true}
-}
-
 // AfterCommit registers fn as a hook that runs once tx has committed.
 func AfterCommit(tx Tx, fn func()) {
 	tx.afterCommit(func(DbConn, lager.Logger) { fn() })

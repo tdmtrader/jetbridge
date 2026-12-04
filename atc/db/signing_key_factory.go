@@ -31,8 +31,9 @@ type signingKeyFactory struct {
 	encryptOnWrite bool
 }
 
-// NewSigningKeyFactory stores keys encrypted only once
-// migration.SigningKeysEncryptedAtRest is on; it reads both forms always.
+// NewSigningKeyFactory stores keys encrypted while
+// migration.SigningKeysEncryptedAtRest is on and the connection has an
+// encryption key; it reads both forms always.
 func NewSigningKeyFactory(logger lager.Logger, conn DbConn) SigningKeyFactory {
 	return &signingKeyFactory{
 		logger:         logger.Session("signing-key-factory"),
