@@ -500,10 +500,10 @@ func TestASignalRacingTheEnvelopeLeavesATruthfulRecord(t *testing.T) {
 				"--termination-message", termPath,
 				"--envelope-url", srv.URL,
 				"--token-file", writeToken(t, "tok"),
-				"--kill-grace", "10s",
+				"--kill-grace", "2s",
 				"--", "sh", "-c", `trap "exit 3" TERM; touch "$0"; sleep 30 & wait`, ran)
 			launcher.Store(cmd.Process)
-			code := waitExit(t, cmd, 10*time.Second)
+			code := waitExit(t, cmd, 20*time.Second)
 			msg := readTermination(t, termPath)
 			_, statErr := os.Stat(ran)
 			commandRan := statErr == nil
@@ -513,9 +513,18 @@ func TestASignalRacingTheEnvelopeLeavesATruthfulRecord(t *testing.T) {
 					t.Fatalf("never-received record %+v, exit %d, command ran %v", msg, code, commandRan)
 				}
 			default:
-				// The command ran; the signal reached it, before or after its
-				// trap was set.
-				if msg.Exit != code || (code != 3 && code != 128+int(syscall.SIGTERM)) {
+				// The command was started. The signal reached it, before or
+				// after its trap was set, or it was relayed to the command's
+				// process group before the command was there to take it, and
+				// the launcher killed the group once the grace had passed.
+				// That last one takes the whole grace, so the grace is short
+				// and the wait is well past it.
+				switch code {
+				case 3, 128 + int(syscall.SIGTERM), 128 + int(syscall.SIGKILL):
+				default:
+					t.Fatalf("command's record %+v, exit %d", msg, code)
+				}
+				if msg.Exit != code {
 					t.Fatalf("command's record %+v, exit %d", msg, code)
 				}
 			}
