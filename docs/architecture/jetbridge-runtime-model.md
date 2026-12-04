@@ -60,8 +60,8 @@ acknowledge the outcome writes the exit status and
 succeeded, signals the pause shell, whose trap exits 0: the pod is Succeeded
 and its requests stop counting. The pod object stays until the build ends.
 The reaper signals a retained pod still running with the owed mark. A
-terminal pod carrying both is answered from its exit status, by Attach and by
-Run, and never replaced. A capture-selected task's pod is deleted gracefully
+pod carrying both is answered from its exit status, by Attach and by Run,
+whatever its phase, and never replaced. A capture-selected task's pod is deleted gracefully
 instead; every other pause pod runs until its build ends.
 
 Replacement of a dead pause pod happens at most once, and never when:

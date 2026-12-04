@@ -499,3 +499,84 @@ func TestAFinishedRunTaskRetriesItsExitStatusPatchOnce(t *testing.T) {
 		})
 	}
 }
+
+// The end may be in flight when Run reads the Pod: the signal sent and the
+// kubelet not yet done, or the exec unanswered and the reaper still to retry
+// it. That Pod is Running and carries its exit status and the owed mark. Run
+// answers it from the exit status, as Attach does whatever the phase. Handing
+// it to a new Wait instead watched it become Succeeded and replaced it: the
+// exit status gone with the old Pod, a new pause Pod reserving the finished
+// step's requests again.
+func TestRunAnswersAFinishedRunTasksPodWhoseEndIsStillInFlight(t *testing.T) {
+	fixture := newExactPausePodFixture(t, false)
+	events := &stepPodEvents{}
+	recordExitStatusPatches(fixture.clientset, events, false)
+	if executor, _ := waitFinishing(t, fixture, events, nil); len(executor.finished()) != 1 {
+		t.Fatalf("the pause container was not ended: %q", events.list())
+	}
+	pod := fixture.pod(t)
+	uid := pod.UID
+	if pod.Status.Phase != corev1.PodRunning {
+		t.Fatalf("the fixture's Pod is %s; the spec needs it still Running", pod.Status.Phase)
+	}
+
+	// Attach's read fails once; every later read answers.
+	var mu sync.Mutex
+	gets, creates, deletes := 0, 0, 0
+	fixture.clientset.PrependReactor("get", "pods", func(k8stesting.Action) (bool, k8sruntime.Object, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		gets++
+		if gets == 1 {
+			return true, nil, errors.New("the API server did not answer")
+		}
+		return false, nil, nil
+	})
+	fixture.clientset.PrependReactor("create", "pods", func(k8stesting.Action) (bool, k8sruntime.Object, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		creates++
+		return false, nil, nil
+	})
+	fixture.clientset.PrependReactor("delete", "pods", func(k8stesting.Action) (bool, k8sruntime.Object, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		deletes++
+		return false, nil, nil
+	})
+	execsBefore := fixture.executor.count()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	fixture.container.properties = map[string]string{}
+	process, err := runtime.AttachOrRun(ctx, fixture.container,
+		runtime.ProcessSpec{ID: "proc-1", Path: "/bin/sh", Args: []string{"-c", "true"}},
+		runtime.ProcessIO{Stdout: &bytes.Buffer{}, Stderr: &bytes.Buffer{}})
+	if err != nil {
+		t.Fatalf("Run did not answer the finished step: %v", err)
+	}
+
+	// The kubelet finishes the end between Run and Wait.
+	pod = fixture.pod(t)
+	pod.Status.Phase = corev1.PodSucceeded
+	if _, err := fixture.clientset.CoreV1().Pods("test-ns").Update(t.Context(), pod, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	result, err := process.Wait(ctx)
+	mu.Lock()
+	replaced := creates + deletes
+	mu.Unlock()
+	if replaced != 0 {
+		t.Fatalf("a finished step's Pod was replaced once its end landed (%d creates and deletes)", replaced)
+	}
+	if err != nil || result.ExitStatus != 0 {
+		t.Fatalf("the finished step answered %+v, %v; want exit 0 from its Pod", result, err)
+	}
+	if fixture.executor.count() != execsBefore {
+		t.Fatal("the finished step's command was exec'd again")
+	}
+	if got := fixture.pod(t); got.UID != uid {
+		t.Fatalf("the finished step's Pod is a new one: UID %s, was %s", got.UID, uid)
+	}
+}
