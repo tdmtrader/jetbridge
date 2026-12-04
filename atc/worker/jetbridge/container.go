@@ -302,6 +302,21 @@ func (c *Container) Run(ctx context.Context, spec runtime.ProcessSpec, io runtim
 			}
 		}
 
+		// A Run task's pause Pod whose step finished (pause_pod_finish.go)
+		// carries its exit status beside the owed end. Attach answers from it
+		// whatever the Pod's phase; Run is reached as well when Attach's read
+		// of the Pod failed, and answers the same. A terminal one is not
+		// replaced with a new Pod over its step directory, and one whose end
+		// is still in flight is not handed to a new Wait, which would watch
+		// it end and replace it then. Nothing is exec'd into the Pod, so this
+		// comes before the live Pod's identity is judged.
+		if getErr == nil && !c.lookedUp && finishedPausePod(existingPod) {
+			process, recoverErr := recoverExecProcess(podName, processID, existingPod)
+			if recoverErr == nil {
+				return process, nil
+			}
+		}
+
 		// A pod that is still live was made by whatever runtime ran first, and
 		// may carry an identity this build no longer resolves to -- the default
 		// account with its token, or a grant since removed. Reattaching or
@@ -330,18 +345,6 @@ func (c *Container) Run(ctx context.Context, spec runtime.ProcessSpec, io runtim
 				// nothing is made for it. A web that died before pointing the
 				// Secret at the pod has that done now.
 				c.ownStepEnvSecret(ctx, existingPod)
-			}
-		}
-
-		// A Run task's pause Pod that was ended because its step finished
-		// (pause_pod_finish.go) carries its exit status beside the owed end.
-		// Attach answers from it; Run is reached as well when Attach's read of
-		// the Pod failed, and must answer the same, not replace a finished
-		// step's Pod with a new one over its step directory.
-		if getErr == nil && !c.lookedUp && finishedPausePod(existingPod) {
-			process, recoverErr := recoverExecProcess(podName, processID, existingPod)
-			if recoverErr == nil {
-				return process, nil
 			}
 		}
 
