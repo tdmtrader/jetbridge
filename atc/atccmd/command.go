@@ -31,8 +31,8 @@
 //     values.schema.json, with a rule between values in
 //     templates/_validate.tpl. TestTheChartHoldsItsShape holds maxValues,
 //     allowedSwitches and bannedKeys and fails a value with no schema entry.
-//  5. Docs: the values table in deploy/chart/README.md and the release's
-//     notes under docs/releases/.
+//  5. Docs: the values table in deploy/chart/README.md and a note for the
+//     release, as a file of its own (docs/releases/README.md).
 
 package atccmd
 
