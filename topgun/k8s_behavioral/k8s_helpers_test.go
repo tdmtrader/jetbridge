@@ -47,11 +47,6 @@ func podMemoryLimit(pod *corev1.Pod) *resource.Quantity {
 	return nil
 }
 
-// podQoSClass returns the QoS class assigned to the pod by K8s.
-func podQoSClass(pod *corev1.Pod) corev1.PodQOSClass {
-	return pod.Status.QOSClass
-}
-
 // podIsPrivileged returns true if the main container has Privileged=true.
 func podIsPrivileged(pod *corev1.Pod) bool {
 	c := mainContainer(pod)
@@ -62,16 +57,6 @@ func podIsPrivileged(pod *corev1.Pod) bool {
 		return false
 	}
 	return *c.SecurityContext.Privileged
-}
-
-// podAllowsPrivilegeEscalation returns the AllowPrivilegeEscalation setting
-// of the main container, or nil if unset.
-func podAllowsPrivilegeEscalation(pod *corev1.Pod) *bool {
-	c := mainContainer(pod)
-	if c.SecurityContext == nil {
-		return nil
-	}
-	return c.SecurityContext.AllowPrivilegeEscalation
 }
 
 // podServiceAccount returns the ServiceAccountName from the pod spec.
@@ -132,19 +117,6 @@ func cleanupPodsWithLabel(labelSelector string) {
 // Pod cleanup helpers
 // ---------------------------------------------------------------------
 
-// countWorkloadPods returns the number of active (non-Succeeded/Failed)
-// workload pods created by Concourse for the current pipeline.
-func countWorkloadPods() int {
-	pods := findConcoursePodsForWorker()
-	count := 0
-	for _, p := range pods {
-		if p.Status.Phase != corev1.PodSucceeded && p.Status.Phase != corev1.PodFailed {
-			count++
-		}
-	}
-	return count
-}
-
 // waitForPodCleanupByPipeline waits until no active workload pods exist
 // that were created for the current pipeline. This is stricter than
 // waitForNoConcourseWorkloadPods because it filters by pipeline label.
@@ -175,17 +147,6 @@ func waitForPodCleanupByPipeline() {
 // Assertion helpers (new for behavioral suite)
 // ---------------------------------------------------------------------
 
-// assertPodCount asserts that the number of pods matching the label
-// selector eventually equals the expected count.
-func assertPodCount(labelSelector string, expected int) {
-	GinkgoHelper()
-	Eventually(func() int {
-		return len(getPods(labelSelector))
-	}, 2*time.Minute, time.Second).Should(Equal(expected),
-		fmt.Sprintf("expected %d pods with label %q", expected, labelSelector),
-	)
-}
-
 // assertContainerCount asserts that the pod has exactly the expected
 // number of containers.
 func assertContainerCount(pod *corev1.Pod, expected int) {
@@ -196,52 +157,12 @@ func assertContainerCount(pod *corev1.Pod, expected int) {
 	)
 }
 
-// assertContainerNames asserts that the pod's container names match
-// the given names (order-independent).
-func assertContainerNames(pod *corev1.Pod, names ...string) {
-	GinkgoHelper()
-	actual := make([]string, len(pod.Spec.Containers))
-	for i, c := range pod.Spec.Containers {
-		actual[i] = c.Name
-	}
-	Expect(actual).To(ConsistOf(names),
-		fmt.Sprintf("expected pod %q containers %v to match %v", pod.Name, actual, names),
-	)
-}
-
 // assertPodHasLabel asserts that the pod has the given label key with
 // the expected value.
 func assertPodHasLabel(pod *corev1.Pod, key, value string) {
 	GinkgoHelper()
 	Expect(pod.Labels).To(HaveKeyWithValue(key, value),
 		fmt.Sprintf("expected pod %q to have label %s=%s", pod.Name, key, value),
-	)
-}
-
-// assertPodHasAnnotation asserts that the pod has the given annotation key.
-func assertPodHasAnnotation(pod *corev1.Pod, key string) {
-	GinkgoHelper()
-	Expect(pod.Annotations).To(HaveKey(key),
-		fmt.Sprintf("expected pod %q to have annotation %q", pod.Name, key),
-	)
-}
-
-// assertPodResourceLimits asserts that the main container of the pod
-// has the specified CPU and memory limits.
-func assertPodResourceLimits(pod *corev1.Pod, cpu, memory string) {
-	GinkgoHelper()
-	c := mainContainer(pod)
-
-	cpuLimit, ok := c.Resources.Limits[corev1.ResourceCPU]
-	Expect(ok).To(BeTrue(), fmt.Sprintf("expected pod %q to have CPU limit", pod.Name))
-	Expect(cpuLimit.String()).To(Equal(cpu),
-		fmt.Sprintf("expected pod %q CPU limit %s, got %s", pod.Name, cpu, cpuLimit.String()),
-	)
-
-	memLimit, ok := c.Resources.Limits[corev1.ResourceMemory]
-	Expect(ok).To(BeTrue(), fmt.Sprintf("expected pod %q to have memory limit", pod.Name))
-	Expect(memLimit.String()).To(Equal(memory),
-		fmt.Sprintf("expected pod %q memory limit %s, got %s", pod.Name, memory, memLimit.String()),
 	)
 }
 
@@ -255,14 +176,8 @@ func assertNoResourceLimits(pod *corev1.Pod) {
 	)
 }
 
-// assertPodCleanup is a standard post-build assertion that waits for
-// all active concourse workload pods for the current pipeline to reach 0.
-func assertPodCleanup() {
-	GinkgoHelper()
-	waitForPodCleanupByPipeline()
-}
-
-// assertPodCleanupForPipeline is an alias for assertPodCleanup.
+// assertPodCleanupForPipeline is a standard post-build assertion that waits
+// for all active concourse workload pods for the current pipeline to reach 0.
 func assertPodCleanupForPipeline() {
 	GinkgoHelper()
 	waitForPodCleanupByPipeline()
@@ -277,18 +192,4 @@ func containerByName(pod *corev1.Pod, name string) *corev1.Container {
 		}
 	}
 	return nil
-}
-
-// waitForPodsWithLabelCount waits until the exact number of pods
-// matching the label selector exist, then returns them.
-func waitForPodsWithLabelCount(labelSelector string, count int) []corev1.Pod {
-	GinkgoHelper()
-	var pods []corev1.Pod
-	Eventually(func() int {
-		pods = getPods(labelSelector)
-		return len(pods)
-	}, 2*time.Minute, time.Second).Should(Equal(count),
-		fmt.Sprintf("expected exactly %d pods with label %q", count, labelSelector),
-	)
-	return pods
 }

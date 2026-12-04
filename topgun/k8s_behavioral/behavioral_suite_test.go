@@ -566,12 +566,3 @@ func waitForPodWithLabel(labelSelector string, phase corev1.PodPhase) *corev1.Po
 	)
 	return matched
 }
-
-// cleanupPod deletes a pod by name, ignoring not-found errors.
-func cleanupPod(name string) {
-	_ = kubeClient.CoreV1().Pods(config.Namespace).Delete(
-		context.Background(),
-		name,
-		metav1.DeleteOptions{},
-	)
-}
