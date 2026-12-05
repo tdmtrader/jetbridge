@@ -342,10 +342,14 @@ func (api liveHangarAPI) waitForTerminal(t *testing.T, ctx context.Context, numb
 
 func (api liveHangarAPI) waitForRun(t *testing.T, ctx context.Context, template string, number int) atc.PipelineRun {
 	t.Helper()
+	clientset, _ := kubeClient(t)
+	steps := liveHangarRunSteps{template: template}
 	deadline := time.Now().Add(10 * time.Minute)
 	for {
 		run := api.runOf(t, ctx, template, number)
+		steps.observe(t, ctx, clientset, run.CreatedAt)
 		if run.Status != atc.RunStatusRunning {
+			steps.requireDeployedRuntime(t, number)
 			return run
 		}
 		if time.Now().After(deadline) {
@@ -353,6 +357,63 @@ func (api liveHangarAPI) waitForRun(t *testing.T, ctx context.Context, template 
 		}
 		liveHangarPause(t, ctx, 3*time.Second)
 	}
+}
+
+// liveHangarRunSteps is what a Run's steps were seen running on: the step
+// pods of its template made since the Run was created, and whether a Job
+// owns each. A pod carries its pipeline's name, which every Run of a template
+// shares, so a Run running beside this one is seen too; the deployed web ran
+// both.
+type liveHangarRunSteps struct {
+	template string
+	// jobOwned is each step pod seen, by name, and whether a Job owns it.
+	jobOwned map[string]bool
+}
+
+func (steps *liveHangarRunSteps) observe(t *testing.T, ctx context.Context, clientset kubernetes.Interface, since time.Time) {
+	t.Helper()
+	pods, err := clientset.CoreV1().Pods(deployed.namespace).List(ctx, metav1.ListOptions{LabelSelector: "concourse.ci/pipeline=" + steps.template})
+	if err != nil {
+		t.Fatalf("list the %s template's step pods: %v", steps.template, err)
+	}
+	if steps.jobOwned == nil {
+		steps.jobOwned = map[string]bool{}
+	}
+	// The API server's clock and the database's are not one clock.
+	since = since.Add(-5 * time.Second)
+	for _, pod := range pods.Items {
+		switch pod.Labels["concourse.ci/type"] {
+		case "task", "get", "put":
+		default:
+			continue
+		}
+		if pod.CreationTimestamp.Time.Before(since) {
+			continue
+		}
+		owned := false
+		for _, owner := range pod.OwnerReferences {
+			owned = owned || owner.Kind == "Job"
+		}
+		steps.jobOwned[pod.Name] = owned
+	}
+}
+
+// requireDeployedRuntime fails unless the Run's steps ran on what the
+// deployed web's step runtime makes: a Job's pod for every step under job, a
+// pause pod for every step under exec. A Run that passes on the other
+// runtime's object proves nothing about the one the manifest names.
+func (steps *liveHangarRunSteps) requireDeployedRuntime(t *testing.T, number int) {
+	t.Helper()
+	runtime := liveFeatures["web.stepRuntime"](deployed)
+	if len(steps.jobOwned) == 0 {
+		t.Fatalf("Run %d finished and none of its step pods was seen, so nothing shows it ran on the %s step runtime", number, runtime)
+	}
+	for name, owned := range steps.jobOwned {
+		if owned != (runtime == "job") {
+			t.Fatalf("Run %d's step pod %s is owned by a Job: %t, and the deployed web's step runtime is %s", number, name, owned, runtime)
+		}
+	}
+	t.Logf("Run %d's %d step pods ran on the %s step runtime", number, len(steps.jobOwned), runtime)
 }
 
 // succeededRuns returns up to limit of the template's succeeded Runs, newest

@@ -267,7 +267,7 @@ func (p *exactExecutionPreparer) recorded() []executioncontrol.Acknowledgement {
 }
 
 // TestLiveJobRuntimeExactTask runs a Run-owned exact task as a step Job on a
-// real kubelet, routed there by the test gate: the start is recorded when the
+// real kubelet: the start is recorded when the
 // launcher fetches its envelope, before the command runs, and main's
 // terminated status closes the execution at the node and in the Run. The
 // ledgers are this process's own daemons, one per node (the deployed
@@ -822,7 +822,7 @@ func TestLiveJobRuntimeExactTaskReattach(t *testing.T) {
 }
 
 // TestLiveJobRuntimeExactGet runs a Run-owned exact get as a step Job on a
-// real kubelet, routed there by the test gate. What no unit tier can say: the
+// real kubelet. What no unit tier can say: the
 // launcher in the deployed image writes the command's stdout to the answer
 // directory, the node's deployed artifact daemon serves it to this process
 // after the outcome is recorded, and the kubelet's log of main, the command's
