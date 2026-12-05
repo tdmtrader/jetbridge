@@ -63,6 +63,10 @@ Build ─ step ──▶ Composition call ──1:n──▶ Composition iterati
   presented is the call's. The step asks only after it has observed the run
   before it terminal, so one child of a call runs at a time, and at most
   three iterations exist.
+  Under `attempts:` each attempt is a call of its own, but the two
+  readmissions are the step's, counted across its attempts; and a child run
+  that says a lost run of it may be alive ends the attempts, whatever its
+  status.
 
 ## Invariants the store enforces
 
