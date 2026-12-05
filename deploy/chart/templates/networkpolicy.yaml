@@ -29,15 +29,12 @@ spec:
       {{- end }}
     {{- if eq .Values.kubernetes.stepRuntime "job" }}
     # Step pods call the web for their step envelope and their Run's
-    # credential: on the step channel's port, and on the HTTP port, where the
-    # same routes are still served to a step Job built with a plain-HTTP step
-    # envelope URL. Not under ingressFrom, which names the UI and TSA's
-    # callers: every step pod the runtime builds carries the worker label, in
-    # whichever namespace kubernetes.namespace puts it.
+    # credential, on the step channel's port and no other: this rule does not
+    # let them to the HTTP port. Not under ingressFrom, which names the UI and
+    # TSA's callers: every step pod the runtime builds carries the worker
+    # label, in whichever namespace kubernetes.namespace puts it.
     - ports:
         - port: {{ include "concourse.stepChannelPort" . }}
-          protocol: TCP
-        - port: 8080
           protocol: TCP
       from:
         - namespaceSelector: {}
@@ -173,8 +170,9 @@ spec:
           protocol: TCP
     {{- if eq .Values.kubernetes.stepRuntime "job" }}
     # The web, for the step envelope and a Run's credential (job step
-    # runtime): the step channel's port, and the HTTP port a step Job built
-    # with a plain-HTTP step envelope URL still calls.
+    # runtime): the step channel's port alone. A task that calls the web's
+    # API, as one running fly against the in-cluster Service does, is let to
+    # it by an entry in taskEgressTo.
     - to:
         - namespaceSelector: {}
           podSelector:
@@ -182,8 +180,6 @@ spec:
               {{- include "concourse.selectorLabels" . | nindent 14 }}
       ports:
         - port: {{ include "concourse.stepChannelPort" . }}
-          protocol: TCP
-        - port: 8080
           protocol: TCP
     {{- end }}
     # Operator-configured additional egress targets
