@@ -100,6 +100,90 @@ var _ = Describe("Retry Step", func() {
 			})
 		})
 
+		// The word is not always in the attempt's error: a step that lost its
+		// pod as its timeout expired ends with none, and a repeat that failed
+		// before it reached the runtime ends with its own.
+		Context("when attempt 1 loses its pod as its timeout expires, and ends as a timeout", func() {
+			var lostRuns *LostRuns
+
+			BeforeEach(func() {
+				ctx, lostRuns = WithLostRuns(ctx)
+				lostAtTimeout := new(scriptedStep)
+				lostAtTimeout.RunStub = func(ctx context.Context, _ RunState) (bool, error) {
+					<-ctx.Done()
+					return false, runtime.NewInterruptionError(runtime.Interruption{
+						Reason: runtime.InterruptionPreempted, Pod: "task", Node: "spot-1", CommandStarted: true,
+					}, ctx.Err())
+				}
+				timedOut := Timeout(WithoutInterruptionRepeats(lostAtTimeout), "20ms")
+				attempt1.RunStub = func(ctx context.Context, state RunState) (bool, error) { return timedOut.Run(ctx, state) }
+				attempt2.RunReturns(true, nil)
+			})
+
+			It("makes no further attempt, fails, and the build is told", func() {
+				Expect(stepErr).NotTo(HaveOccurred())
+				Expect(stepOk).To(BeFalse())
+				Expect(attempt2.RunCallCount()).To(Equal(0))
+				Expect(lostRuns.MayBeAlive()).To(BeTrue())
+			})
+		})
+
+		Context("when attempt 1's repeat fails before the runtime, its lost run never shown dead", func() {
+			early := errors.New("reading the task's config: input/output error")
+
+			BeforeEach(func() {
+				ctx, _ = WithLostRuns(ctx)
+				runs := 0
+				inner := new(scriptedStep)
+				inner.RunStub = func(context.Context, RunState) (bool, error) {
+					runs++
+					if runs == 1 {
+						return false, &confirmableLoss{
+							error: runtime.NewInterruptionError(runtime.Interruption{
+								Reason: runtime.InterruptionPreempted, Pod: "task", Node: "spot-1", CommandStarted: true,
+							}, errors.New("pod interrupted")),
+							confirm: func(context.Context) error { return errors.New("the pod has not ended") },
+						}
+					}
+					return false, early
+				}
+				factory := buildStepDelegateFactory(func(RunState) BuildStepDelegate { return unannouncedRepeats{} })
+				repeated := RepeatInterrupted(inner, "task", factory)
+				attempt1.RunStub = func(ctx context.Context, state RunState) (bool, error) { return repeated.Run(ctx, state) }
+				attempt2.RunReturns(true, nil)
+			})
+
+			It("makes no further attempt and returns the attempt's own error", func() {
+				Expect(stepErr).To(Equal(early))
+				Expect(attempt2.RunCallCount()).To(Equal(0))
+			})
+		})
+
+		// An attempt elsewhere in the build that left a run alive does not
+		// stop this step's attempts.
+		Context("when the build already holds a lost run that may be alive, from another step", func() {
+			BeforeEach(func() {
+				ctx, _ = WithLostRuns(ctx)
+				elsewhere := WithoutInterruptionRepeats(&scriptedStep{RunStub: func(context.Context, RunState) (bool, error) {
+					return false, &confirmableLoss{
+						error: runtime.NewInterruptionError(runtime.Interruption{
+							Reason: runtime.InterruptionPreempted, Pod: "other", Node: "spot-9", CommandStarted: true,
+						}, errors.New("pod interrupted")),
+						confirm: func(context.Context) error { return errors.New("the pod has not ended") },
+					}
+				}})
+				_, _ = elsewhere.Run(ctx, state)
+				attempt1.RunReturns(false, errors.New("nope"))
+				attempt2.RunReturns(true, nil)
+			})
+
+			It("goes on to the next attempt", func() {
+				Expect(stepErr).NotTo(HaveOccurred())
+				Expect(stepOk).To(BeTrue())
+				Expect(attempt2.RunCallCount()).To(Equal(1))
+			})
+		})
+
 		Context("when attempt 1 errors, and attempt 2 succeeds", func() {
 			BeforeEach(func() {
 				attempt1.RunReturns(false, errors.New("nope"))
