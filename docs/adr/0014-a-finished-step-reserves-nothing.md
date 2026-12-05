@@ -23,8 +23,9 @@ a Run's steps no longer run on pause pods whatever the flag says. Under the
 `job` step runtime an exact execution is a step Job, whose pod is terminal
 when its command ends, so a finished step reserves nothing there by
 construction. This decision is now the `exec` step runtime's alone: a `job`
-web writes no owed mark, signals no pause shell, and its reaper's retry finds
-nothing to do.
+web writes no owed mark and signals no pause shell for a step of its own.
+Its reaper's retry still ends a pause pod the `exec` runtime left owed its
+end before a runtime switch.
 
 ## Decision
 

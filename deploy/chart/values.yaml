@@ -313,7 +313,7 @@ kubernetes:
   # The value covers every step, a Run-owned exact execution included. A step
   # in flight when it changes belongs to the runtime that started it and is
   # refused by the other: drain builds before switching (MIGRATING.md).
-  # pods/exec stays granted in both modes for now.
+  # pods/exec is granted in both modes.
   stepRuntime: exec
 
   # -- Image registry pull secret name for resource type image pulls.

@@ -17,7 +17,8 @@ import (
 // start it (the chart tracks core; the image lags it by one pipeline run).
 // job adds the launcher image and the envelope URL the step pod fetches its
 // request from, and the grants that runtime needs. pods/exec stays in both
-// modes: a Run-owned exact execution still uses exec in this release.
+// modes: fly intercept is an exec, and so is closing an execution the exec
+// runtime started.
 //
 // batch/jobs list and delete are granted in both modes: a web switched from
 // job back to exec still has step Jobs to collect, and nothing else removes

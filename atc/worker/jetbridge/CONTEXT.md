@@ -153,15 +153,17 @@ _Avoid_: exec mode, job mode (as nouns), runtime flag
 **Runtime switch**:
 A deployment changing its step runtime while steps are in flight. A step
 that has a pause pod (under a `job` web) or a step Job (under an `exec` web)
-made by the other step runtime is not this web's: it makes nothing for it,
-execs into nothing, deletes nothing, and ends the step with an error naming
-the step runtime it belongs to. An exact execution among them keeps what the
-ledger says: a closed outcome is retained in the Run, a never-started one
-stays unstarted until its build is aborted, and one whose command had started
-is an unresolved outcome that only a web on the step runtime that started it
-can read. So builds are drained before the switch, or their steps error and a
-Run with a started execution stays open until the deployment is switched
-back.
+made by the other step runtime is not this web's: it makes nothing for it
+and deletes nothing. A step that had finished there is reported from its
+durable result (the exit status on its pod, or the ledger's closed outcome,
+which a step Job's ended command gets from its launcher record); any other
+step ends with an error naming the step runtime it belongs to. An exact
+execution left open keeps its Run running until it is closed: by the step
+runtime that started it, or by aborting its build, which closes a step Job's
+execution on either runtime and a pause pod's only on a web that holds the
+exec transport, within the 24 hours its pause container lives. A
+never-started one is closed by aborting its build on either. So builds are
+drained before the switch.
 _Avoid_: runtime migration, mixed mode
 
 **Step Job**:
@@ -249,8 +251,9 @@ reserves nothing; the pod object stays until the build ends, and the reaper
 retries an end a dead web owed
 ([ADR-0014](../../../docs/adr/0014-a-finished-step-reserves-nothing.md)).
 An ordinary build's pause pod keeps running until its build ends. A `job`
-web makes no pause pod, marks none finished and ends none; one it finds under
-a step's name is the other step runtime's (**Runtime switch**).
+web makes no pause pod and marks none finished; one it finds under a step's
+name is the other step runtime's (**Runtime switch**), and its reaper still
+ends one that runtime left owed its end.
 
 **Pause-pod replacement**:
 Replacing a pause pod at most once if it dies before the step's command

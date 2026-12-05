@@ -447,35 +447,70 @@ as before for each value.
 belongs to the step runtime that started it. A web that finds a step whose
 pause pod (the web now runs `job`) or step Job (the web now runs `exec`) the
 other runtime made does not run it again, does not follow it, and deletes
-nothing: the step ends with an error naming the runtime it belongs to, and
-its build with it. Before this release such a step was silently run a second
-time beside the first pod.
+nothing. Before this release such a step was silently run a second time
+beside the first pod.
 
-What a switch made without draining leaves:
+What the web does with such a step depends on whether it had finished:
 
-- An ordinary build's step in flight errors. Rerun the build. The other
-  runtime's pod or Job is collected by the reaper once its build is over.
-- A Run's exact execution whose command had not started stays admitted and
-  unstarted. Aborting its build closes it.
-- A Run's exact execution whose outcome its node already holds is closed with
-  that outcome, and its build ends errored.
-- A Run's exact execution whose command had started and whose outcome was not
-  yet recorded stays open: the build errors on every pass with an unresolved
-  outcome, the Run stays `running`, and aborting or cancelling it does not
-  complete, because only a web on the runtime that started the command can
-  read what it did. Switch the value back, let the Run finish or cancel it
-  there, then switch again.
+- **A step that had finished is reported as it finished**, wherever its
+  result is on record outside the pod's process: the exit status noted on an
+  ordinary step's pod, or the outcome the node recorded for a Run's exact
+  execution. A step Job whose command had ended with nobody following it is
+  recorded from its launcher's record and reported the same way. The one
+  exception is a Run's get or put that the `exec` runtime finished
+  successfully: its answer is read by an exec into the pause pod, so on a
+  `job` web it errors.
+- **A step that had not finished errors**, naming the runtime it belongs to.
+  For an ordinary build, rerun the build; the other runtime's pod or Job is
+  collected by the reaper once its build is over.
+
+A Run's build with an exact execution still open does not finish by
+erroring: the build stays unfinished, and the Run `running`, until the
+execution is closed. There are two ways to close it, and which one works
+depends on which runtime started the execution.
+
+- **Started under `job`, the web now on `exec`.** Abort the build. Stopping
+  a step Job's command and reading how it ended are Kubernetes API calls, so
+  the web closes the execution on either runtime. Or switch back to `job`,
+  where the build picks its Job up again.
+- **Started under `exec`, the web now on `job`.** Stopping the command and
+  reading its exit are an exec into the pause pod, so only a web that holds
+  the exec transport can close it. A web on `exec` always holds it; in this
+  release a web on `job` holds it too, so aborting the build closes the
+  execution there. A web that does not hold it leaves the execution open and
+  logs `execution-needs-the-exec-step-runtime` with the execution, its node
+  and this remedy: switch back to `exec` and abort the build, or let it
+  finish, there.
+- **Either way, an execution whose command never started** is closed by
+  aborting its build, on either runtime.
+
+**A pause pod can be read for 24 hours.** Its container is `sleep 86400`.
+An execution the `exec` runtime started must be closed, by its own web or by
+an abort on a web that holds the exec transport, within 24 hours of its pause
+pod's creation. After that the pod has exited, the exit journal in it cannot
+be read by anyone, and the execution cannot be closed: its Run stays
+`running`. Nothing records a closure that was not observed. Do not leave a
+Run caught by a switch overnight.
+
+**The `exec` web lists step Jobs.** To find a step the `job` runtime left, a
+web on `exec` lists `batch/jobs` by the step's name before it makes a pause
+pod. The chart's Role grants that in both modes. A hand-written Role without
+it is tolerated: the web logs `step-jobs-not-listed` once and does not look
+again until it restarts, so on that deployment a step the `job` runtime left
+is not found and a pause pod is made beside its Job. Any other failure of
+that list fails the step.
 
 **Upgrading a deployment that already runs `job` is such a switch for its
 Runs.** Before this release a Run's exact executions ran on pause pods under
 either value, so the ones in flight when the new image starts are, to the new
 web, steps the `exec` runtime started. Let Runs finish before the image
 moves: pause the landing queue and anything else that admits Runs, and wait
-for their builds to end. A Run caught mid-execution anyway is finished by
-running the new image with `kubernetes.stepRuntime: exec` until it ends, then
-switching back to `job` with nothing in flight. Ordinary builds on a `job`
-deployment are unaffected by the upgrade, and a deployment on `exec` has
-nothing to drain for it.
+for their builds to end. A Run caught mid-execution anyway is closed as
+above: abort its build within 24 hours of the step's start, or run the new
+image with `kubernetes.stepRuntime: exec` until it ends and then switch back
+to `job` with nothing in flight. Ordinary builds on a `job` deployment are
+unaffected by the upgrade, and a deployment on `exec` has nothing to drain
+for it.
 
 To drain: pause the pipelines and the landing queue, wait for
 `fly builds --count 200` to show nothing `started`, and for

@@ -132,25 +132,44 @@ Job created, unsuspended ─▶ pod admitted at the node ─▶ launcher asks fo
 
 A step belongs to the step runtime that started it. A web that finds, under a
 step's name, a pause pod (the web runs `job`) or a step Job (the web runs
-`exec`) makes nothing for the step, execs into nothing, deletes nothing, and
-ends the step with an error that names the runtime it belongs to. A second
-pod of the same handle would mount the same step host path, and its cleanup
-init container would empty it under a command that may still be running; and
-the other runtime's pod is the only witness of its command.
+`exec`) makes nothing for the step and deletes nothing. A second pod of the
+same handle would mount the same step host path, and its cleanup init
+container would empty it under a command that may still be running; and the
+other runtime's pod is the only witness of its command.
 
-For an exact execution the ledger is asked once and nothing is inferred:
+A step that had finished is reported from its durable result, where that
+needs nothing from the other runtime's transport; any other step ends with an
+error that names the runtime it belongs to (`runtime_switch.go`).
 
-| The ledger says | The step ends | The execution |
+| The step | What is on record | The web |
 |---|---|---|
-| closed (finish or stop, with an outcome) | errored, naming the exit | closed; the Run retains the outcome |
-| never started | errored | admitted and unstarted; aborting the build closes it |
-| anything else, or no answer | errored, outcome unresolved | open until a web on the runtime that started it reads it |
+| ordinary, finished | the exit status on its pod | reports it |
+| ordinary, not finished | nothing | errors the step |
+| exact, ledger closed (finish or stop) | the outcome | reports it; the Run retains it. A get or put the `exec` runtime finished successfully errors instead: its answer is read by exec |
+| exact, a step Job whose command has ended | the launcher record on its pod | records the outcome from it, then reports it |
+| exact, never started | nothing ran | errors the step; aborting the build closes the execution |
+| exact, anything else, or no answer | nothing provable here | errors the step, outcome unresolved; the execution is open |
 
-So a deployment drains its builds before it changes `kubernetes.stepRuntime`.
-One that does not gets an error on every step caught in flight, and a Run
-whose exact execution had started stays running until the deployment is
-switched back (`deploy/chart/MIGRATING.md`). The other runtime's pod or Job is
-left to the reaper, which collects it when its build is over.
+An open execution keeps its build unfinished and its Run running. It is
+closed by the runtime that started it, or by aborting the build: the Run's
+cancellation goes by the process identity the start names, not by the web's
+runtime (`output_source.go`).
+
+| The start is | Stop and outcome are | Aborting the build closes it |
+|---|---|---|
+| a step Job's (`job-v1:`) | Kubernetes API calls | on a web of either runtime |
+| a pause pod's (`supervisor-v1:`, `resource-v1:`) | an exec into the pause pod | only on a web that holds the exec transport, and only while the pause container lives: 24 hours from the pod's creation |
+
+A web on `exec` always holds the exec transport. A web that holds none
+leaves a pause pod's execution unresolved and logs
+`execution-needs-the-exec-step-runtime`, at most once per execution every ten
+minutes, with the execution, its node and the remedy. Past the pause
+container's 24 hours the journal cannot be read by anyone and the execution
+cannot be closed; no closure is recorded that was not observed.
+
+So a deployment drains its builds before it changes `kubernetes.stepRuntime`
+(`deploy/chart/MIGRATING.md`). The other runtime's pod or Job is left to the
+reaper, which collects it when its build is over.
 
 ## Interruption
 
