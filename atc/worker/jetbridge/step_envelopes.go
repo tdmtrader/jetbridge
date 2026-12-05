@@ -153,11 +153,10 @@ func (h *StepEnvelopeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 	}
 	deadline := time.Now().Add(budget)
 	controller := http.NewResponseController(w)
-	// A writer that is no connection has none to bound, and says so; any
-	// other failure is a connection left unbounded, which is not served.
-	// That the web hands this route a connection's writer is atccmd's to
-	// keep, and its test's to show.
-	if err := errors.Join(controller.SetReadDeadline(deadline), controller.SetWriteDeadline(deadline)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+	// A connection left unbounded is not served, and a writer that takes no
+	// deadline is one. That the web hands this route a connection's writer
+	// is atccmd's to keep, and its test's to show.
+	if err := errors.Join(controller.SetReadDeadline(deadline), controller.SetWriteDeadline(deadline)); err != nil {
 		h.Logger.Error("step-envelope-connection-unbounded", err)
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return

@@ -51,7 +51,7 @@ func TestStepEnvelopeHandlerRetriesTransientAPIFailures(t *testing.T) {
 			handler := &StepEnvelopeHandler{Logger: lagertest.NewTestLogger("envelope"), Clientset: clientset, Namespace: "test-ns", Envelopes: envelopes}
 			request := httptest.NewRequest(http.MethodPost, StepEnvelopePath, strings.NewReader("{}"))
 			request.Header.Set("Authorization", "Bearer tok-a")
-			recorder := httptest.NewRecorder()
+			recorder := newConnRecorder()
 			handler.ServeHTTP(recorder, request)
 			if recorder.Code != tc.want {
 				t.Errorf("status = %d, want %d", recorder.Code, tc.want)

@@ -88,9 +88,20 @@ func TestStepEnvelopeHandler(t *testing.T) {
 		if token != "" {
 			request.Header.Set("Authorization", "Bearer "+token)
 		}
-		recorder := httptest.NewRecorder()
+		recorder := newConnRecorder()
 		handler.ServeHTTP(recorder, request)
-		return recorder
+		return recorder.ResponseRecorder
+	}
+
+	// A writer that takes no deadline is a connection nothing bounds: the
+	// envelope is not served through it, whatever the token.
+	envelopes.Register("job-unbounded", StepEnvelope{})
+	unbounded := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodPost, StepEnvelopePath, strings.NewReader("{}"))
+	request.Header.Set("Authorization", "Bearer tok-a")
+	handler.ServeHTTP(unbounded, request)
+	if unbounded.Code != http.StatusServiceUnavailable || unbounded.Body.Len() != 0 {
+		t.Errorf("a writer with no deadlines: %d %q, want 503 and no body", unbounded.Code, unbounded.Body.String())
 	}
 
 	if got := post("").Code; got != http.StatusUnauthorized {
