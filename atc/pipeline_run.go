@@ -61,6 +61,26 @@ type RunInterruption struct {
 	// still be running its command. Nothing at all is then run in the Run's
 	// place without a person: not the retry an errored Run would get either.
 	LostRunMayBeAlive bool `json:"lost_run_may_be_alive,omitempty"`
+	// EndedOtherwise is true when something other than interruptions ended
+	// the Run too: a build of it errored for a reason of its own, failed or
+	// was aborted. Such a Run is not an interrupted Run, and nothing is
+	// admitted in its place on account of an interruption. It keeps this
+	// record for one thing only: a lost run of it may be alive
+	// (LostRunMayBeAlive), which holds whatever ended the Run, and which
+	// everything that would admit a Run in its place reads first.
+	EndedOtherwise bool `json:"ended_otherwise,omitempty"`
+}
+
+// Interrupted reports whether the Run is an interrupted Run: nothing but
+// interruptions ended it. A nil record is a Run no interruption touched.
+func (r *RunInterruption) Interrupted() bool {
+	return r != nil && !r.EndedOtherwise
+}
+
+// MayBeAlive reports whether a lost run of the Run may still be running its
+// command, whatever ended the Run. Nothing is admitted in its place then.
+func (r *RunInterruption) MayBeAlive() bool {
+	return r != nil && r.LostRunMayBeAlive
 }
 
 // InterruptedRunReadmissions is how many Runs are admitted automatically in

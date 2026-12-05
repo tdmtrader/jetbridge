@@ -52,13 +52,24 @@ type BuildInterruption struct {
 	CommandStarted bool `json:"command_started"`
 	// LostRunMayBeAlive is true when a lost run of one of the build's steps
 	// was not shown to have ended: its pod neither ended nor left the API,
-	// or the step ended before a pod of an earlier run was looked for.
+	// or a pod the build was given by a web before this one is not known
+	// dead.
 	// Nothing is run beside such a build: no automatic rerun of it, and no
 	// Run admitted again in place of its Run.
-	LostRunMayBeAlive bool `json:"lost_run_may_be_alive,omitempty"`
+	//
+	// It is always written, true or false. A record without it was written
+	// by a web that did not say, and is read as one that may be alive.
+	LostRunMayBeAlive bool `json:"lost_run_may_be_alive"`
 	// RepeatOff is true when the build's job says `repeat_on_node_loss:
-	// false`, or its config could not be read to tell.
+	// false`, or its config could not be read to tell: the job is gone, or
+	// its config does not parse.
 	RepeatOff bool `json:"repeat_off,omitempty"`
+	// EndedOtherwise is true when something other than an interruption ended
+	// the build too: it errored for a reason of its own, or failed. Such a
+	// build is not one ended by an interruption, and it keeps this record for
+	// one thing only: LostRunMayBeAlive, which holds whatever ended the
+	// build.
+	EndedOtherwise bool `json:"ended_otherwise,omitempty"`
 }
 
 type RerunOfBuild struct {

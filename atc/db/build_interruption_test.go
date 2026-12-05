@@ -451,7 +451,7 @@ var _ = Describe("a build finished by an interruption", func() {
 			Expect(build.Status()).To(Equal(db.BuildStatusErrored))
 			// The build's record says when its job turned repeats off.
 			recorded := spot1
-			recorded.RepeatOff = why == "its job says repeat_on_node_loss: false"
+			recorded.RepeatOff = why == "its job says repeat_on_node_loss: false" || why == "its job is no longer in the pipeline"
 			Expect(build.Interruption()).To(Equal(&recorded))
 
 			if why == "" {

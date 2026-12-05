@@ -184,19 +184,16 @@ func (f *pipelineRunFactory) finalizeOutputRun(ctx context.Context, tx Tx, runID
 			return false, err
 		}
 	}
-	// An interrupted Run says so in the same publication. A Run that was
-	// cancelled is aborted, and one that errored here over a result it could
-	// not select has builds that did not error.
+	// An interrupted Run says so in the same publication, and so does any
+	// Run a lost run of which may be alive, whatever ended it.
 	var interruption []byte
-	if cancellation == nil && completion.Status == atc.RunStatusErrored {
-		lost, err := runInterruption(ctx, tx, completion)
-		if err != nil {
+	lost, err := runInterruption(ctx, tx, runID, completion)
+	if err != nil {
+		return false, err
+	}
+	if lost != nil {
+		if interruption, err = json.Marshal(lost); err != nil {
 			return false, err
-		}
-		if lost != nil {
-			if interruption, err = json.Marshal(lost); err != nil {
-				return false, err
-			}
 		}
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE pipeline_runs SET status=$2,completed_at=$3,result_manifest=$4,interruption=$5 WHERE id=$1`, runID, completion.Status, now, body, interruption); err != nil {
@@ -206,65 +203,144 @@ func (f *pipelineRunFactory) finalizeOutputRun(ctx context.Context, tx Tx, runID
 	return err == nil, err
 }
 
-// runInterruption is what an errored Run was lost with, when nothing but
-// interruptions ended it: every build that decides its status as errored
-// records an interruption (builds.interruption, written only for a build
-// that nothing else ended), and none of its deciding builds was aborted. A
-// build that failed is no error and decides nothing, as for a job's build
-// (ADR-0016). nil for any other Run.
+// runInterruption is the Run's interruption record (atc.RunInterruption),
+// nil for a Run that has none. It says two things, and the second holds
+// whether or not the first does.
 //
-// The Run names the first lost build, by id. It says that no Run is admitted
-// in its place when any lost build left a run that may be alive, or, failing
-// that, when any lost build's job turned repeats off.
-func runInterruption(ctx context.Context, tx Tx, completion runCompletionState) (*atc.RunInterruption, error) {
-	type lostBuild struct {
-		id  int
-		job string
-	}
-	var lost []lostBuild
+// The Run is an interrupted Run when it errored and nothing but
+// interruptions ended it: every build that decides its status as errored
+// records an interruption that alone ended that build, and none of its
+// deciding builds was aborted. A build that failed is no error and decides
+// nothing, as for a job's build (ADR-0016). The record names the first lost
+// build, by id, and says that no Run is admitted in its place when a lost run
+// may be alive or, failing that, when a lost build's job turned repeats off.
+//
+// A lost run of the Run may be alive when any build of it says so in its
+// record, when a build's record was written by a web that did not say either
+// way, or when an exact execution of it was closed as lost with its pod not
+// shown dead. That is read from every build and every closure of the Run,
+// not from the builds that decided its status, and it is said whatever ended
+// the Run: a Run that also errored for a reason of its own, failed or was
+// aborted keeps a record that says so (EndedOtherwise) and nothing else.
+func runInterruption(ctx context.Context, tx Tx, runID int, completion runCompletionState) (*atc.RunInterruption, error) {
+	jobOf := map[int]string{}
+	var errored []int
+	aborted := false
 	for job, build := range completion.Builds {
+		jobOf[build.ID] = job
 		switch build.Status {
 		case BuildStatusAborted:
-			return nil, nil
+			aborted = true
 		case BuildStatusErrored:
-			lost = append(lost, lostBuild{id: build.ID, job: job})
+			errored = append(errored, build.ID)
 		}
 	}
-	if len(lost) == 0 {
-		return nil, nil
-	}
-	sort.Slice(lost, func(i, j int) bool { return lost[i].id < lost[j].id })
+	sort.Ints(errored)
 
-	var run *atc.RunInterruption
-	var mayBeAlive, repeatOff string
-	for _, build := range lost {
-		var recorded sql.NullString
-		if err := tx.QueryRowContext(ctx, `SELECT interruption FROM builds WHERE id=$1`, build.id).Scan(&recorded); err != nil {
+	// A record with no lost_run_may_be_alive was written by a web that did
+	// not say.
+	type buildRecord struct {
+		atc.BuildInterruption
+		Said *bool `json:"lost_run_may_be_alive"`
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT b.id, coalesce(j.name,''), b.interruption FROM builds b LEFT JOIN jobs j ON j.id=b.job_id
+ WHERE b.pipeline_run_id=$1 AND b.interruption IS NOT NULL ORDER BY b.id`, runID)
+	if err != nil {
+		return nil, err
+	}
+	records := map[int]buildRecord{}
+	var recorded []int
+	for rows.Next() {
+		var id int
+		var job, body string
+		if err := rows.Scan(&id, &job, &body); err != nil {
+			Close(rows)
 			return nil, err
 		}
-		if !recorded.Valid {
+		var record buildRecord
+		if err := json.Unmarshal([]byte(body), &record); err != nil {
+			Close(rows)
+			return nil, err
+		}
+		records[id] = record
+		recorded = append(recorded, id)
+		if _, known := jobOf[id]; !known {
+			jobOf[id] = job
+		}
+	}
+	err = rows.Err()
+	Close(rows)
+	if err != nil {
+		return nil, err
+	}
+
+	// What may be alive, and the loss that says so: a build's own word
+	// first, then a closure, then a record that does not say.
+	var mayBeAlive string
+	var alive *atc.RunInterruption
+	for _, id := range recorded {
+		if record := records[id]; record.Said != nil && *record.Said {
+			mayBeAlive = "a lost run of a step of job " + jobOf[id] + " could not be shown to have ended, and nothing is run beside a command that may still be running"
+			alive = &atc.RunInterruption{Reason: record.Reason, Pod: record.Pod, Node: record.Node, Job: jobOf[id]}
+			break
+		}
+	}
+	if alive == nil {
+		var buildID int
+		var body []byte
+		err := tx.QueryRowContext(ctx, `SELECT e.build_id, c.observation FROM pipeline_run_executions e
+ JOIN pipeline_run_execution_closures c USING(execution_id,execution_fence)
+ WHERE e.run_id=$1 AND c.classification='lost' AND (c.observation->>'pod_known_dead')::boolean IS NOT TRUE
+ ORDER BY e.build_id, e.plan_id LIMIT 1`, runID).Scan(&buildID, &body)
+		switch {
+		case err == sql.ErrNoRows:
+		case err != nil:
+			return nil, err
+		default:
+			var closure LostRunExecution
+			if err := json.Unmarshal(body, &closure); err != nil {
+				return nil, err
+			}
+			mayBeAlive = "an exact execution of job " + jobOf[buildID] + " was closed as lost with its pod not shown to have ended, and nothing is run beside a command that may still be running"
+			alive = &atc.RunInterruption{Reason: closure.Interruption.Reason, Pod: closure.Interruption.Pod, Node: closure.Interruption.Node, Job: jobOf[buildID]}
+		}
+	}
+	if alive == nil {
+		for _, id := range recorded {
+			if record := records[id]; record.Said == nil {
+				mayBeAlive = "the web that recorded the loss of job " + jobOf[id] + "'s build did not say whether its lost run had ended, and nothing is run beside a command that may still be running"
+				alive = &atc.RunInterruption{Reason: record.Reason, Pod: record.Pod, Node: record.Node, Job: jobOf[id]}
+				break
+			}
+		}
+	}
+
+	interrupted := completion.Status == atc.RunStatusErrored && !aborted && len(errored) > 0
+	for _, id := range errored {
+		if record, found := records[id]; !found || record.EndedOtherwise {
+			interrupted = false
+		}
+	}
+	if !interrupted {
+		if alive == nil {
 			return nil, nil
 		}
-		var interruption atc.BuildInterruption
-		if err := json.Unmarshal([]byte(recorded.String), &interruption); err != nil {
-			return nil, err
-		}
-		if run == nil {
-			run = &atc.RunInterruption{Reason: interruption.Reason, Pod: interruption.Pod, Node: interruption.Node, Job: build.job}
-		}
-		if interruption.LostRunMayBeAlive && mayBeAlive == "" {
-			mayBeAlive = build.job
-		}
-		if interruption.RepeatOff && repeatOff == "" {
-			repeatOff = build.job
-		}
+		alive.EndedOtherwise, alive.LostRunMayBeAlive, alive.NotRepeated = true, true, mayBeAlive
+		return alive, nil
 	}
+
+	first := records[errored[0]]
+	run := &atc.RunInterruption{Reason: first.Reason, Pod: first.Pod, Node: first.Node, Job: jobOf[errored[0]]}
 	switch {
-	case mayBeAlive != "":
-		run.LostRunMayBeAlive = true
-		run.NotRepeated = "a lost run of a step of job " + mayBeAlive + " could not be shown to have ended, and nothing is run beside a command that may still be running"
-	case repeatOff != "":
-		run.NotRepeated = "job " + repeatOff + " of its template says repeat_on_node_loss: false"
+	case alive != nil:
+		run.LostRunMayBeAlive, run.NotRepeated = true, mayBeAlive
+	default:
+		for _, id := range errored {
+			if records[id].RepeatOff {
+				run.NotRepeated = "job " + jobOf[id] + " of its template says repeat_on_node_loss: false"
+				break
+			}
+		}
 	}
 	return run, nil
 }
