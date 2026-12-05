@@ -112,8 +112,9 @@ an interruption (the loss of a step's pod with its node) as its only cause
 (ADR-0016). It is created in the transaction that ends the lost build,
 exactly once, and at most twice for one original. Never made for a job that
 sets `repeat_on_node_loss: false`, a build with no job, a Run's build, an
-aborted build, or a paused, archived or removed job or pipeline. The lost
-build keeps its interruption; the rerun says `automatic_rerun`.
+aborted build, a paused, archived or removed job or pipeline, or a build
+with a step whose lost run is not known dead. The lost build keeps its
+interruption; the rerun says `automatic_rerun`.
 _Avoid_: retry, repeat, re-admission (that is a Run's)
 
 **Artifact**:

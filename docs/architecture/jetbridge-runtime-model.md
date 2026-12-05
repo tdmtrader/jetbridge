@@ -182,8 +182,13 @@ same original with the same inputs, created in the transaction that
 completes the lost one, at most twice for one original (ADR-0016). The rerun
 is an ordinary pending rerun and is scheduled as one. Not rerun: a job that
 sets `repeat_on_node_loss: false`, a build with no job, a Run's build, an
-aborted build, a paused or archived pipeline or a paused or removed job, and
-a build that also errored for another reason. Reruns are counted by
+aborted build, a paused or archived pipeline or a paused or removed job, a
+build that also errored for another reason, and a build with a step whose
+lost run is not known dead. A step that an interruption ended and that is
+not run again shows its last lost run dead before it ends, by the rule
+above (the error of an interrupted run carries the way to ask,
+`runtime.ConfirmLostRunDead`), and so can hold its build's end for up to two
+minutes; an aborted build does not wait. Reruns are counted by
 `concourse.builds.interruption_reruns` (`interruption.reason`).
 
 Not detected: a node that stops answering while its pod still reads Running.
