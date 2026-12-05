@@ -155,14 +155,15 @@ func TestBuildPodsFailsWhenItCannotAsk(t *testing.T) {
 		}
 	})
 
-	// Under exec the web makes no step Job and an older chart's Role does
-	// not grant their list. The pods are still asked about.
+	// Under exec the web makes no step Job, but a Job a web left under job
+	// before the switch may have no pod yet and still make one. A Role that
+	// does not grant the list of Jobs leaves that unasked.
 	t.Run("the Job list is refused under the exec step runtime", func(t *testing.T) {
-		clientset := fake.NewSimpleClientset(ofBuild(runningPausePod(), "pause", "h1", false))
+		clientset := fake.NewSimpleClientset()
 		clientset.PrependReactor("list", "jobs", forbidden("jobs"))
 		found, err := buildPodsOf(clientset, StepRuntimeExec).NotKnownDead(context.Background(), 42, everyHandle)
-		if err != nil || found != "pod pause" {
-			t.Fatalf("answered %q, %v; want the pause pod named", found, err)
+		if !apierrors.IsForbidden(err) || found != "" || !strings.Contains(err.Error(), "listing the step jobs of build 42") {
+			t.Fatalf("answered %q, %v; want the refusal: an earlier Job with no pod yet would go unseen", found, err)
 		}
 	})
 
