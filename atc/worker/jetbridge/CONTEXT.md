@@ -250,11 +250,13 @@ is run again is the job's `repeat_on_node_loss`, not a property of the error)
 **Preemption notice**:
 Word on a Node object that its machine is being taken (ADR-0018): the
 annotation `concourse-ci.org/preemption-notice`, written by the node's
-artifact daemon with the time it was told, or a termination taint put there
-by the cloud. The daemon learns from its own Node's taint and, where one
-answers, from the Compute Engine metadata server. On notice the daemon takes
-its node's ready label off, so no step pod is placed there, and runs an
-**Evacuation**. The web reads the notice when a step pod is lost on the node,
+artifact daemon with a time, or a termination taint. It is a state, held
+only while a source gives it. The daemon's sources are its own stop while
+its Node says it is shutting down, a termination taint on its Node, and,
+where one answers, the Compute Engine metadata server. While it holds, the
+daemon keeps its node's ready label off, so no step pod is placed there; when
+it begins the daemon runs an **Evacuation**; when it is over the daemon puts
+the label back. The web reads the notice when a step pod is lost on the node,
 which makes the interruption `preempted`, and when it places a repeat, which
 is kept off the node. The web watches no node and starts no repeat on a
 notice: a repeat still waits for the earlier run to be known dead.
@@ -409,9 +411,11 @@ daemons.
 
 **Evacuation**:
 The daemon sending at once every output it was asked to **Mirror** and has
-not: what its queue still holds and what failed before. It runs on a
-**Preemption notice** and when the daemon is told to stop, for as long as it
-is given. It knows only what the web asked to be mirrored, which is the
+not: what its queue still holds, what failed before and what had no peer. It
+runs when a **Preemption notice** begins and when the daemon is told to stop,
+for as long as it is given. It sends to peers that are ready and whose own
+node carries no notice, and counts an output mirrored only when such a peer
+took it. It knows only what the web asked to be mirrored, which is the
 outputs of steps that have ended.
 _Avoid_: drain, flush
 
