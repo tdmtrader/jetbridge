@@ -270,6 +270,13 @@ func (cmd *RunCommand) constructAPIMembers(
 	if cmd.mcpCleanup != nil {
 		members = append(members, grouper.Member{Name: "mcp-auth-cleanup", Runner: cmd.mcpCleanup})
 	}
+	if cmd.servesStepChannel() {
+		stepChannel, err := cmd.stepChannelServer(logger)
+		if err != nil {
+			return nil, err
+		}
+		members = append(members, grouper.Member{Name: "step-channel", Runner: stepChannel})
+	}
 	if cmd.k8sRunCredentials != nil {
 		members = append(members, grouper.Member{Name: "run-credentials", Runner: cmd.runCredentialShutdown()})
 	}
@@ -737,6 +744,10 @@ func (cmd *RunCommand) isMTLSEnabled() bool {
 // the job step runtime. Their caller authenticates with its pod-bound
 // projected ServiceAccount token, not a Concourse session: each handler
 // verifies it with the cluster and sits outside the web auth wrapper.
+//
+// They are registered twice: on the step channel's own listener
+// (stepChannelRoutes), and on the web's plain handler, where a step Job built
+// with an http step envelope URL still asks.
 func (cmd *RunCommand) handleStepPodRoutes(routes *http.ServeMux) {
 	// A step pod's launcher fetching its step envelope.
 	if cmd.stepEnvelopeHTTPHandler != nil {
