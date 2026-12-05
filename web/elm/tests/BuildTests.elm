@@ -3593,6 +3593,38 @@ all =
                                 }
                                 ++ [ style "background-size" "14px 14px" ]
                             )
+                , test "a second error of a step is shown under its first" <|
+                    fetchPlanWithGetStep
+                        >> Application.handleDelivery
+                            (EventsReceived <|
+                                Ok <|
+                                    [ { url = eventsUrl
+                                      , data =
+                                            STModels.Error
+                                                { source = "stderr", id = "plan" }
+                                                "the step's pod was lost"
+                                                (Time.millisToPosix 0)
+                                      }
+                                    , { url = eventsUrl
+                                      , data =
+                                            STModels.Error
+                                                { source = "stderr", id = "plan" }
+                                                "rerun 5.1 was started automatically"
+                                                (Time.millisToPosix 0)
+                                      }
+                                    ]
+                            )
+                        >> Tuple.first
+                        >> Application.update
+                            (Msgs.Update <|
+                                Message.Message.Click <|
+                                    Message.Message.StepHeader "plan"
+                            )
+                        >> Tuple.first
+                        >> Common.queryView
+                        >> Query.find [ class "step-body" ]
+                        >> Query.find [ class "error" ]
+                        >> Query.has [ text "the step's pod was lost\nrerun 5.1 was started automatically" ]
                 , test "successful step has no border" <|
                     fetchPlanWithGetStep
                         >> Application.handleDelivery

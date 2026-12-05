@@ -335,13 +335,25 @@ appendStepLog output mtime step =
     { step | log = newLog, timestamps = newTimestamps }
 
 
+{-| A step can be told of more than one error: its own, and then what was
+done about it (a build lost with its node says which rerun was started). Each
+is shown, in the order it arrived, and the step ended at the first.
+-}
 setStepError : String -> Time.Posix -> Step -> Step
 setStepError message time step =
-    { step
-        | state = StepStateErrored
-        , error = Just message
-        , finish = Just time
-    }
+    case step.error of
+        Just earlier ->
+            { step
+                | state = StepStateErrored
+                , error = Just (earlier ++ "\n" ++ message)
+            }
+
+        Nothing ->
+            { step
+                | state = StepStateErrored
+                , error = Just message
+                , finish = Just time
+            }
 
 
 setStart : Time.Posix -> Step -> Step
