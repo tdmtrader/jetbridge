@@ -241,6 +241,10 @@ var _ = Describe("0.4.6 step runtime and privilege mode, through the chart", Ord
 		for _, job := range []string{"freed-before", "held", "freed-after"} {
 			triggerJob(job)
 			waitForPodWithLabel(fmt.Sprintf("concourse.ci/pipeline=%s,concourse.ci/job=%s,concourse.ci/type=task", pipelineName, job), corev1.PodRunning)
+			if job == "held" {
+				By("under job, fly intercept into a running step is refused, saying how to reach its pod")
+				expectInterceptRefused("held", "hold")
+			}
 			fly.Run("abort-build", "-j", inPipeline(job), "-b", "1")
 			Eventually(func() string {
 				rows := flyTable("builds", "-j", inPipeline(job))
@@ -919,4 +923,18 @@ func privilegedContainers(pod *corev1.Pod) []string {
 		}
 	}
 	return names
+}
+
+// expectInterceptRefused intercepts the task step of the job's first build
+// and expects the job step runtime's refusal: fly exits 1 having printed the
+// web's reason, with the step namespace in the kubectl commands it names.
+func expectInterceptRefused(job, step string) {
+	GinkgoHelper()
+	session := fly.Start("intercept", "-j", inPipeline(job), "-b", "1", "-s", step, "--step-type", "task", "--", "true")
+	Eventually(session, time.Minute).Should(gexec.Exit(1))
+	output := string(session.Out.Contents()) + string(session.Err.Contents())
+	Expect(output).To(ContainSubstring("409 Conflict: intercept refused for container"))
+	Expect(output).To(ContainSubstring("--kubernetes-step-runtime=job"))
+	Expect(output).To(ContainSubstring("kubectl -n " + config.Namespace + " get pods -l concourse.ci/handle="))
+	Expect(output).To(ContainSubstring("kubectl -n " + config.Namespace + " exec -it <pod> -c main -- sh"))
 }
