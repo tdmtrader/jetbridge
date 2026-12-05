@@ -114,6 +114,38 @@ func TestAnExactExecutionTheGateNoLongerAdmitsIsLeftWhereItIs(t *testing.T) {
 		}
 	})
 
+	// Whose Job it is comes before whether it may run: a Job made for another
+	// execution is refused as that, not as this step's privilege.
+	t.Run("another execution's step Job, which the gate would refuse too", func(t *testing.T) {
+		clientset := fake.NewSimpleClientset()
+		deletes := countDeletes(clientset)
+		config := jobRuntimeConfig()
+		config.StepPrivilege = StepPrivilegeGranted
+		container := newContainer("exact-foreign-handle", metadata, exactSpec(), nil, clientset, config, "worker",
+			nil, nil, nil, identities, true, false)
+		container.envelopes = NewStepEnvelopes()
+		container.routeExactExecutionsToJobRuntime()
+		container.outputControls = staticOutputControls{}
+		suspended := true
+		job := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: container.podName, Namespace: "test-ns", UID: "foreign-job",
+			Labels: map[string]string{exactExecutionLabelKey: "99999999-9999-4999-8999-999999999999"}},
+			Spec: batchv1.JobSpec{Suspend: &suspended, Template: corev1.PodTemplateSpec{Spec: privilegedMain}}}
+		if _, err := clientset.BatchV1().Jobs("test-ns").Create(context.Background(), job, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+
+		_, err := container.Run(context.Background(), runtime.ProcessSpec{Path: "/bin/true"}, runtime.ProcessIO{Stdin: strings.NewReader("")})
+		if err == nil || !strings.Contains(err.Error(), "was not made for exact execution") {
+			t.Fatalf("Run = %v, want the refusal of another execution's Job", err)
+		}
+		if strings.Contains(err.Error(), "privileged") {
+			t.Errorf("Run = %v: another execution's Job was judged as this step's", err)
+		}
+		if n := deletes.Load(); n != 0 {
+			t.Errorf("%d deletes were issued", n)
+		}
+	})
+
 	// A Job already unsuspended whose pod's launcher is still asking for its
 	// envelope: the envelope route answers it 503 until the launcher's own
 	// envelope timeout ends it without running the command, leaving the

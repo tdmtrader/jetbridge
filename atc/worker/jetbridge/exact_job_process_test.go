@@ -28,6 +28,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"code.cloudfoundry.org/lager/v3/lagertest"
@@ -38,6 +39,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8sruntime "k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/kubernetes"
@@ -1407,6 +1409,39 @@ var _ = Describe("An exact execution on the job step runtime", func() {
 			}),
 			Entry("no exact execution's", func(labels map[string]string) { delete(labels, exactExecutionLabelKey) }),
 		)
+
+		// Two webs run the same step: the other's Job appears after this one
+		// looked and before it creates its own. The job runtime's own creation
+		// would replace a Job that looks finished -- this one is suspended,
+		// with no pod -- and an exact execution's never does.
+		It("errors, and leaves the Job as it is, when a Job of the step's name appears while its own is being made", func() {
+			job, _, err := container.buildExactStepJob(runtime.ProcessSpec{Path: "/bin/sh", Args: []string{"-c", "exit 3"}})
+			Expect(err).ToNot(HaveOccurred())
+			made, err := clientset.BatchV1().Jobs("test-ns").Create(ctx, job, metav1.CreateOptions{})
+			Expect(err).ToNot(HaveOccurred())
+			// The lookup that precedes the creation misses it.
+			var looked atomic.Bool
+			clientset.PrependReactor("get", "jobs", func(k8stesting.Action) (bool, k8sruntime.Object, error) {
+				if looked.CompareAndSwap(false, true) {
+					return true, nil, apierrors.NewNotFound(schema.GroupResource{Group: "batch", Resource: "jobs"}, jobName)
+				}
+				return false, nil, nil
+			})
+			deletes := countDeletes(clientset)
+
+			container = newWeb()
+			_, err = container.Run(ctx, runtime.ProcessSpec{Path: "/bin/sh", Args: []string{"-c", "exit 3"}}, runtime.ProcessIO{Stdin: strings.NewReader("")})
+			Expect(err).To(MatchError(ContainSubstring("appeared while an exact execution's Job was being made")))
+			Expect(looked.Load()).To(BeTrue())
+
+			left, err := clientset.BatchV1().Jobs("test-ns").Get(ctx, jobName, metav1.GetOptions{})
+			Expect(err).ToNot(HaveOccurred(), "the Job that appeared is gone")
+			Expect(left.UID).To(Equal(made.UID), "the Job that appeared was replaced")
+			Expect(left.Spec.Suspend).To(Equal(made.Spec.Suspend), "the Job that appeared was unsuspended")
+			Expect(deletes.Load()).To(BeZero())
+			Expect(fetch("tok-main")).ToNot(Equal(http.StatusOK))
+			Expect(recorded()).To(BeEmpty())
+		})
 
 		It("unsuspends a Job a web before it made and died before unsuspending", func() {
 			job, _, err := container.buildExactStepJob(runtime.ProcessSpec{Path: "/bin/sh", Args: []string{"-c", "exit 3"}})
