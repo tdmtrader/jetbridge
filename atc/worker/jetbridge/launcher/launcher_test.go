@@ -228,7 +228,8 @@ func TestTerminationMessageForAnEnvelopeNeverReceived(t *testing.T) {
 		{"it gave up retrying", []string{"--envelope-url", goneURL, "--envelope-timeout", "60ms", "--token-file", writeToken(t, "tok"), "--", "sh", "-c", "echo ran"}},
 		{"the web refused it", []string{"--envelope-url", refusing.URL, "--token-file", writeToken(t, "tok"), "--", "sh", "-c", "echo ran"}},
 		{"it had no token to ask with", []string{"--envelope-url", refusing.URL, "--token-file", "/nonexistent/token", "--", "sh", "-c", "echo ran"}},
-		{"it had no CA to ask with", []string{"--envelope-url", refusing.URL, "--ca-file", "/nonexistent/ca.pem", "--token-file", writeToken(t, "tok"), "--", "sh", "-c", "echo ran"}},
+		{"it had no CA to ask with", []string{"--envelope-url", "https://127.0.0.1:1/runtime/v1/step-envelope", "--ca-file", "/nonexistent/ca.pem", "--token-file", writeToken(t, "tok"), "--", "sh", "-c", "echo ran"}},
+		{"it was given a CA for a URL that is not https", []string{"--envelope-url", refusing.URL, "--ca-file", "/nonexistent/ca.pem", "--token-file", writeToken(t, "tok"), "--", "sh", "-c", "echo ran"}},
 		{"it had no command to run", []string{"--envelope-url", refusing.URL, "--token-file", writeToken(t, "tok")}},
 		{"the envelope's body was cut short", []string{"--envelope-url", truncated.URL, "--token-file", writeToken(t, "tok"), "--", "sh", "-c", "echo ran"}},
 	} {
@@ -818,7 +819,7 @@ func TestATokenThatCannotBeReadAgainFailsTheEnvelopeFetchByName(t *testing.T) {
 func TestTheEnvelopeFetchTakesNoProxyFromTheEnvironment(t *testing.T) {
 	t.Setenv("HTTP_PROXY", "http://proxy.invalid:3128")
 	t.Setenv("HTTPS_PROXY", "http://proxy.invalid:3128")
-	client, err := newHTTPClient("")
+	client, err := newHTTPClient("http://web.ci.svc:8080/runtime/v1/step-envelope", "")
 	if err != nil {
 		t.Fatal(err)
 	}

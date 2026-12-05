@@ -12,6 +12,7 @@ import (
 	"io"
 	"io/fs"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -84,7 +85,7 @@ func Run(args []string, _ io.Reader, stdout, stderr io.Writer) int {
 	}
 	envelopeURL := fs.String("envelope-url", "", "URL to POST to for the step envelope (optional)")
 	tokenFile := fs.String("token-file", "/var/run/jetbridge/token", "file holding the bearer token sent to --envelope-url")
-	caFile := fs.String("ca-file", "", "PEM CA bundle to trust for an https --envelope-url (default: system roots)")
+	caFile := fs.String("ca-file", "", "PEM certificates to verify an https --envelope-url against, in place of the system roots: the step channel trust anchor")
 	envelopeTimeout := fs.Duration("envelope-timeout", 10*time.Minute, "how long to keep retrying the envelope fetch; a web restarting mid-step registers the envelope again when it resumes the step")
 	stdoutFile := fs.String("stdout-file", "", "write the command's stdout to this file instead of inheriting")
 	termPath := fs.String("termination-message", "/dev/termination-log", "where to write the JSON exit record")
@@ -366,7 +367,7 @@ func writeTerminationMessage(path string, msg terminationMessage) {
 // envelope was received: an envelope that arrived with the signal is
 // received, the command is started, and the signal (queued on the launcher's
 // own channel too) is forwarded to it.
-func receiveEnvelope(sigs chan os.Signal, tokenFile, url, caFile string, timeout time.Duration) ([]byte, *syscall.Signal, error) {
+func receiveEnvelope(sigs chan os.Signal, tokenFile, envelopeURL, caFile string, timeout time.Duration) ([]byte, *syscall.Signal, error) {
 	defer signal.Stop(sigs)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -382,7 +383,7 @@ func receiveEnvelope(sigs chan os.Signal, tokenFile, url, caFile string, timeout
 			watched <- nil
 		}
 	}()
-	stdin, err := fetchEnvelope(ctx, url, tokenFile, caFile, timeout)
+	stdin, err := fetchEnvelope(ctx, envelopeURL, tokenFile, caFile, timeout)
 	close(done)
 	sig := <-watched
 	if err == nil {
@@ -397,9 +398,15 @@ func receiveEnvelope(sigs chan os.Signal, tokenFile, url, caFile string, timeout
 // errTokenRefused is the envelope URL answering 401.
 var errTokenRefused = errors.New("the token was refused")
 
-// fetchEnvelope POSTs to url until it answers 200, retrying connection
+// fetchEnvelope POSTs to envelopeURL until it answers 200, retrying connection
 // errors and 5xx with exponential backoff for up to timeout, or until parent
 // ends. It returns the decoded stdin bytes.
+//
+// A certificate that is not accepted is not a connection error to wait out:
+// the pod's trust anchor does not change while it lives, so the next attempt
+// would be refused the same way. It ends the fetch at once, by name
+// (certificateRefusal). So does a redirect, which is never followed: the
+// token goes to the URL the runtime named and nowhere a response points.
 //
 // The token is read from its file for every attempt. The kubelet rotates the
 // file, and the token in it lives ten minutes, which is also how long the
@@ -407,7 +414,7 @@ var errTokenRefused = errors.New("the token was refused")
 // retry. A 401 is fatal, as any other status is, unless the file holds
 // another token than the one refused, which is a rotation that landed under
 // the request: that one is tried again with the new token.
-func fetchEnvelope(parent context.Context, url, tokenFile, caFile string, timeout time.Duration) ([]byte, error) {
+func fetchEnvelope(parent context.Context, envelopeURL, tokenFile, caFile string, timeout time.Duration) ([]byte, error) {
 	readToken := func() (string, error) {
 		raw, err := os.ReadFile(tokenFile)
 		if err != nil {
@@ -423,7 +430,7 @@ func fetchEnvelope(parent context.Context, url, tokenFile, caFile string, timeou
 	if err := parent.Err(); err != nil {
 		return nil, fmt.Errorf("fetching step envelope: %w", err)
 	}
-	client, err := newHTTPClient(caFile)
+	client, err := newHTTPClient(envelopeURL, caFile)
 	if err != nil {
 		return nil, fmt.Errorf("fetching step envelope: %w", err)
 	}
@@ -432,9 +439,12 @@ func fetchEnvelope(parent context.Context, url, tokenFile, caFile string, timeou
 
 	backoff := retryBase
 	for attempt := 1; ; attempt++ {
-		stdin, retry, err := fetchEnvelopeOnce(ctx, client, url, token)
+		stdin, retry, err := fetchEnvelopeOnce(ctx, client, envelopeURL, token)
 		if err == nil {
 			return stdin, nil
+		}
+		if refusal := certificateRefusal(err, envelopeURL, caFile != ""); refusal != nil {
+			return nil, fmt.Errorf("fetching step envelope: %w", refusal)
 		}
 		if !retry && !errors.Is(err, errTokenRefused) {
 			return nil, fmt.Errorf("fetching step envelope: %w", err)
@@ -463,9 +473,9 @@ func fetchEnvelope(parent context.Context, url, tokenFile, caFile string, timeou
 
 // fetchEnvelopeOnce makes one request. retry reports whether the failure is
 // one the schedule should retry (connection error or 5xx). A 401 is
-// errTokenRefused.
-func fetchEnvelopeOnce(ctx context.Context, client *http.Client, url, token string) (stdin []byte, retry bool, err error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, strings.NewReader("{}"))
+// errTokenRefused, and a redirect is an answer like any other 3xx: final.
+func fetchEnvelopeOnce(ctx context.Context, client *http.Client, envelopeURL, token string) (stdin []byte, retry bool, err error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, envelopeURL, strings.NewReader("{}"))
 	if err != nil {
 		return nil, false, err
 	}
@@ -498,13 +508,54 @@ func fetchEnvelopeOnce(ctx context.Context, client *http.Client, url, token stri
 	case resp.StatusCode == http.StatusUnauthorized:
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBody))
 		return nil, false, fmt.Errorf("%s: %s (%w)", resp.Status, strings.TrimSpace(string(body)), errTokenRefused)
+	case resp.StatusCode >= 300 && resp.StatusCode < 400:
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxErrorBody))
+		return nil, false, fmt.Errorf("%s: the step envelope URL redirects, and a redirect is never followed", resp.Status)
 	default:
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBody))
 		return nil, false, fmt.Errorf("%s: %s", resp.Status, strings.TrimSpace(string(body)))
 	}
 }
 
-func newHTTPClient(caFile string) (*http.Client, error) {
+// certificateRefusal says, of a failed attempt, whether the TLS handshake
+// ended because the server's certificate was not accepted, and if so returns
+// the error to end the fetch with. anchored says the certificate was held to
+// --ca-file, the step channel trust anchor the pod was created with.
+func certificateRefusal(err error, rawURL string, anchored bool) error {
+	var (
+		verification *tls.CertificateVerificationError
+		unknown      x509.UnknownAuthorityError
+		hostname     x509.HostnameError
+		invalid      x509.CertificateInvalidError
+	)
+	var cause error
+	switch {
+	case errors.As(err, &verification):
+		cause = verification.Err
+	case errors.As(err, &unknown):
+		cause = unknown
+	case errors.As(err, &hostname):
+		cause = hostname
+	case errors.As(err, &invalid):
+		cause = invalid
+	default:
+		return nil
+	}
+	host := rawURL
+	if parsed, parseErr := url.Parse(rawURL); parseErr == nil {
+		host = parsed.Host
+	}
+	if !anchored {
+		return fmt.Errorf("the certificate presented at %s was not accepted by this pod's system roots (%v)", host, cause)
+	}
+	return fmt.Errorf("the web's certificate was not accepted by this pod's step channel trust anchor (%v): "+
+		"the session signing key changed after this step was created, or something else answered at %s", cause, host)
+}
+
+// newHTTPClient is the client of one envelope fetch. A CA file is for an
+// https URL only: given with any other, the runtime meant the web to be
+// verified and named a URL on which it cannot be.
+func newHTTPClient(rawURL, caFile string) (*http.Client, error) {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	// Never the environment's proxy. The launcher runs in the step's own
 	// container, whose environment the step's author sets, and the pod's
@@ -515,7 +566,12 @@ func newHTTPClient(caFile string) (*http.Client, error) {
 	// that does not have this pod's envelope yet; a kept connection would
 	// take every retry back to it, however many others do.
 	transport.DisableKeepAlives = true
+	// TLS 1.3 or nothing: the web's step channel offers nothing older.
+	transport.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS13}
 	if caFile != "" {
+		if parsed, err := url.Parse(rawURL); err != nil || parsed.Scheme != "https" {
+			return nil, errors.New("--ca-file is for an https --envelope-url")
+		}
 		pem, err := os.ReadFile(caFile)
 		if err != nil {
 			return nil, fmt.Errorf("reading CA file: %w", err)
@@ -524,7 +580,13 @@ func newHTTPClient(caFile string) (*http.Client, error) {
 		if !pool.AppendCertsFromPEM(pem) {
 			return nil, fmt.Errorf("no certificates found in %s", caFile)
 		}
-		transport.TLSClientConfig = &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}
+		transport.TLSClientConfig.RootCAs = pool
 	}
-	return &http.Client{Transport: transport, Timeout: httpAttemptTimeout}, nil
+	return &http.Client{
+		Transport: transport,
+		Timeout:   httpAttemptTimeout,
+		// The answer to a redirect is the redirect itself, which the fetch
+		// then refuses: nothing is sent to where it points.
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}, nil
 }
