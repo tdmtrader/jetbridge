@@ -646,3 +646,35 @@ func TestAPollWhoseAnswerCouldNotBeWrittenIsNotLoggedAsTaken(t *testing.T) {
 		t.Errorf("the pod could not take its credential again: %q", credential)
 	}
 }
+
+// The producer checks a delivery ID's shape with its own copy of this rule
+// (agent/session); the two share no code, so both are held to the golden's
+// lists.
+func TestADeliveryIDHasTheGoldensShape(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "..", "agent", "session", "testdata", "run-credential-pull.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var golden struct {
+		DeliveryID struct {
+			Is    []string `json:"is"`
+			IsNot []string `json:"is_not"`
+		} `json:"delivery_id"`
+	}
+	if err := json.Unmarshal(raw, &golden); err != nil {
+		t.Fatal(err)
+	}
+	if len(golden.DeliveryID.Is) == 0 || len(golden.DeliveryID.IsNot) == 0 {
+		t.Fatal("the golden lists no delivery IDs")
+	}
+	for _, id := range golden.DeliveryID.Is {
+		if !isDeliveryID(id) {
+			t.Errorf("%q is a delivery ID by the golden and not by this side", id)
+		}
+	}
+	for _, id := range golden.DeliveryID.IsNot {
+		if isDeliveryID(id) {
+			t.Errorf("%q is no delivery ID by the golden and one by this side", id)
+		}
+	}
+}
