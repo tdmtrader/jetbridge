@@ -172,9 +172,19 @@ of a build being aborted or past its `timeout:`, and anything that is not an
 interruption. A step that is not repeated, or whose two repeats are spent,
 ends the build errored. The build's `error` event states it in one sentence
 (naming the node of every run when the repeats were spent) and carries an
-`interruption` object (`reason`, `pod`, `node`, `command_started`). Nothing
-reruns the build. Repeats are counted by
-`concourse.steps.interruption_repeats` (`interruption.reason`, `step.type`).
+`interruption` object (`reason`, `pod`, `node`, `command_started`). Repeats
+are counted by `concourse.steps.interruption_repeats` (`interruption.reason`,
+`step.type`).
+
+A build that nothing but an interruption ended keeps it
+(`builds.interruption`), and a job's build is then rerun: a new build of the
+same original with the same inputs, created in the transaction that
+completes the lost one, at most twice for one original (ADR-0016). The rerun
+is an ordinary pending rerun and is scheduled as one. Not rerun: a job that
+sets `repeat_on_node_loss: false`, a build with no job, a Run's build, an
+aborted build, a paused or archived pipeline or a paused or removed job, and
+a build that also errored for another reason. Reruns are counted by
+`concourse.builds.interruption_reruns` (`interruption.reason`).
 
 Not detected: a node that stops answering while its pod still reads Running.
 Nothing watches nodes. On the job step runtime the step waits until

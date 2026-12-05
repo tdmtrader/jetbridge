@@ -178,9 +178,9 @@ outcome is asked of the ledger, not inferred.
 - A node that stops answering while its pod still reads Running is not an
   interruption until Kubernetes deletes or fails the pod (phase 1's limit),
   so nothing is repeated until then.
-- Later phases of the same plan build on this. Phase 3 reruns a build whose
-  step could not be repeated or spent its repeats, with the same inputs, and
-  reads the same `repeat_on_node_loss` field. Phase 4 recovers a Run at the
+- Later phases of the same plan build on this. A build whose step could not
+  be repeated or spent its repeats is rerun with the same inputs, under the
+  same `repeat_on_node_loss` field (ADR-0016). Phase 4 recovers a Run at the
   Run level: an interrupted Run is re-admitted by its gate or by a waiting
   `run_pipeline`, and no exact execution is run again. Phase 5 uses the
   preemption notice to start the repeat before the node is gone and to mirror

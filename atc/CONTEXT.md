@@ -98,6 +98,24 @@ _Avoid_: group (a pipeline's job groups and instance groups are other things)
 **One-off build**:
 A build submitted directly by `fly execute`, owned by a team and no job.
 
+**Rerun**:
+A new build of a job made from an earlier one, the original, with the
+original's inputs. It is named after the original (`5.1`, `5.2`), and a
+rerun of a rerun is a rerun of the original. The job shows the newest
+completed rerun of its newest completed original.
+_Avoid_: retry (that is a step's `attempts:`), repeat (a step run again in
+place inside one build)
+
+**Automatic rerun**:
+A **Rerun** made without a person, for a job's build that ended errored with
+an interruption (the loss of a step's pod with its node) as its only cause
+(ADR-0016). It is created in the transaction that ends the lost build,
+exactly once, and at most twice for one original. Never made for a job that
+sets `repeat_on_node_loss: false`, a build with no job, a Run's build, an
+aborted build, or a paused, archived or removed job or pipeline. The lost
+build keeps its interruption; the rerun says `automatic_rerun`.
+_Avoid_: retry, repeat, re-admission (that is a Run's)
+
 **Artifact**:
 The contents of one step's output, handed between steps of a build by name.
 _Avoid_: volume (that is the runtime's storage word)

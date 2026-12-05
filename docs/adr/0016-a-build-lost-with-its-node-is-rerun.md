@@ -1,0 +1,134 @@
+---
+status: accepted
+date: 2026-12-04
+---
+
+# A build lost with its node is rerun
+
+ADR-0015 repeats a step in place when an interruption takes its pod. Some
+interruptions it cannot absorb: the step's two repeats are spent, the repeat
+could not be started (the earlier run could not be shown dead, no node could
+take it), or an input was only on the lost node. The step then ends errored
+with the interruption as its typed cause, the build ends `errored`, and on a
+cluster of preemptible nodes someone reruns it by hand.
+
+## Decision
+
+A job's build whose only terminal cause is an interruption is rerun
+automatically: a new build of the same original, with the inputs the
+original had, made exactly as a rerun a person asks for.
+
+- **What counts as ended by an interruption.** The error the build's plan
+  ended with, read as a tree of causes (`exec.EndedByInterruption`): every
+  cause must be an interruption. An `in_parallel` whose errored steps were
+  all lost qualifies. One lost step beside a step, or an `ensure` or
+  `on_error` hook, that errored for a reason of its own does not: the rerun
+  would end on that reason, and it is what the reader of the build has to
+  see. A step that *failed* is not an error and decides nothing: the rerun
+  meets the failure again and ends `failed`, which is the truer status. With
+  `attempts:`, the last attempt's error is the build's.
+- **The cause is on the build.** `builds.interruption` (jsonb: `reason`,
+  `pod`, `node`, `command_started`) is written with the build's terminal
+  status, only for a build ended by an interruption, whether or not it is
+  rerun. `db.Build.Interruption()` reads it and the build's API JSON carries
+  it as `interruption`. Nothing about the rerun is held in a web's memory.
+- **Where the rerun is made, and that it is made once.** In
+  `db.Build.FinishInterrupted`, inside the transaction that completes the
+  build (`build.finish`). A restart cannot fall between "the build ended" and
+  "its rerun exists": both commit or neither does, and a build left `started`
+  is picked up by the next web's tracker, whose step finds the lost pod
+  again. The transaction takes the build's row before it decides. A second
+  finish of the same build (a second web, a repeated call) waits for the
+  row, finds the build completed, and records and reruns nothing; a web
+  holding a stale copy of the build then fails on the build's event
+  sequence and its whole finish rolls back. Behind both, the rerun names the
+  build it was made for in `builds.interrupted_build_id`, which has a unique
+  index: no two reruns can name one interrupted build.
+- **The budget.** Two automatic reruns of one original build
+  (`db.InterruptionReruns`), counted as the reruns of that original with
+  `interrupted_build_id` set. A rerun of a rerun is a rerun of the original,
+  so the chain `5`, `5.1`, `5.2` is the whole of it: with the step's own two
+  repeats, a step's command can run nine times, and more under `attempts:`.
+  A rerun a person makes counts against nothing and resets nothing; if it is
+  lost in turn it is rerun like any build, from the same budget of its
+  original.
+- **It is scheduled like any rerun.** The rerun is a pending build made by
+  the function that makes a person's rerun (`createRerunBuild`). It takes the
+  original's inputs when it is scheduled (`AdoptRerunInputsAndPipes`), sorts
+  beside its original among the job's pending builds, and waits for
+  `serial`, `serial_groups` and `max_in_flight` as they do. Nothing starts
+  it early. Its plan is built from the job's config at that time, as a
+  person's rerun's is.
+- **What is never rerun automatically.**
+  - A build of a job that says `repeat_on_node_loss: false`. One field
+    governs both the step's repeat and the build's rerun (owner ruling 1).
+    Read from the job's config when the build ends.
+  - A build with no job: a one-off build has nothing to pin and nobody to
+    rerun it for; a check runs again on its interval.
+  - A Run's build (`builds.pipeline_run_id`, or a job of a Run's payload
+    pipeline). A Run recovers as a Run (ADR-0006, owner ruling 3); that is a
+    later phase. The build still records its interruption, for that phase to
+    read.
+  - A build its user aborted (`builds.aborted`), even when the step's error
+    was the interruption and not the cancelled context.
+  - A build whose job is paused or no longer in the pipeline, or whose
+    pipeline is paused or archived, when the build ends. Nothing reruns it
+    later either: unpausing starts no rerun. A person who wants it reruns
+    it.
+  - A build that also errored for another reason (above).
+- **What the build shows.** The original stays in history as `errored`. Its
+  step's error says what was lost, as before. One more `error` event, at the
+  build's own origin and written before its status event, says what was
+  done: `this build was lost with node <node> (<reason>); rerun 5.1 was
+  started automatically with the same inputs (automatic rerun 1 of 2)`, or
+  `...; it is not rerun automatically: <why>`. When the budget is spent the
+  last rerun's line names each run of the chain and the node it was lost
+  with. A Run's build, an aborted build and a build with no job get no such
+  line. The rerun's JSON says `automatic_rerun: true`.
+  `concourse.builds.interruption_reruns` counts reruns by
+  `interruption.reason`.
+
+## The job's colour follows the rerun
+
+Verified, and pinned by a spec (`atc/db/build_interruption_test.go`, "leaves
+the job showing the original until the rerun ends, then the rerun").
+
+The dashboard, `fly jobs` and the job page read a job's finished build from
+`jobs.latest_completed_build_id` and its next build from
+`jobs.next_build_id` (`atc/db/job_factory.go`, the joins on `builds l` and
+`builds n`; `job.FinishedAndNextBuild`). Both are rewritten whenever a build
+of the job finishes (`build.finish`):
+
+- `updateLatestCompletedBuildForJob` takes the newest completed build that
+  is not a rerun, and then the newest completed rerun of *that* build if it
+  has one. So once `5.1` ends, the job's finished build is `5.1`, not `5`.
+- `updateNextBuildForJob` takes the oldest pending or started build that is
+  not a rerun or is a rerun of that same newest completed original. So while
+  `5.1` waits or runs, the job shows `5` (errored) as finished with `5.1` as
+  its running next build, and turns to `5.1`'s status when it ends.
+
+Two things follow from the same rule and were left as they are, because they
+are how a person's rerun behaves too. If a newer build of the job (`6`) has
+already completed, the colour is `6`'s and the rerun of `5` does not change
+it. And `fly builds` lists builds by id, so the errored original stays in
+the list below its rerun.
+
+## Consequences
+
+- Migration 1789793172 adds two nullable columns and a partial unique index
+  to `builds`. It rewrites nothing; an older web neither reads nor writes
+  the columns, so the web may roll. It is forward-only like its neighbours.
+- A build with a put is rerun, and the put runs again. The owner ruled that
+  the default; `repeat_on_node_loss: false` is the way out.
+- A rerun is a new build with the same inputs, not a continuation: steps
+  that had finished run again.
+- The web UI is unchanged. It shows the new line as the build's error, and
+  shows neither `interruption` nor `automatic_rerun` as fields of their own.
+  `fly builds` shows them only with `--json`.
+- An `error` event at the build's own origin replaces the step's error text
+  in the web UI when the build's plan is that one step; the line therefore
+  repeats what the build was lost with.
+- A node that stops answering while its pod still reads Running is still not
+  an interruption (ADR-0015); nothing here is reached until Kubernetes
+  deletes or fails the pod.
+- The landing queue is untouched: its gates are Runs.

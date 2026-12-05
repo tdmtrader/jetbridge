@@ -238,8 +238,10 @@ error, with the reason, the pod, the node and whether the command had
 started. It is never the command's own exit: a 143 or 137 left by the signal
 that killed the command, beside a sign the pod was being taken, is the
 interruption's. An interrupted step is given a **Repeat**; one that is not, or
-whose repeats are spent, ends its build errored and the build's error event
-records the interruption. An exact execution lost this way has an unresolved
+whose repeats are spent, ends its build errored, and the build's error event
+and the build itself record the interruption. A job's build ended by nothing
+else is then given an automatic rerun (ADR-0016; **Automatic rerun** in the
+ATC glossary). An exact execution lost this way has an unresolved
 outcome instead. Not an abort, whose log line reads "interrupted", and not a
 Run interrupting an exact execution's command.
 _Avoid_: retryable error (an interruption says what happened; whether the step
