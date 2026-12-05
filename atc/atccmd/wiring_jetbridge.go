@@ -224,6 +224,9 @@ func (cmd *RunCommand) assembleJetbridgeConfig() (jetbridge.Config, error) {
 	k8sCfg.StepPrivilege = cmd.Kubernetes.StepPrivilege
 	k8sCfg.LauncherImage = cmd.Kubernetes.LauncherImage
 	k8sCfg.StepEnvelopeURL = cmd.Kubernetes.StepEnvelopeURL
+	if k8sCfg.StepChannelCA, err = cmd.stepChannelTrustAnchor(); err != nil {
+		return jetbridge.Config{}, err
+	}
 	k8sCfg.ArtifactDaemonPort = cmd.Kubernetes.ArtifactDaemonPort
 	k8sCfg.ArtifactDaemonHostPath = cmd.Kubernetes.ArtifactDaemonHostPath
 	k8sCfg.ArtifactDaemonResolveCapabilityKey = key

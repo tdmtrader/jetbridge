@@ -26,6 +26,7 @@ import (
 	"github.com/concourse/concourse/atc/runinput"
 	"github.com/concourse/concourse/atc/runs"
 	"github.com/concourse/concourse/atc/worker/jetbridge"
+	"github.com/concourse/concourse/atc/worker/jetbridge/stepchannel"
 	"github.com/concourse/concourse/hangar"
 	"github.com/concourse/concourse/hangar/output"
 	"github.com/concourse/concourse/skymarshal/skycmd"
@@ -78,6 +79,15 @@ type RunCommand struct {
 	// RunCredentialReadyPath; nil when this web delivers no credential by
 	// pull.
 	runCredentialHTTPHandler *jetbridge.RunCredentialHandler
+	// stepChannel is this web's step channel authority, derived once from the
+	// session signing key. Only stepChannelAuthority() reads or derives it.
+	stepChannelOnce sync.Once
+	stepChannel     *stepchannel.Authority
+	stepChannelErr  error
+	// SessionSigningKeyGenerated says the session signing key was made at
+	// startup because none was given, which only `concourse web` does. It is
+	// no flag: the command that generates the key sets it.
+	SessionSigningKeyGenerated bool `no-flag:"true"`
 	// k8sRuntime is the runtime configuration and clientset every JetBridge
 	// consumer shares. Only jetbridgeConfig() reads or assembles it.
 	k8sRuntimeOnce sync.Once
@@ -160,7 +170,8 @@ type RunCommand struct {
 		LauncherImage                      string        `long:"kubernetes-launcher-image" description:"Image the launcher init container copies jb-launcher from under --kubernetes-step-runtime=job. Empty means the image this web's own pod runs, read from the pod named by --kubernetes-web-pod-name, so the launcher is always the web's own build."`
 		WebPodName                         string        `long:"kubernetes-web-pod-name"      description:"This web's own pod, so the job step runtime can read the image it runs and copy the launcher from the same build. The chart sets it from the downward API."`
 		WebPodNamespace                    string        `long:"kubernetes-web-pod-namespace" description:"The namespace of --kubernetes-web-pod-name. Empty means --kubernetes-namespace."`
-		StepEnvelopeURL                    string        `long:"kubernetes-step-envelope-url" description:"URL a step pod's launcher fetches its step envelope from under --kubernetes-step-runtime=job, presenting its pod-bound projected ServiceAccount token: the web's in-cluster Service, e.g. http://concourse-web.cicd.svc:8080/runtime/v1/step-envelope. Required with job."`
+		StepEnvelopeURL                    string        `long:"kubernetes-step-envelope-url" description:"URL a step pod's launcher fetches its step envelope from under --kubernetes-step-runtime=job, presenting its pod-bound projected ServiceAccount token: the web's in-cluster Service. With an https URL the pod verifies the web against a trust anchor derived from --session-signing-key, which must then be given, and the URL names the Service of --kubernetes-step-channel-bind-port, e.g. https://concourse-web-step.cicd.svc:8444/runtime/v1/step-envelope. Required with job."`
+		StepChannelBindPort                uint16        `long:"kubernetes-step-channel-bind-port" default:"8444" description:"Port of the web's step channel listener under --kubernetes-step-runtime=job: TLS 1.3, serving only the routes a step pod calls, under a certificate for the host of --kubernetes-step-envelope-url. Nothing listens there under exec."`
 		ArtifactDaemonPort                 int           `long:"kubernetes-artifact-daemon-port"      default:"7780" description:"HTTP port for the DaemonSet artifact server (hostPort)."`
 		ArtifactDaemonHostPath             string        `long:"kubernetes-artifact-daemon-host-path" description:"Host path for artifact storage on each node. When set, build pods require concourse.dev/artifact-cache=ready node label."`
 		ArtifactDaemonResolveCapabilityKey string        `long:"kubernetes-artifact-daemon-resolve-capability-key" description:"Path to the raw 32-byte key every artifact resolve capability is signed with. Required with --kubernetes-namespace; the artifact daemon must be started with the same key."`
@@ -553,6 +564,9 @@ func (cmd *RunCommand) validateK8sRuntime() error {
 		// web and then fail every task of a Run.
 		if _, err := (jetbridge.Config{StepEnvelopeURL: cmd.Kubernetes.StepEnvelopeURL}).RunCredentialURL(); err != nil {
 			return fmt.Errorf("--kubernetes-step-envelope-url: %w", err)
+		}
+		if err := cmd.validateStepChannel(); err != nil {
+			return err
 		}
 	}
 	if cmd.Kubernetes.ArtifactDaemonResolveCapabilityKey == "" {
