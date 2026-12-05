@@ -271,6 +271,26 @@ func (delegate *buildStepDelegate) SelectedWorker(logger lager.Logger, worker st
 // step's logs, since a failure can echo a value the step interpolated, so it
 // is redacted on the same terms.
 func (delegate *buildStepDelegate) Errored(logger lager.Logger, message string) {
+	delegate.saveErrorEvent(logger, message, nil)
+}
+
+// Interrupted saves the error event of a step whose pod was lost with its
+// node. The event records what was lost beside the message.
+func (delegate *buildStepDelegate) Interrupted(logger lager.Logger, interruption runtime.Interruption, message string) {
+	delegate.saveErrorEvent(logger, message, interruptionEvent(interruption))
+}
+
+// interruptionEvent is an interruption as an error event records it.
+func interruptionEvent(interruption runtime.Interruption) *event.Interruption {
+	return &event.Interruption{
+		Reason:         string(interruption.Reason),
+		Pod:            interruption.Pod,
+		Node:           interruption.Node,
+		CommandStarted: interruption.CommandStarted,
+	}
+}
+
+func (delegate *buildStepDelegate) saveErrorEvent(logger lager.Logger, message string, interruption *event.Interruption) {
 	if !delegate.disableRedactSecrets {
 		message = delegate.buildOutputFilter(message)
 	}
@@ -280,7 +300,8 @@ func (delegate *buildStepDelegate) Errored(logger lager.Logger, message string) 
 		Origin: event.Origin{
 			ID: event.OriginID(delegate.planID),
 		},
-		Time: delegate.clock.Now().Unix(),
+		Time:         delegate.clock.Now().Unix(),
+		Interruption: interruption,
 	})
 	if err != nil {
 		logger.Error("failed-to-save-error-event", err)

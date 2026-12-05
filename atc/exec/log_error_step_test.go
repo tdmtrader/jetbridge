@@ -10,7 +10,9 @@ import (
 	"github.com/concourse/concourse/atc"
 	"github.com/concourse/concourse/atc/db"
 	"github.com/concourse/concourse/atc/engine"
+	"github.com/concourse/concourse/atc/event"
 	. "github.com/concourse/concourse/atc/exec"
+	"github.com/concourse/concourse/atc/runtime"
 	"github.com/concourse/concourse/vars"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -162,6 +164,59 @@ var _ = Describe("LogErrorStep", func() {
 
 			It("logs 'interrupted'", func() {
 				Expect(execBuildErrorMessages(fixture, build)).To(Equal([]string{"interrupted"}))
+			})
+		})
+
+		// A step whose pod was lost with its node errors the build as any
+		// other error does. The build says so in one plain sentence, the
+		// error event carries what was lost, and the typed cause is still on
+		// the error the engine receives.
+		Context("when the inner step's pod was lost", func() {
+			lost := runtime.Interruption{Reason: runtime.InterruptionPreempted, Pod: "task-abc", Node: "spot-1", CommandStarted: true}
+			interrupted := fmt.Errorf("exec in pod: %w", runtime.NewInterruptionError(lost, errors.New("pod task-abc is being deleted")))
+
+			BeforeEach(func() {
+				fakeStep.RunReturns(false, interrupted)
+			})
+
+			It("propagates the error with its typed cause", func() {
+				Expect(runErr).To(Equal(interrupted))
+				got, ok := runtime.InterruptionOf(runErr)
+				Expect(ok).To(BeTrue())
+				Expect(got).To(Equal(lost))
+			})
+
+			It("states the interruption plainly, without the transport's wrapping", func() {
+				Expect(execBuildErrorMessages(fixture, build)).To(Equal([]string{
+					"the step's pod task-abc was lost: it was preempted on node spot-1; its command had started (pod task-abc is being deleted)",
+				}))
+			})
+
+			It("records the interruption on the error event", func() {
+				var recorded []*event.Interruption
+				for _, e := range execBuildEvents(fixture, build) {
+					if errored, ok := e.(event.Error); ok {
+						recorded = append(recorded, errored.Interruption)
+					}
+				}
+				Expect(recorded).To(Equal([]*event.Interruption{{
+					Reason: "preempted", Pod: "task-abc", Node: "spot-1", CommandStarted: true,
+				}}))
+			})
+
+			Context("when the step was aborted as well", func() {
+				BeforeEach(func() {
+					cancel()
+				})
+
+				It("logs 'interrupted', the abort's word, and records no pod loss", func() {
+					Expect(execBuildErrorMessages(fixture, build)).To(Equal([]string{"interrupted"}))
+					for _, e := range execBuildEvents(fixture, build) {
+						if errored, ok := e.(event.Error); ok {
+							Expect(errored.Interruption).To(BeNil())
+						}
+					}
+				})
 			})
 		})
 

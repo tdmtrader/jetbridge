@@ -15,6 +15,7 @@ import (
 	"github.com/concourse/concourse/atc/event"
 	"github.com/concourse/concourse/atc/exec"
 	"github.com/concourse/concourse/atc/metric"
+	"github.com/concourse/concourse/atc/runtime"
 	"github.com/concourse/concourse/atc/util"
 	"github.com/concourse/concourse/tracing"
 )
@@ -287,6 +288,10 @@ func (b *engineBuild) abortRequested(logger lager.Logger) bool {
 // only in a child scope (a load_var inside an across step), which a step's
 // own delegate, holding that scope, redacts instead.
 func (b *engineBuild) buildStepErrored(logger lager.Logger, message string) {
+	b.saveErrorEvent(logger, message, nil)
+}
+
+func (b *engineBuild) saveErrorEvent(logger lager.Logger, message string, interruption *event.Interruption) {
 	if b.state != nil && !atc.DisableRedactSecrets {
 		message = redactCreds(b.state, message)
 	}
@@ -296,7 +301,8 @@ func (b *engineBuild) buildStepErrored(logger lager.Logger, message string) {
 		Origin: event.Origin{
 			ID: event.OriginID(b.build.PrivatePlan().ID),
 		},
-		Time: time.Now().Unix(),
+		Time:         time.Now().Unix(),
+		Interruption: interruption,
 	})
 	if err != nil {
 		logger.Error("failed-to-save-error-event", err)
@@ -319,9 +325,20 @@ func (b *engineBuild) finish(logger lager.Logger, err error, succeeded bool, fro
 		// Surface the error in the build output. Without this, an errored
 		// build (a check build especially) shows no reason in the UI — the
 		// message would otherwise only exist in the web process log.
+		//
+		// An error whose typed cause is the loss of the step's pod with its
+		// node (runtime.InterruptionError) says so in the interruption's own
+		// words, and the event records what was lost. The build is errored
+		// like any other: nothing is run again here.
 		message := err.Error()
+		var lost *event.Interruption
+		var interruption runtime.InterruptionError
+		if errors.As(err, &interruption) {
+			message = interruption.Error()
+			lost = interruptionEvent(interruption.Interruption())
+		}
 		if !fromRunningStep || b.build.Name() == db.CheckBuildName {
-			b.buildStepErrored(logger, message)
+			b.saveErrorEvent(logger, message, lost)
 		}
 
 		b.saveStatus(logger, atc.StatusErrored)

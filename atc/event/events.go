@@ -10,6 +10,19 @@ type Error struct {
 	Message string `json:"message"`
 	Origin  Origin `json:"origin"`
 	Time    int64  `json:"time"`
+	// Interruption is set when the step errored because its pod was lost
+	// with its node, and says what was lost.
+	Interruption *Interruption `json:"interruption,omitempty"`
+}
+
+// Interruption is the loss of a step's pod, as an error event records it.
+type Interruption struct {
+	// Reason is pod_deleted, evicted, node_lost or preempted.
+	Reason string `json:"reason"`
+	Pod    string `json:"pod,omitempty"`
+	Node   string `json:"node,omitempty"`
+	// CommandStarted is false only when nothing of the step's command ran.
+	CommandStarted bool `json:"command_started"`
 }
 
 func (Error) EventType() atc.EventType  { return EventTypeError }
