@@ -259,8 +259,10 @@ func TestAStepJobsLostRunIsShownDeadWhenTheStepIsNotRunAgain(t *testing.T) {
 		abort()
 		started := time.Now()
 		err := runtime.ConfirmLostRunDead(aborted, lost)
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("ConfirmLostRunDead = %v, want the abort", err)
+		// The run was not shown dead, and the error does not carry the
+		// cancellation: what drops a cancelled step's error must keep it.
+		if !errors.Is(err, runtime.ErrEarlierRunMayBeAlive) || errors.Is(err, context.Canceled) {
+			t.Fatalf("ConfirmLostRunDead = %v, want a run that may be alive, without the cancellation in its chain", err)
 		}
 		if waited := time.Since(started); waited >= interruptedRunGrace {
 			t.Errorf("an aborted build waited %s", waited)
