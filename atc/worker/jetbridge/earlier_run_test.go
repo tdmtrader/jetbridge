@@ -94,14 +94,52 @@ func TestARestartedWebMakesNoStepJobBesideAPodOfAnEarlierRunThatIsStillTerminati
 	ctx := context.Background()
 	clientset := fake.NewSimpleClientset()
 	podsMade := 0
+	// The first Job's pod runs on a node that stops answering: deleted with
+	// its Job, it stays there, terminating.
 	jobControllerDouble(clientset, func(job *batchv1.Job) *corev1.Pod {
 		podsMade++
+		if job.UID == types.UID("uid-"+job.Name) {
+			pod := runningJobPod("lost-pod", "node-1")
+			pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodInitialized, Status: corev1.ConditionTrue}}
+			return pod
+		}
 		return terminatedJobPod(job.Name+"-beside", 0)
-	})
-	container := resumedJobContainer(t, clientset, db.ContainerTypeTask, runtime.ContainerSpec{Dir: "/tmp/build/task"})
-	if _, err := clientset.CoreV1().Pods("test-ns").Create(ctx, orphanedJobPod(container, "lost-pod"), metav1.CreateOptions{}); err != nil {
-		t.Fatal(err)
+	}, podsLeftTerminating())
+
+	// The web before this one runs the step, and its Wait is interrupted as
+	// the web goes down: the Job is deleted on the way out.
+	before := jobRuntimeContainer(t, clientset, db.ContainerTypeTask, runtime.ContainerSpec{Dir: "/tmp/build/task"})
+	first, err := before.Run(ctx, taskCommand, quietIO())
+	if err != nil {
+		t.Fatalf("the first run: %v", err)
 	}
+	goingDown, stop := context.WithCancel(ctx)
+	waited := make(chan error, 1)
+	go func() {
+		_, err := first.Wait(goingDown)
+		waited <- err
+	}()
+	time.Sleep(50 * time.Millisecond)
+	stop()
+	select {
+	case err := <-waited:
+		if err == nil {
+			t.Fatal("the interrupted Wait returned no error")
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("the interrupted Wait did not return")
+	}
+	if jobs := stepJobs(t, clientset); len(jobs) != 0 {
+		t.Fatalf("the interrupted Wait left Job %q, want it deleted", jobs[0].Name)
+	}
+	left, err := clientset.CoreV1().Pods("test-ns").Get(ctx, "lost-pod", metav1.GetOptions{})
+	if err != nil || left.DeletionTimestamp == nil {
+		t.Fatalf("the first run's pod = (%v, %v), want it there and being deleted", left, err)
+	}
+	podsMade = 0
+
+	// The web that restarted finds the step's container already made.
+	container := resumedJobContainer(t, clientset, db.ContainerTypeTask, runtime.ContainerSpec{Dir: "/tmp/build/task"})
 
 	started := time.Now()
 	process, err := runtime.AttachOrRun(ctx, container, taskCommand, quietIO())
