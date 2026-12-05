@@ -192,6 +192,69 @@ var _ = Describe("Retry Step", func() {
 			})
 		})
 
+		// A put or a get that times out says so and fails with no error: the
+		// timeout is swallowed where it is logged. One that timed out while
+		// its runtime was still reading the pod of an earlier run asked
+		// about no pod either.
+		Context("when attempt 1 times out, failing with no error, before its runtime looked for its earlier run", func() {
+			var lostRuns *LostRuns
+
+			wrapped := func(answers bool) {
+				inner := new(scriptedStep)
+				inner.RunStub = func(ctx context.Context, _ RunState) (bool, error) {
+					if answers {
+						runtime.EarlierRunsAnswered(ctx)
+					}
+					return false, nil
+				}
+				step := RepeatInterrupted(inner, "put", nil)
+				attempt1.RunStub = func(ctx context.Context, state RunState) (bool, error) { return step.Run(ctx, state) }
+				attempt2.RunReturns(true, nil)
+			}
+
+			Context("in a build that was run before", func() {
+				BeforeEach(func() {
+					ctx, lostRuns = WithLostRuns(ctx)
+					lostRuns.BuildWasRunBefore()
+					wrapped(false)
+				})
+
+				It("makes no further attempt, fails, and the build is told", func() {
+					Expect(stepErr).NotTo(HaveOccurred())
+					Expect(stepOk).To(BeFalse())
+					Expect(attempt2.RunCallCount()).To(Equal(0))
+					Expect(lostRuns.EarlierRunNotAsked()).To(BeTrue())
+				})
+			})
+
+			Context("in a build that was run before, when its runtime had answered", func() {
+				BeforeEach(func() {
+					ctx, lostRuns = WithLostRuns(ctx)
+					lostRuns.BuildWasRunBefore()
+					wrapped(true)
+				})
+
+				It("goes on to the next attempt", func() {
+					Expect(stepOk).To(BeTrue())
+					Expect(attempt2.RunCallCount()).To(Equal(1))
+					Expect(lostRuns.EarlierRunNotAsked()).To(BeFalse())
+				})
+			})
+
+			Context("in a build nothing ran before", func() {
+				BeforeEach(func() {
+					ctx, lostRuns = WithLostRuns(ctx)
+					wrapped(false)
+				})
+
+				It("goes on to the next attempt", func() {
+					Expect(stepOk).To(BeTrue())
+					Expect(attempt2.RunCallCount()).To(Equal(1))
+					Expect(lostRuns.EarlierRunNotAsked()).To(BeFalse())
+				})
+			})
+		})
+
 		Context("when attempt 1's repeat fails before the runtime, its lost run never shown dead", func() {
 			early := errors.New("reading the task's config: input/output error")
 
