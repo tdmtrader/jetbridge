@@ -26,6 +26,8 @@ type bodyAdmitter struct {
 	inputName string
 	uploaded  string
 	handoffs  int
+	// refusal, when set, is what a handoff is refused with.
+	refusal error
 }
 
 func (a *bodyAdmitter) UploadInput(_ context.Context, _ runs.TemplateRef, _ runs.Principal, name string, body io.Reader) (atc.RunInputSource, error) {
@@ -37,6 +39,9 @@ func (a *bodyAdmitter) UploadInput(_ context.Context, _ runs.TemplateRef, _ runs
 
 func (a *bodyAdmitter) HandoffCredentials(_ context.Context, _ runs.TemplateRef, _ runs.Principal, number int, result string, body io.ReadCloser) (atc.RunCredentialSession, error) {
 	a.handoffs++
+	if a.refusal != nil {
+		return atc.RunCredentialSession{RunID: 1, Result: result, Status: "available"}, a.refusal
+	}
 	_, _ = io.Copy(io.Discard, body)
 	return atc.RunCredentialSession{RunID: 1, Result: result, Status: "ready"}, nil
 }
@@ -152,6 +157,38 @@ func TestCredentialHandoffRequiresJSON(t *testing.T) {
 			}
 			if admitter.handoffs != wantHandoffs {
 				t.Errorf("handoffs = %d, want %d: a refused media type must not reach the admitter", admitter.handoffs, wantHandoffs)
+			}
+		})
+	}
+}
+
+// A handoff's status says whether the Run's one-use claim was spent: 409 is
+// a refusal that claimed nothing, which the owner may make again, and 503 is
+// a delivery that was claimed and not acknowledged, which nobody may. Neither
+// carries a body.
+func TestCredentialHandoffStatusSaysWhetherTheClaimWasSpent(t *testing.T) {
+	for name, tc := range map[string]struct {
+		refusal error
+		want    int
+	}{
+		"a producer that is not ready": {runs.ErrCredentialNotReady, http.StatusConflict},
+		"a delivery not acknowledged":  {runs.ErrCredentialDelivery, http.StatusServiceUnavailable},
+	} {
+		t.Run(name, func(t *testing.T) {
+			server := NewServer(lagertest.NewTestLogger("test"), nil, "")
+			server.SetServices(Services{Admitter: &bodyAdmitter{refusal: tc.refusal}, HangarOutput: true})
+			request := httptest.NewRequest(http.MethodPost,
+				"/api/v2/teams/t/pipelines/review/runs/1/credentials/findings?:team_name=t&:pipeline_name=review&:number=1&:result_name=findings",
+				strings.NewReader(`{"tokens":{"refresh_token":"synthetic"}}`))
+			request.Header.Set("Content-Type", "application/json")
+
+			response := serveSensitive(t, atc.HandoffPipelineRunCredentials, server.HandoffPipelineRunCredentials(template{}), request)
+
+			if response.StatusCode != tc.want {
+				t.Fatalf("status = %d, want %d", response.StatusCode, tc.want)
+			}
+			if body, _ := io.ReadAll(response.Body); len(body) != 0 {
+				t.Errorf("the refusal carries a body: %q", body)
 			}
 		})
 	}
