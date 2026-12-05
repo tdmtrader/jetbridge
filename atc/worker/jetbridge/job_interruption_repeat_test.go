@@ -498,6 +498,46 @@ func TestARepeatThatCannotBePreparedSaysItWasNotStarted(t *testing.T) {
 	}
 }
 
+// A repeat's pod that no node will take ends as a repeat that was not
+// started, not as a plain scheduling timeout: the step's cause is still the
+// interruption.
+func TestARepeatWhosePodIsNeverScheduledSaysItWasNotStarted(t *testing.T) {
+	wait := func(repeat *runtime.Repeat) error {
+		clientset := fake.NewSimpleClientset()
+		jobControllerDouble(clientset, func(job *batchv1.Job) *corev1.Pod {
+			pod := terminatedJobPod(job.Name+"-pending", 0)
+			pod.Spec.NodeName = ""
+			pod.Status = corev1.PodStatus{Phase: corev1.PodPending, Conditions: []corev1.PodCondition{{
+				Type: corev1.PodScheduled, Status: corev1.ConditionFalse, Reason: "Unschedulable",
+				Message: "0/1 nodes are available: 1 node(s) didn't match Pod's node affinity/selector",
+			}}}
+			return pod
+		})
+		container := jobRuntimeContainer(t, clientset, db.ContainerTypeTask, runtime.ContainerSpec{Dir: "/tmp/build/task", Repeat: repeat})
+		container.config.PodStartupTimeout = 200 * time.Millisecond
+		container.config.PodSchedulingTimeout = 200 * time.Millisecond
+		if err := container.prepareRepeat(context.Background()); err != nil {
+			t.Fatalf("prepareRepeat: %v", err)
+		}
+		process, err := container.Run(context.Background(), runtime.ProcessSpec{Path: "true"},
+			runtime.ProcessIO{Stdout: &bytes.Buffer{}, Stderr: &bytes.Buffer{}})
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		_, err = process.Wait(context.Background())
+		if err == nil || !strings.Contains(err.Error(), "pod scheduling timeout") {
+			t.Fatalf("Wait = %v, want a scheduling timeout", err)
+		}
+		return err
+	}
+	if err := wait(repeatOf(1, "node-1")); !errors.Is(err, runtime.ErrRepeatNotStarted) || !strings.Contains(err.Error(), "node-1") {
+		t.Errorf("a repeat never scheduled = %v, want runtime.ErrRepeatNotStarted naming the node it is kept off", err)
+	}
+	if err := wait(nil); errors.Is(err, runtime.ErrRepeatNotStarted) {
+		t.Errorf("a first run never scheduled = %v, which claims to be a repeat", err)
+	}
+}
+
 // The repeat's pod is on another node, where its fetch init asks for the
 // step's inputs. An input whose only copy was on the lost node is not there
 // to fetch. The repeat ends saying so, in a way the engine can tell from any
@@ -559,34 +599,111 @@ func repeatBackend(t *testing.T, transport http.RoundTripper, daemons map[string
 	return &DaemonSetBackend{daemonClient: client, wire: client.wire, nodeIPResolver: fakeNodeIPResolver()}
 }
 
-// The repeat's pod is required to keep off the lost nodes when there is
-// another node to run on. A step pod runs only on a node with a ready
-// artifact daemon, so when every ready daemon is on a lost node -- a cluster
-// of one node that came back -- there is nowhere else, and the requirement
-// would leave the repeat unschedulable.
-func TestARepeatKeepsOffTheLostNodesWhenAnotherNodeExists(t *testing.T) {
+// The repeat's pod is required to keep off the lost nodes when another node
+// can take it. A node can take it when it exists, is Ready and schedulable,
+// carries the required step node label if one is configured, and has a ready
+// artifact daemon. When only a lost node can -- a cluster of one node that
+// came back -- the repeat is let back onto it. When no node can, the repeat
+// ends at once instead of waiting out the scheduling timeout.
+func TestWhereARepeatMayRun(t *testing.T) {
 	ctx := context.Background()
-	keptOff := func(backend StorageBackend) []string {
-		container := jobRuntimeContainer(t, fake.NewSimpleClientset(), db.ContainerTypeCheck, runtime.ContainerSpec{Repeat: repeatOf(1, "node-1")})
-		container.storageBackend = backend
-		if err := container.prepareRepeat(ctx); err != nil {
-			t.Fatalf("prepareRepeat: %v", err)
-		}
-		return container.excludedNodes
-	}
 	unreachable := routingTransport{routes: map[string]string{}}
+	type cluster struct {
+		nodes    []k8sruntime.Object
+		daemons  map[string]string
+		required *StepNodeLabel
+		noDaemon bool
+	}
+	keptOff := func(c cluster) ([]string, error) {
+		container := jobRuntimeContainer(t, fake.NewSimpleClientset(c.nodes...), db.ContainerTypeCheck, runtime.ContainerSpec{Repeat: repeatOf(1, "node-1")})
+		container.config.RequiredStepNode = c.required
+		if !c.noDaemon {
+			container.storageBackend = repeatBackend(t, unreachable, c.daemons)
+		}
+		err := container.prepareRepeat(ctx)
+		return container.excludedNodes, err
+	}
+	both := map[string]string{"node-1": "10.0.0.1", "node-2": "10.0.0.2"}
+	pool := map[string]string{"pool": "steps"}
 
-	if got := keptOff(repeatBackend(t, unreachable, map[string]string{"node-1": "10.0.0.1", "node-2": "10.0.0.2"})); len(got) != 1 || got[0] != "node-1" {
-		t.Errorf("with a daemon on another node the repeat is kept off %v, want [node-1]", got)
-	}
-	if got := keptOff(repeatBackend(t, unreachable, map[string]string{"node-1": "10.0.0.1"})); got != nil {
-		t.Errorf("with the only daemon on the lost node the repeat is kept off %v, want no node: there is nowhere else", got)
-	}
-	if got := keptOff(repeatBackend(t, unreachable, nil)); len(got) != 1 {
-		t.Errorf("with no ready daemon at all the repeat is kept off %v, want [node-1]: nothing says there is nowhere else", got)
-	}
-	if got := keptOff(nil); len(got) != 1 {
-		t.Errorf("with no daemon to ask the repeat is kept off %v, want [node-1]", got)
+	for name, test := range map[string]struct {
+		cluster cluster
+		want    []string
+		refused string
+	}{
+		"another node with a daemon": {
+			cluster: cluster{nodes: []k8sruntime.Object{readyNode("node-1", nil), readyNode("node-2", nil)}, daemons: both},
+			want:    []string{"node-1"},
+		},
+		"the lost node is gone and another node remains": {
+			cluster: cluster{nodes: []k8sruntime.Object{readyNode("node-2", nil)}, daemons: map[string]string{"node-2": "10.0.0.2"}},
+			want:    []string{"node-1"},
+		},
+		"only the lost node, back and ready": {
+			cluster: cluster{nodes: []k8sruntime.Object{readyNode("node-1", nil)}, daemons: map[string]string{"node-1": "10.0.0.1"}},
+			want:    nil,
+		},
+		"another node, but only the lost one carries the required step node label": {
+			cluster: cluster{
+				nodes:   []k8sruntime.Object{readyNode("node-1", pool), readyNode("node-2", nil)},
+				daemons: both, required: &StepNodeLabel{Key: "pool", Value: "steps"},
+			},
+			want: nil,
+		},
+		"another node that carries the required step node label": {
+			cluster: cluster{
+				nodes:   []k8sruntime.Object{readyNode("node-1", pool), readyNode("node-2", pool)},
+				daemons: both, required: &StepNodeLabel{Key: "pool", Value: "steps"},
+			},
+			want: []string{"node-1"},
+		},
+		"the lost node is gone and no other node carries the required step node label": {
+			cluster: cluster{
+				nodes:   []k8sruntime.Object{readyNode("node-2", nil)},
+				daemons: map[string]string{"node-2": "10.0.0.2"}, required: &StepNodeLabel{Key: "pool", Value: "steps"},
+			},
+			refused: "pool=steps",
+		},
+		"the lost node is gone and the other node has no ready daemon": {
+			cluster: cluster{nodes: []k8sruntime.Object{readyNode("node-2", nil)}, daemons: map[string]string{"node-3": "10.0.0.3"}},
+			refused: "no node",
+		},
+		"the other node is cordoned and the lost node is gone": {
+			cluster: cluster{nodes: []k8sruntime.Object{func() *corev1.Node {
+				node := readyNode("node-2", nil)
+				node.Spec.Unschedulable = true
+				return node
+			}()}, daemons: map[string]string{"node-2": "10.0.0.2"}},
+			refused: "no node",
+		},
+		"nothing says which nodes there are": {
+			cluster: cluster{noDaemon: true},
+			want:    []string{"node-1"},
+		},
+		"no ready daemon is known": {
+			cluster: cluster{nodes: []k8sruntime.Object{readyNode("node-1", nil), readyNode("node-2", nil)}},
+			want:    []string{"node-1"},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			started := time.Now()
+			got, err := keptOff(test.cluster)
+			if test.refused != "" {
+				if !errors.Is(err, runtime.ErrRepeatNotStarted) || !strings.Contains(err.Error(), test.refused) {
+					t.Fatalf("prepareRepeat = %v, want runtime.ErrRepeatNotStarted saying %q", err, test.refused)
+				}
+				if waited := time.Since(started); waited > 5*time.Second {
+					t.Errorf("the refusal took %s", waited)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("prepareRepeat: %v", err)
+			}
+			if fmt.Sprint(got) != fmt.Sprint(test.want) {
+				t.Errorf("the repeat is kept off %v, want %v", got, test.want)
+			}
+		})
 	}
 }
 

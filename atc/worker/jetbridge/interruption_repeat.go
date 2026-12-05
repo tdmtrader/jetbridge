@@ -19,6 +19,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"code.cloudfoundry.org/lager/v3"
@@ -74,7 +75,11 @@ func (c *Container) prepareRepeat(ctx context.Context) error {
 		return repeatNotStarted(err)
 	}
 	c.removeStaleStepDirs(ctx, logger)
-	c.excludedNodes = c.nodesToKeepOff(ctx, logger)
+	keepOff, err := c.nodesToKeepOff(ctx, logger)
+	if err != nil {
+		return repeatNotStarted(err)
+	}
+	c.excludedNodes = keepOff
 	return nil
 }
 
@@ -263,37 +268,120 @@ func (c *Container) removeStaleStepDirs(ctx context.Context, logger lager.Logger
 }
 
 // nodesToKeepOff is the lost nodes, which the repeat's pod is required to
-// keep off -- unless the artifact daemons say there is nowhere else: every
-// ready daemon is on a lost node. A step pod only schedules onto a node with
-// a ready daemon, so the exclusion would then leave the repeat unschedulable
-// on a cluster whose one node came back. With no daemon to ask, or none
-// ready, the exclusion stands.
-func (c *Container) nodesToKeepOff(ctx context.Context, logger lager.Logger) []string {
+// keep off when another node can take it.
+//
+// A node can take a step pod when it exists, is Ready and schedulable,
+// carries the required step node label if one is configured, and has a ready
+// artifact daemon. Taints and free capacity are not judged here: a pod they
+// keep off every node waits out the scheduling timeout and ends as a repeat
+// that was not started (repeatUnschedulable).
+//
+//   - Another node can take it: the lost nodes are kept off.
+//   - Only lost nodes can (one node, back and ready): the repeat is let back
+//     onto them, for there is nowhere else.
+//   - No node can: an error, at once. The repeat's pod would only wait.
+//
+// What cannot be learned (no nodes listed, no ready daemon known) is not held
+// against a node, and with nothing learned at all the exclusion stands.
+func (c *Container) nodesToKeepOff(ctx context.Context, logger lager.Logger) ([]string, error) {
 	lost := c.containerSpec.Repeat.LostNodes
 	if len(lost) == 0 {
-		return nil
-	}
-	backend, ok := c.storageBackend.(*DaemonSetBackend)
-	if !ok || backend == nil || backend.daemonClient == nil {
-		return lost
+		return nil, nil
 	}
 	discoveryCtx, cancel := context.WithTimeout(ctx, discoveryTimeout)
 	defer cancel()
-	endpoints, err := backend.daemonClient.daemonEndpoints(discoveryCtx)
-	if err != nil || len(endpoints) == 0 {
-		return lost
+
+	// daemons is the nodes with a ready artifact daemon, nil when unknown.
+	var daemons map[string]bool
+	if backend, ok := c.storageBackend.(*DaemonSetBackend); ok && backend != nil && backend.daemonClient != nil {
+		if endpoints, err := backend.daemonClient.daemonEndpoints(discoveryCtx); err == nil && len(endpoints) > 0 {
+			daemons = map[string]bool{}
+			for _, endpoint := range endpoints {
+				if endpoint.Node == "" {
+					// A daemon on a node that is not named could be anywhere.
+					daemons = nil
+					break
+				}
+				daemons[endpoint.Node] = true
+			}
+		}
+	}
+	// nodes is the nodes that exist and take pods, nil when unknown.
+	var nodes map[string]bool
+	required := c.config.RequiredStepNode
+	if listed, err := c.clientset.CoreV1().Nodes().List(discoveryCtx, metav1.ListOptions{}); err == nil && len(listed.Items) > 0 {
+		nodes = map[string]bool{}
+		for i := range listed.Items {
+			node := &listed.Items[i]
+			if node.Spec.Unschedulable || !nodeReady(node) {
+				continue
+			}
+			if required != nil && node.Labels[required.Key] != required.Value {
+				continue
+			}
+			nodes[node.Name] = true
+		}
+	}
+	if nodes == nil && daemons == nil {
+		return lost, nil
+	}
+
+	canTake := func(node string) bool {
+		return (nodes == nil || nodes[node]) && (daemons == nil || daemons[node])
 	}
 	isLost := map[string]bool{}
 	for _, node := range lost {
 		isLost[node] = true
 	}
-	for _, endpoint := range endpoints {
-		if endpoint.Node == "" || !isLost[endpoint.Node] {
-			return lost
+	candidates := nodes
+	if candidates == nil {
+		candidates = daemons
+	}
+	backOnLost := false
+	for node := range candidates {
+		if !canTake(node) {
+			continue
+		}
+		if !isLost[node] {
+			return lost, nil
+		}
+		backOnLost = true
+	}
+	if backOnLost {
+		logger.Info("no-other-node-for-repeat", lager.Data{"lost-nodes": lost})
+		return nil, nil
+	}
+	which := "no node is ready and schedulable with a ready artifact daemon"
+	if required != nil {
+		which = fmt.Sprintf("no node labelled %s=%s is ready and schedulable with a ready artifact daemon", required.Key, required.Value)
+	}
+	return nil, fmt.Errorf("%w: %s, so its pod would never be scheduled", runtime.ErrRepeatNotStarted, which)
+}
+
+func nodeReady(node *corev1.Node) bool {
+	for _, condition := range node.Status.Conditions {
+		if condition.Type == corev1.NodeReady {
+			return condition.Status == corev1.ConditionTrue
 		}
 	}
-	logger.Info("no-other-node-for-repeat", lager.Data{"lost-nodes": lost})
-	return nil
+	// A node that reports no Ready condition is not held to be unready.
+	return true
+}
+
+// repeatUnschedulable marks err, a repeat's pod that was never scheduled, as
+// a repeat that was not started. The lost nodes are kept off it, so the
+// cluster that ran the first run may have no node for the second (a taint, no
+// free capacity, a selector). A first run's scheduling timeout is left as it
+// is.
+func (c *Container) repeatUnschedulable(err error) error {
+	if err == nil || c == nil || c.containerSpec.Repeat == nil {
+		return err
+	}
+	kept := "no node"
+	if len(c.excludedNodes) > 0 {
+		kept = strings.Join(c.excludedNodes, ", ")
+	}
+	return fmt.Errorf("%w: its pod, kept off %s, was not scheduled: %w", runtime.ErrRepeatNotStarted, kept, err)
 }
 
 // inputLostOnRepeat marks err, the failure of a repeat's pod to start, as an

@@ -293,7 +293,7 @@ func (p *jobProcess) followPod(ctx context.Context, podName string) (jobPodOutco
 				writePodDiagnostics(lastPod, p.processIO.Stderr)
 				if !unschedulableFirstSeen.IsZero() {
 					message, _ := isPodUnschedulable(lastPod)
-					return jobPodOutcome{}, fmt.Errorf("pod scheduling timeout: Unschedulable for %s: %s", podSchedulingTimeout(p.config), message)
+					return jobPodOutcome{}, p.container.repeatUnschedulable(fmt.Errorf("pod scheduling timeout: Unschedulable for %s: %s", podSchedulingTimeout(p.config), message))
 				}
 				return jobPodOutcome{}, fmt.Errorf("timed out waiting for pod to start (timeout: %s, phase: %s)", timeout, lastPod.Status.Phase)
 			}
@@ -349,7 +349,7 @@ func (p *jobProcess) followPod(ctx context.Context, podName string) (jobPodOutco
 			}
 			if time.Since(unschedulableFirstSeen) > podSchedulingTimeout(p.config) {
 				writePodDiagnostics(pod, p.processIO.Stderr)
-				return jobPodOutcome{}, fmt.Errorf("pod scheduling timeout: Unschedulable for %s: %s", podSchedulingTimeout(p.config), message)
+				return jobPodOutcome{}, p.container.repeatUnschedulable(fmt.Errorf("pod scheduling timeout: Unschedulable for %s: %s", podSchedulingTimeout(p.config), message))
 			}
 		} else {
 			unschedulableFirstSeen = time.Time{}
