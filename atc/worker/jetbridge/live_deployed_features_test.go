@@ -5,6 +5,7 @@ package jetbridge_test
 
 import (
 	"encoding/json"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -13,6 +14,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/concourse/concourse/atc/worker/jetbridge"
 )
 
 // liveManifest is the committed description of the deployment the live tier
@@ -107,6 +110,20 @@ var liveFeatures = map[string]func(d *liveDeployment) string{
 			return runtime
 		}
 		return "exec"
+	},
+	// How the deployed web's own step pods reach it: the scheme of the step
+	// envelope URL they are sent to. Under https they verify the web against
+	// the step channel trust anchor; under http they verify nothing. A web
+	// on exec has no step channel.
+	"web.stepChannel": func(d *liveDeployment) string {
+		if runtime, _ := d.webFlag("kubernetes-step-runtime"); runtime != jetbridge.StepRuntimeJob {
+			return "off"
+		}
+		raw, _ := d.webFlag("kubernetes-step-envelope-url")
+		if parsed, err := url.Parse(raw); err == nil && parsed.Scheme != "" {
+			return parsed.Scheme
+		}
+		return "unreadable: " + raw
 	},
 	"web.hangarOutput":        func(d *liveDeployment) string { return onOff(d.webFlag("kubernetes-hangar-output-enabled")) },
 	"web.hangarOutputCapture": func(d *liveDeployment) string { return onOff(d.webFlag("kubernetes-hangar-output-capture-enabled")) },
