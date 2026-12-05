@@ -19,11 +19,25 @@ import (
 )
 
 // tokenReviewDouble answers TokenReviews the way the API server does for a
-// projected token: the token string names the pod it is bound to.
+// projected token: the token string names the pod it is bound to, whose UID
+// is "uid-<name>" as stepJobPod and runningJobPod make it.
 func tokenReviewDouble(clientset *fake.Clientset, pods map[string]string) {
+	bound := map[string]boundPod{}
+	for token, name := range pods {
+		bound[token] = boundPod{name: name, uid: "uid-" + name}
+	}
+	tokenReviewDoubleFor(clientset, bound)
+}
+
+// boundPod is the pod a projected token says it is bound to.
+type boundPod struct{ name, uid string }
+
+// tokenReviewDoubleFor is tokenReviewDouble with each token's pod UID said
+// outright, for a token minted for an earlier pod of the same name.
+func tokenReviewDoubleFor(clientset *fake.Clientset, pods map[string]boundPod) {
 	clientset.PrependReactor("create", "tokenreviews", func(action k8stesting.Action) (bool, k8sruntime.Object, error) {
 		review := action.(k8stesting.CreateAction).GetObject().(*authenticationv1.TokenReview)
-		podName, ok := pods[review.Spec.Token]
+		pod, ok := pods[review.Spec.Token]
 		if !ok || len(review.Spec.Audiences) != 1 || review.Spec.Audiences[0] != StepTokenAudience {
 			review.Status = authenticationv1.TokenReviewStatus{Authenticated: false, Error: "invalid"}
 			return true, review, nil
@@ -34,8 +48,8 @@ func tokenReviewDouble(clientset *fake.Clientset, pods map[string]string) {
 			User: authenticationv1.UserInfo{
 				Username: "system:serviceaccount:test-ns:default",
 				Extra: map[string]authenticationv1.ExtraValue{
-					podNameExtraKey: {podName},
-					podUIDExtraKey:  {"uid-" + podName},
+					podNameExtraKey: {pod.name},
+					podUIDExtraKey:  {pod.uid},
 				},
 			},
 		}
@@ -55,7 +69,11 @@ func stepJobPod(name, job string) *corev1.Pod {
 func TestStepEnvelopeHandler(t *testing.T) {
 	clientset := fake.NewSimpleClientset(stepJobPod("job-a-xyz", "job-a"), stepJobPod("job-a-second", "job-a"),
 		&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pause", Namespace: "test-ns", UID: "uid-pause"}})
-	tokenReviewDouble(clientset, map[string]string{"tok-a": "job-a-xyz", "tok-second": "job-a-second", "tok-pause": "pause"})
+	tokenReviewDoubleFor(clientset, map[string]boundPod{
+		"tok-a": {"job-a-xyz", "uid-job-a-xyz"}, "tok-second": {"job-a-second", "uid-job-a-second"}, "tok-pause": {"pause", "uid-pause"},
+		// Minted for an earlier pod that had the name job-a-xyz has now.
+		"tok-earlier": {"job-a-xyz", "uid-of-an-earlier-pod"},
+	})
 	envelopes := NewStepEnvelopes()
 	handler := &StepEnvelopeHandler{Logger: lagertest.NewTestLogger("envelope"), Clientset: clientset, Namespace: "test-ns", Envelopes: envelopes}
 
@@ -99,6 +117,11 @@ func TestStepEnvelopeHandler(t *testing.T) {
 	}
 	if got := post("tok-second").Code; got != http.StatusConflict {
 		t.Errorf("a second pod of the same Job: %d, want 409", got)
+	}
+	// A token is its pod's, by UID: a later pod of the same name is another
+	// pod, and the envelope the name's Job has is not handed to the token.
+	if got := post("tok-earlier").Code; got != http.StatusUnauthorized {
+		t.Errorf("a token bound to an earlier pod of the same name: %d, want 401", got)
 	}
 
 	deleted, _ := clientset.CoreV1().Pods("test-ns").Get(context.Background(), "job-a-xyz", metav1.GetOptions{})

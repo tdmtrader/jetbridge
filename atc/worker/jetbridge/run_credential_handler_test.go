@@ -47,10 +47,22 @@ type credentialRoutes struct {
 
 func newCredentialRoutes(t *testing.T) *credentialRoutes {
 	t.Helper()
+	// unlabelled is owned by a Job and carries an exact execution's label,
+	// but not the job runtime's: nothing the job runtime built.
+	unlabelled := exactStepJobPod("unlabelled")
+	delete(unlabelled.Labels, runtimeLabelKey)
+	terminating := exactStepJobPod("terminating")
+	terminating.DeletionTimestamp = &metav1.Time{Time: time.Now()}
+	terminating.Finalizers = []string{"test/held"}
 	clientset := fake.NewSimpleClientset(exactStepJobPod("exact-a"), exactStepJobPod("exact-b"),
-		stepJobPod("resource-a", "resource-job"),
+		stepJobPod("resource-a", "resource-job"), unlabelled, terminating,
 		&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pause", Namespace: "test-ns", UID: "uid-pause"}})
-	tokenReviewDouble(clientset, map[string]string{"tok-a": "exact-a", "tok-b": "exact-b", "tok-resource": "resource-a", "tok-pause": "pause"})
+	tokenReviewDoubleFor(clientset, map[string]boundPod{
+		"tok-a": {"exact-a", "uid-exact-a"}, "tok-b": {"exact-b", "uid-exact-b"}, "tok-resource": {"resource-a", "uid-resource-a"},
+		"tok-pause": {"pause", "uid-pause"}, "tok-unlabelled": {"unlabelled", "uid-unlabelled"}, "tok-terminating": {"terminating", "uid-terminating"},
+		// Minted for an earlier pod that had the name exact-a has now.
+		"tok-earlier": {"exact-a", "uid-of-an-earlier-pod"},
+	})
 	store := NewRunCredentials()
 	t.Cleanup(store.Close)
 	logger := lagertest.NewTestLogger("run-credential")
@@ -144,6 +156,9 @@ func TestTheRunCredentialRoutesServeOnlyAnExactStepJobPod(t *testing.T) {
 			{"a token the cluster rejects", http.MethodPost, "forged", body, http.StatusUnauthorized},
 			{"a pod no Job owns", http.MethodPost, "tok-pause", body, http.StatusForbidden},
 			{"a resource step's Job pod", http.MethodPost, "tok-resource", body, http.StatusForbidden},
+			{"an exact Job pod the job runtime did not build", http.MethodPost, "tok-unlabelled", body, http.StatusForbidden},
+			{"a token bound to an earlier pod of the same name", http.MethodPost, "tok-earlier", body, http.StatusUnauthorized},
+			{"a terminating pod", http.MethodPost, "tok-terminating", body, http.StatusUnauthorized},
 			{"a body that is not JSON", http.MethodPost, "tok-a", "run 7", http.StatusBadRequest},
 			{"no Run ID", http.MethodPost, "tok-a", `{"delivery":"` + anyDelivery + `"}`, http.StatusBadRequest},
 			{"a Run ID below one", http.MethodPost, "tok-a", `{"run_id":0,"delivery":"` + anyDelivery + `"}`, http.StatusBadRequest},
