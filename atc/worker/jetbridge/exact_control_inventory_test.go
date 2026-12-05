@@ -178,9 +178,10 @@ func TestEveryPathThatRunsACommandOrReplacesAPodIsInventoried(t *testing.T) {
 //
 // The kinds:
 //
-//	never       no path under job reaches it. For a volume: a production
-//	            worker's volumes are the artifact daemon's, never exec'd
-//	            into, in either runtime. For the rest: it is reached only
+//	never       no path under job reaches it. For a volume: a container's
+//	            mounts under job are stubs with no transport
+//	            (buildVolumeMounts), and an artifact is the artifact
+//	            daemon's volume, never exec'd into. For the rest: it is reached only
 //	            from an execProcess running a step's own command -- a
 //	            resource command, or an exact execution's recovery -- and a
 //	            job web makes no execProcess: every step it starts is a step
