@@ -134,9 +134,17 @@ func (s *Server) HijackContainer(team db.Team) http.Handler {
 		// known before any session, so it is answered as an HTTP refusal the
 		// client can print, after the caller was shown to be allowed the
 		// container and before the connection becomes a websocket.
-		if refusal := container.InterceptRefusal(); refusal != nil {
-			hLog.Info("intercept-refused-by-runtime", lager.Data{"reason": refusal.Error()})
-			http.Error(w, refusal.Error(), http.StatusConflict)
+		// Only a refusal's message is the caller's to read; anything
+		// else the runtime answers is a failure and stays in the log.
+		if err := container.InterceptRefusal(); err != nil {
+			var refused runtime.InterceptRefusedError
+			if !errors.As(err, &refused) {
+				hLog.Error("failed-to-ask-runtime-about-intercept", err)
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			hLog.Info("intercept-refused-by-runtime")
+			http.Error(w, refused.Message, http.StatusConflict)
 			return
 		}
 

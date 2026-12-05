@@ -232,6 +232,7 @@ type Container interface {
 	// the runtime's configuration speaking, so it is known without starting
 	// anything, and a caller serving an intercept asks it before it opens a
 	// session. Run on a Container found for an intercept refuses the same way.
+	// An error of any other type means the runtime could not tell.
 	InterceptRefusal() error
 
 	DBContainer() db.CreatedContainer
