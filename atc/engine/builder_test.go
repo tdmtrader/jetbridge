@@ -391,6 +391,14 @@ var _ = Describe("Builder", func() {
 						Expect(*expectedPlan.Retry).To(HaveLen(3))
 					})
 
+					It("tells an attempt's pods from the rest by the id of every plan inside the attempt", func() {
+						Expect(engine.PlansUnder(timeoutPlan)).To(ConsistOf(
+							timeoutPlan.ID, doPlan.ID, parallelPlan.ID, inParallelPlan.ID, retryPlanTwo.ID,
+							taskPlan.ID, taskPlan.ID,
+						))
+						Expect(engine.PlansUnder(getPlan)).To(Equal([]atc.PlanID{getPlan.ID}))
+					})
+
 					It("constructs the first get correctly", func() {
 						plan, stepMetadata, containerMetadata := recordedCoreSteps.argsForCall("get", 0)
 						expectedPlan := getPlan

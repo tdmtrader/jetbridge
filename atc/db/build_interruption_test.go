@@ -483,13 +483,16 @@ var _ = Describe("a build finished by an interruption", func() {
 			Expect(errorEvents(build)[0].Message).To(Equal(outcome.NotRerun))
 		})
 
-		It("a build one of whose steps ended before the pod of an earlier run of it was looked for", func() {
+		It("a build that was run before, a pod of which is not known dead", func() {
 			build := startedBuild()
-			outcome, err := build.FinishInterrupted(db.InterruptedBuild{Interruption: spot1, EarlierRunNotAsked: true})
+			outcome, err := build.FinishInterrupted(db.InterruptedBuild{
+				Interruption:         spot1,
+				EarlierPodMayBeAlive: "pod task-abc of the build is not known to have ended",
+			})
 			Expect(err).NotTo(HaveOccurred())
 			Expect(outcome.Build).To(BeNil())
 			Expect(outcome.NotRerun).To(Equal("this build was lost with node spot-1 (preempted); it is not rerun automatically: " +
-				"a step the web had run before it restarted ended before the web looked for a pod that earlier run left, " +
+				"pod task-abc of the build is not known to have ended, " +
 				"and nothing is run beside a command that may still be running"))
 			Expect(automaticReruns()).To(BeZero())
 			Expect(errorEvents(build)[0].Message).To(Equal(outcome.NotRerun))
@@ -612,5 +615,41 @@ var _ = Describe("Whether a build has a container for a step", func() {
 		has, err := without.HasStepContainers()
 		Expect(err).NotTo(HaveOccurred())
 		Expect(has).To(BeFalse())
+	})
+})
+
+var _ = Describe("The plans a build's step containers were made for", func() {
+	It("is each container's plan by its handle, and none of another build's", func() {
+		build, err := defaultJob.CreateBuild(defaultBuildCreatedBy)
+		Expect(err).NotTo(HaveOccurred())
+		other, err := defaultJob.CreateBuild(defaultBuildCreatedBy)
+		Expect(err).NotTo(HaveOccurred())
+
+		plans, err := build.StepContainerPlans()
+		Expect(err).NotTo(HaveOccurred())
+		Expect(plans).To(BeEmpty())
+
+		task, err := defaultWorker.CreateContainer(
+			db.NewBuildStepContainerOwner(build.ID(), "task-plan", defaultTeam.ID()),
+			db.ContainerMetadata{Type: db.ContainerTypeTask},
+		)
+		Expect(err).NotTo(HaveOccurred())
+		image, err := defaultWorker.CreateContainer(
+			db.NewBuildStepContainerOwner(build.ID(), "task-plan/image-get", defaultTeam.ID()),
+			db.ContainerMetadata{Type: db.ContainerTypeGet},
+		)
+		Expect(err).NotTo(HaveOccurred())
+		_, err = defaultWorker.CreateContainer(
+			db.NewBuildStepContainerOwner(other.ID(), "other-plan", defaultTeam.ID()),
+			db.ContainerMetadata{Type: db.ContainerTypeTask},
+		)
+		Expect(err).NotTo(HaveOccurred())
+
+		plans, err = build.StepContainerPlans()
+		Expect(err).NotTo(HaveOccurred())
+		Expect(plans).To(Equal(map[string]atc.PlanID{
+			task.Handle():  "task-plan",
+			image.Handle(): "task-plan/image-get",
+		}))
 	})
 })

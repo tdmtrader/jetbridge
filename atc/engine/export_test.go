@@ -9,3 +9,7 @@ func SetRunOutputPendingInterval(d time.Duration) func() {
 	runOutputPendingInterval = d
 	return func() { runOutputPendingInterval = previous }
 }
+
+// PlansUnder is the ids an attempt's pods are told from the rest of the
+// build's by.
+var PlansUnder = plansUnder

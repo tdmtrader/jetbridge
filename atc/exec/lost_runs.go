@@ -5,6 +5,7 @@ import (
 	"errors"
 	"sync/atomic"
 
+	"github.com/concourse/concourse/atc"
 	"github.com/concourse/concourse/atc/runtime"
 )
 
@@ -20,11 +21,10 @@ import (
 type LostRuns struct {
 	mayBeAlive atomic.Bool
 	// runBefore is set, on the build's record, when something ran the
-	// build's plan before, and notAsked when a step of such a build ended
-	// without having asked what its earlier runs left
-	// (askedAboutEarlierRuns).
-	runBefore atomic.Bool
-	notAsked  atomic.Bool
+	// build's plan before, and earlierPods is how the pods of such a build
+	// are asked about (BuildWasRunBefore).
+	runBefore   atomic.Bool
+	earlierPods EarlierPods
 	// within is the record this one is a part of: the build's, for the
 	// record of one attempt of a step (lostRunsOfAttempt).
 	within *LostRuns
@@ -126,68 +126,56 @@ func noteUnsettledLostRuns(ctx context.Context, unsettled []error, err error) {
 	}
 }
 
+// EarlierPods asks the build's runtime whether a pod the build's steps were
+// given is not known dead (ADR-0015: terminal, or gone from the API), and
+// names one that is not. under, when it is not nil, narrows the question to
+// the pods of the steps of those plans and of the plans made under them; nil
+// asks about every pod of the build. An error is no answer.
+type EarlierPods func(ctx context.Context, under []atc.PlanID) (notKnownDead string, err error)
+
 // BuildWasRunBefore tells LostRuns that something ran the build's plan before
 // this run of it: a web before this one, or this one on an earlier tracking
-// of the build. A step of such a build may have a pod from then.
-func (l *LostRuns) BuildWasRunBefore() {
+// of the build. A step of such a build may have a pod from then, and ask is
+// how that pod is asked about (EarlierPodMayBeAlive).
+func (l *LostRuns) BuildWasRunBefore(ask EarlierPods) {
+	l.earlierPods = ask
 	l.runBefore.Store(true)
 }
 
-// wasRunBefore reports whether the build this record is of, or is a part of,
-// was run before.
-func (l *LostRuns) wasRunBefore() bool {
+// EarlierPodMayBeAlive reports whether something may be run beside what the
+// build's steps were given before: it asks the runtime about the pods of the
+// build, or of the steps of the plans under when it is not nil, and says why
+// when one is not known dead or could not be asked about.
+//
+// It is asked when a build that an interruption ended is about to be rerun,
+// and when an attempt of `attempts:` is about to be followed by another. It
+// asks about the pods and not about what the plan did, because a plan that
+// is run again from the top does not reach every step it reached before: a
+// fail-fast in_parallel that stops scheduling, a sequence that ends at an
+// earlier step, a hook that is not due, an attempt that is replayed, a step
+// cancelled before its runtime looked. Each leaves a step that looked for no
+// pod, with the pod a web before made for it still there.
+//
+// Nothing is asked in a build nothing ran before: its steps have no pod but
+// the ones this run made and followed to their end. A nil LostRuns asks
+// nothing. A failed listing is not an answer, and neither is the end of ctx:
+// the caller of a cancelled build ends it by its cancellation.
+func (l *LostRuns) EarlierPodMayBeAlive(ctx context.Context, under []atc.PlanID) (string, bool) {
 	for ; l != nil; l = l.within {
-		if l.runBefore.Load() {
-			return true
+		if !l.runBefore.Load() {
+			continue
 		}
+		if l.earlierPods == nil {
+			return "the build's pods could not be asked about (nothing asks the runtime)", true
+		}
+		found, err := l.earlierPods(ctx, under)
+		if err != nil {
+			return "the build's pods could not be asked about (" + err.Error() + ")", true
+		}
+		if found != "" {
+			return found + " of the build is not known to have ended", true
+		}
+		return "", false
 	}
-	return false
-}
-
-// noteNotAsked records a step that ended before its earlier run was asked
-// about, here and in every record this one is a part of.
-func (l *LostRuns) noteNotAsked() {
-	for ; l != nil; l = l.within {
-		l.notAsked.Store(true)
-	}
-}
-
-// EarlierRunNotAsked reports whether a step that may have a pod from before
-// ended without its runtime having answered what its earlier runs left
-// (runtime.WithEarlierRunsAnswer). Nobody looked for that pod, and the build
-// is not rerun beside it. A nil LostRuns was told nothing.
-func (l *LostRuns) EarlierRunNotAsked() bool {
-	return l != nil && l.notAsked.Load()
-}
-
-// askedAboutEarlierRuns runs a step of the build, from the top, and tells the
-// build's LostRuns when the step may have a pod from before and did not
-// succeed before its runtime answered what its earlier runs left. A step that
-// failed with no error counts as one that ended in an error: a put or a get
-// whose timeout expired while its runtime was reading that pod says so in
-// the build's log and fails, the timeout's error swallowed where it is logged.
-//
-// The step's runtime looks for a pod of an earlier run when it is about to
-// make one, and answers under the ctx given here. A step that ends before
-// that -- cancelled by a failed sibling of a fail-fast in_parallel while it
-// fetched its image, or in the middle of that look -- asked about no pod,
-// and its error is the cancellation, which the in_parallel drops. A step
-// that ended by the interruption of a step inside it never looked for its
-// own pod either. The build is told, and the step's error is left as it is:
-// a build that is being aborted still ends by its cancellation.
-//
-// A step that succeeded is not asked about: it ran, or found its result
-// already there. Nothing is watched in a build nothing ran before, whose
-// steps have no pod from before.
-func askedAboutEarlierRuns(ctx context.Context, run func(context.Context) (bool, error)) (bool, error) {
-	lostRuns, _ := ctx.Value(lostRunsKey{}).(*LostRuns)
-	if !lostRuns.wasRunBefore() {
-		return run(ctx)
-	}
-	ctx, answered := runtime.WithEarlierRunsAnswer(ctx)
-	ok, err := run(ctx)
-	if (err != nil || !ok) && !answered() {
-		lostRuns.noteNotAsked()
-	}
-	return ok, err
+	return "", false
 }

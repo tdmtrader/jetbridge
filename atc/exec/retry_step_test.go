@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/concourse/concourse/atc"
 	"github.com/concourse/concourse/atc/runtime"
 
 	. "github.com/concourse/concourse/atc/exec"
@@ -128,130 +129,163 @@ var _ = Describe("Retry Step", func() {
 			})
 		})
 
-		// A web that restarted runs the attempts from the top. An attempt
-		// that ends before its runtime looked for the pod the web before had
-		// made for it leaves that pod asked about by nobody, and the next
-		// attempt has a container of its own.
-		Context("when attempt 1 ends in an error before its runtime looked for its earlier run", func() {
-			var lostRuns *LostRuns
-			early := errors.New("fetching the task's image: connection reset")
+		// A web that restarted runs the attempts from the top, and an attempt
+		// it replays does not reach every step it reached before. The pod a
+		// web before had made for a step it does not reach is still there,
+		// and the next attempt has containers of its own. So the pods of the
+		// attempt that ended are asked about before the next is made.
+		Context("in a build that was run before", func() {
+			var (
+				lostRuns *LostRuns
+				asked    [][]atc.PlanID
+				answer   func(context.Context) (string, error)
+			)
 
-			wrapped := func(answers bool) {
-				inner := new(scriptedStep)
-				inner.RunStub = func(ctx context.Context, _ RunState) (bool, error) {
-					if answers {
-						runtime.EarlierRunsAnswered(ctx)
-					}
-					return false, early
-				}
-				step := RepeatInterrupted(inner, "task", nil)
-				attempt1.RunStub = func(ctx context.Context, state RunState) (bool, error) { return step.Run(ctx, state) }
+			BeforeEach(func() {
+				asked = nil
+				answer = func(context.Context) (string, error) { return "", nil }
+				ctx, lostRuns = WithLostRuns(ctx)
+				lostRuns.BuildWasRunBefore(func(ctx context.Context, under []atc.PlanID) (string, error) {
+					asked = append(asked, under)
+					return answer(ctx)
+				})
+				step = RetryUnder([][]atc.PlanID{{"a1", "a1-task"}, {"a2"}, {"a3"}}, attempt1, attempt2, attempt3)
 				attempt2.RunReturns(true, nil)
-			}
+			})
 
-			Context("in a build that was run before", func() {
+			Context("when attempt 1 fails with a pod of its steps not known dead", func() {
 				BeforeEach(func() {
-					ctx, lostRuns = WithLostRuns(ctx)
-					lostRuns.BuildWasRunBefore()
-					wrapped(false)
+					attempt1.RunReturns(false, nil)
+					answer = func(context.Context) (string, error) { return "pod task-from-before", nil }
 				})
 
-				It("makes no further attempt, returns that error, and the build is told", func() {
+				It("asks about the pods of that attempt, makes no further attempt and fails", func() {
+					Expect(stepErr).NotTo(HaveOccurred())
+					Expect(stepOk).To(BeFalse())
+					Expect(attempt2.RunCallCount()).To(Equal(0))
+					Expect(asked).To(Equal([][]atc.PlanID{{"a1", "a1-task"}}))
+				})
+			})
+
+			Context("when attempt 1 errors with a pod of its steps not known dead", func() {
+				early := errors.New("fetching the task's image: connection reset")
+
+				BeforeEach(func() {
+					attempt1.RunReturns(false, early)
+					answer = func(context.Context) (string, error) { return "pod task-from-before", nil }
+				})
+
+				It("makes no further attempt and returns that error", func() {
 					Expect(stepErr).To(Equal(early))
 					Expect(attempt2.RunCallCount()).To(Equal(0))
-					Expect(lostRuns.EarlierRunNotAsked()).To(BeTrue())
 				})
 			})
 
-			Context("in a build that was run before, when its runtime had answered", func() {
+			Context("when attempt 1 fails and its pods cannot be asked about", func() {
 				BeforeEach(func() {
-					ctx, lostRuns = WithLostRuns(ctx)
-					lostRuns.BuildWasRunBefore()
-					wrapped(true)
+					attempt1.RunReturns(false, nil)
+					answer = func(context.Context) (string, error) { return "", errors.New("pods is forbidden") }
 				})
 
-				It("goes on to the next attempt", func() {
+				It("makes no further attempt and fails", func() {
 					Expect(stepErr).NotTo(HaveOccurred())
-					Expect(stepOk).To(BeTrue())
-					Expect(attempt2.RunCallCount()).To(Equal(1))
-					Expect(lostRuns.EarlierRunNotAsked()).To(BeFalse())
+					Expect(stepOk).To(BeFalse())
+					Expect(attempt2.RunCallCount()).To(Equal(0))
 				})
 			})
 
-			Context("in a build nothing ran before", func() {
+			Context("when the build is aborted while attempt 1's pods are asked about", func() {
 				BeforeEach(func() {
-					ctx, lostRuns = WithLostRuns(ctx)
-					wrapped(false)
+					attempt1.RunReturns(false, nil)
+					answer = func(ctx context.Context) (string, error) {
+						cancel()
+						return "", ctx.Err()
+					}
+				})
+
+				It("ends by the cancellation", func() {
+					Expect(stepErr).To(Equal(context.Canceled))
+					Expect(attempt2.RunCallCount()).To(Equal(0))
+				})
+			})
+
+			Context("when attempt 1 fails and every pod of its steps is known dead", func() {
+				BeforeEach(func() {
+					attempt1.RunReturns(false, nil)
 				})
 
 				It("goes on to the next attempt", func() {
 					Expect(stepOk).To(BeTrue())
 					Expect(attempt2.RunCallCount()).To(Equal(1))
-					Expect(lostRuns.EarlierRunNotAsked()).To(BeFalse())
+					Expect(asked).To(Equal([][]atc.PlanID{{"a1", "a1-task"}}))
+				})
+			})
+
+			Context("when attempt 1 succeeds", func() {
+				BeforeEach(func() {
+					attempt1.RunReturns(true, nil)
+				})
+
+				It("asks about no pod", func() {
+					Expect(stepOk).To(BeTrue())
+					Expect(asked).To(BeEmpty())
+				})
+			})
+
+			Context("when every attempt fails", func() {
+				BeforeEach(func() {
+					attempt1.RunReturns(false, nil)
+					attempt2.RunReturns(false, nil)
+					attempt3.RunReturns(false, nil)
+				})
+
+				It("asks after each attempt but the last, which nothing follows", func() {
+					Expect(stepOk).To(BeFalse())
+					Expect(attempt3.RunCallCount()).To(Equal(1))
+					Expect(asked).To(Equal([][]atc.PlanID{{"a1", "a1-task"}, {"a2"}}))
+				})
+			})
+
+			// An attempt whose plans nobody told is asked about as the
+			// whole build is.
+			Context("when the attempts' plans are not known", func() {
+				BeforeEach(func() {
+					step = Retry(attempt1, attempt2, attempt3)
+					attempt1.RunReturns(false, nil)
+				})
+
+				It("asks about every pod of the build", func() {
+					Expect(asked).To(Equal([][]atc.PlanID{nil}))
+				})
+			})
+
+			// The attempts of a step inside another's attempt: the inner
+			// record is a part of the build's.
+			Context("when the attempts are inside an attempt of another step", func() {
+				BeforeEach(func() {
+					inner := RetryUnder([][]atc.PlanID{{"a1"}, {"a2"}}, attempt1, attempt2)
+					step = RetryUnder([][]atc.PlanID{{"outer"}}, inner)
+					attempt1.RunReturns(false, nil)
+					answer = func(context.Context) (string, error) { return "pod task-from-before", nil }
+				})
+
+				It("asks, and makes no further attempt", func() {
+					Expect(attempt2.RunCallCount()).To(Equal(0))
+					Expect(asked).To(Equal([][]atc.PlanID{{"a1"}}))
 				})
 			})
 		})
 
-		// A put or a get that times out says so and fails with no error: the
-		// timeout is swallowed where it is logged. One that timed out while
-		// its runtime was still reading the pod of an earlier run asked
-		// about no pod either.
-		Context("when attempt 1 times out, failing with no error, before its runtime looked for its earlier run", func() {
-			var lostRuns *LostRuns
-
-			wrapped := func(answers bool) {
-				inner := new(scriptedStep)
-				inner.RunStub = func(ctx context.Context, _ RunState) (bool, error) {
-					if answers {
-						runtime.EarlierRunsAnswered(ctx)
-					}
-					return false, nil
-				}
-				step := RepeatInterrupted(inner, "put", nil)
-				attempt1.RunStub = func(ctx context.Context, state RunState) (bool, error) { return step.Run(ctx, state) }
+		Context("in a build nothing ran before, when attempt 1 fails", func() {
+			BeforeEach(func() {
+				ctx, _ = WithLostRuns(ctx)
+				attempt1.RunReturns(false, nil)
 				attempt2.RunReturns(true, nil)
-			}
-
-			Context("in a build that was run before", func() {
-				BeforeEach(func() {
-					ctx, lostRuns = WithLostRuns(ctx)
-					lostRuns.BuildWasRunBefore()
-					wrapped(false)
-				})
-
-				It("makes no further attempt, fails, and the build is told", func() {
-					Expect(stepErr).NotTo(HaveOccurred())
-					Expect(stepOk).To(BeFalse())
-					Expect(attempt2.RunCallCount()).To(Equal(0))
-					Expect(lostRuns.EarlierRunNotAsked()).To(BeTrue())
-				})
 			})
 
-			Context("in a build that was run before, when its runtime had answered", func() {
-				BeforeEach(func() {
-					ctx, lostRuns = WithLostRuns(ctx)
-					lostRuns.BuildWasRunBefore()
-					wrapped(true)
-				})
-
-				It("goes on to the next attempt", func() {
-					Expect(stepOk).To(BeTrue())
-					Expect(attempt2.RunCallCount()).To(Equal(1))
-					Expect(lostRuns.EarlierRunNotAsked()).To(BeFalse())
-				})
-			})
-
-			Context("in a build nothing ran before", func() {
-				BeforeEach(func() {
-					ctx, lostRuns = WithLostRuns(ctx)
-					wrapped(false)
-				})
-
-				It("goes on to the next attempt", func() {
-					Expect(stepOk).To(BeTrue())
-					Expect(attempt2.RunCallCount()).To(Equal(1))
-					Expect(lostRuns.EarlierRunNotAsked()).To(BeFalse())
-				})
+			It("goes on to the next attempt", func() {
+				Expect(stepOk).To(BeTrue())
+				Expect(attempt2.RunCallCount()).To(Equal(1))
 			})
 		})
 

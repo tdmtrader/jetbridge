@@ -228,92 +228,64 @@ func TestACheckIsNotCountedFromTheRepeatOfAPodItFinds(t *testing.T) {
 	})
 }
 
-// The engine reruns a build only when every step that could have a pod from
-// before was asked about it and answered (runtime.WithEarlierRunsAnswer). A
-// look that was cut short is no answer.
-func TestTheRuntimeSaysWhenItHasAnsweredWhatTheEarlierRunsLeft(t *testing.T) {
-	jobContainer := func(t *testing.T, resumed bool) (*fake.Clientset, *Container) {
+// A step that ends before its look for an earlier run's pod is done -- a
+// build that is aborted, a sibling that a fail-fast in_parallel cancels --
+// ends by its cancellation and has asked about no pod. Nothing here says so:
+// the pod is still there, carrying its build's id, and the build's pods are
+// asked about before anything is run beside them (BuildPods).
+func TestAPodALookCutShortNeverFoundIsNamedWhenTheBuildsPodsAreAskedAbout(t *testing.T) {
+	t.Run("a list of the step's pods cut by a cancellation", func(t *testing.T) {
 		clientset := fake.NewSimpleClientset()
 		jobControllerDouble(clientset, func(job *batchv1.Job) *corev1.Pod { return terminatedJobPod(job.Name+"-abcde", 0) })
-		container := jobRuntimeContainer(t, clientset, db.ContainerTypeTask, runtime.ContainerSpec{Dir: "/tmp/build/task"})
-		container.reused = resumed
-		return clientset, container
-	}
-
-	t.Run("a first run, which has no earlier run", func(t *testing.T) {
-		_, container := jobContainer(t, false)
-		ctx, answered := runtime.WithEarlierRunsAnswer(context.Background())
-		if _, err := container.Run(ctx, taskCommand, quietIO()); err != nil {
-			t.Fatalf("Run: %v", err)
-		}
-		if !answered() {
-			t.Error("a first run did not answer")
-		}
-	})
-
-	t.Run("a run that looked and found nothing", func(t *testing.T) {
-		_, container := jobContainer(t, true)
-		ctx, answered := runtime.WithEarlierRunsAnswer(context.Background())
-		if _, err := container.Run(ctx, taskCommand, quietIO()); err != nil {
-			t.Fatalf("Run: %v", err)
-		}
-		if !answered() {
-			t.Error("a run that found no pod of an earlier run did not answer")
-		}
-	})
-
-	t.Run("a run that found a pod of an earlier run", func(t *testing.T) {
-		clientset, container := jobContainer(t, true)
-		if err := clientset.Tracker().Add(orphanedJobPod(container, "lost-pod")); err != nil {
+		container := resumedJobContainer(t, clientset, db.ContainerTypeTask, runtime.ContainerSpec{Dir: "/tmp/build/task"})
+		left := orphanedJobPod(container, "lost-pod")
+		left.Labels[buildIDLabelKey] = "42"
+		if err := clientset.Tracker().Add(left); err != nil {
 			t.Fatal(err)
 		}
-		ctx, answered := runtime.WithEarlierRunsAnswer(context.Background())
-		_, err := container.Run(ctx, taskCommand, quietIO())
-		if _, interrupted := runtime.InterruptionOf(err); !interrupted {
-			t.Fatalf("Run = %v, want the pod's interruption", err)
-		}
-		if !answered() {
-			t.Error("a run that ended with the earlier pod's interruption did not answer")
-		}
-	})
-
-	t.Run("a list of the step's pods cut by a cancellation", func(t *testing.T) {
-		clientset, container := jobContainer(t, true)
-		if err := clientset.Tracker().Add(orphanedJobPod(container, "lost-pod")); err != nil {
-			t.Fatal(err)
-		}
+		cut := true
 		clientset.PrependReactor("list", "pods", func(k8stesting.Action) (bool, k8sruntime.Object, error) {
-			return true, nil, context.Canceled
+			return cut, nil, context.Canceled
 		})
-		ctx, answered := runtime.WithEarlierRunsAnswer(context.Background())
-		_, err := container.Run(ctx, taskCommand, quietIO())
+		_, err := container.Run(context.Background(), taskCommand, quietIO())
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("Run = %v, want the cancellation, as a build that is aborted has it", err)
 		}
-		if answered() {
-			t.Error("a list that was cut short is taken for an answer: the pod it would have found is never asked about")
-		}
 		if jobs := stepJobs(t, clientset); len(jobs) != 0 {
 			t.Errorf("Job %q is left, want the suspended Job deleted again", jobs[0].Name)
+		}
+
+		cut = false
+		found, err := NewBuildPods(clientset, container.config).NotKnownDead(context.Background(), 42, everyHandle)
+		if err != nil || found != "pod lost-pod" {
+			t.Errorf("the build's pods asked about: %q, %v; want the pod the step never found named", found, err)
 		}
 	})
 
 	t.Run("a read of the pause pod cut by a cancellation", func(t *testing.T) {
 		clientset := fake.NewSimpleClientset()
 		container := resumedExecContainer(clientset, &destroyingExecutor{}, db.ContainerTypeTask)
+		left := livePausePod(container)
+		left.Labels[buildIDLabelKey] = "42"
+		if err := clientset.Tracker().Add(left); err != nil {
+			t.Fatal(err)
+		}
+		cut := true
 		clientset.PrependReactor("get", "pods", func(k8stesting.Action) (bool, k8sruntime.Object, error) {
-			return true, nil, context.Canceled
+			return cut, nil, context.Canceled
 		})
-		ctx, answered := runtime.WithEarlierRunsAnswer(context.Background())
-		_, err := container.Run(ctx, taskCommand, quietIO())
+		_, err := container.Run(context.Background(), taskCommand, quietIO())
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("Run = %v, want the cancellation", err)
 		}
-		if answered() {
-			t.Error("a read that was cut short is taken for an answer")
-		}
 		if changes := podChanges(clientset); len(changes) != 0 {
 			t.Errorf("pods were changed (%v) on a read that was cut short", changes)
+		}
+
+		cut = false
+		found, err := NewBuildPods(clientset, container.config).NotKnownDead(context.Background(), 42, everyHandle)
+		if err != nil || found != "pod "+left.Name {
+			t.Errorf("the build's pods asked about: %q, %v; want the pause pod the step never read named", found, err)
 		}
 	})
 }
