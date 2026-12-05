@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"code.cloudfoundry.org/lager/v3"
@@ -155,6 +156,9 @@ type engineBuild struct {
 	// endedOnLostExecutions is true when the plan's error has nothing but
 	// interruptions and unresolved exact outcomes as its causes.
 	endedOnLostExecutions bool
+	// lostRunNoted is true once the build's row says a lost run of it may
+	// be alive (noteLostRunMayBeAlive).
+	lostRunNoted atomic.Bool
 }
 
 func (b *engineBuild) Run(ctx context.Context) {
@@ -225,6 +229,22 @@ func (b *engineBuild) Run(ctx context.Context) {
 	defer b.clearRunState()
 	b.state = state
 	ctx, b.lostRuns = exec.WithLostRuns(ctx)
+	// The build's row is told as soon as a step says it leaves a lost run
+	// that may be alive, not with the build's status: the word is the
+	// build's whatever it ends as, and whoever finishes it (ADR-0017). A
+	// write that failed is made again as the build ends.
+	b.lostRuns.OnMayBeAlive(func() { b.noteLostRunMayBeAlive(logger) })
+	// What a run of the build before this one said is the build's too: the
+	// engine's own record ends with the web, and a plan that is run again
+	// may find nothing of what the run before it could not show dead. A
+	// build whose row cannot be read is not run: the tracker comes back to
+	// it.
+	said, err := b.build.LostRunMayBeAlive()
+	if err != nil {
+		logger.Error("failed-to-read-lost-run-may-be-alive", err)
+		return
+	}
+	b.lostRunNoted.Store(said)
 	// A build that already has a container for a step was run before: by a
 	// web before this one, or by this one on an earlier tracking. A step of
 	// it may have a pod from then, and the plan, run again from the top,
@@ -395,6 +415,39 @@ func (b *engineBuild) earlierPodMayBeAlive(logger lager.Logger) string {
 	return why
 }
 
+// noteLostRunMayBeAlive writes, on the build's row, that a lost run of the
+// build may be alive (db.Build.NoteLostRunMayBeAlive). It reports whether the
+// row says so: a build whose row could not be told is not finished, because
+// its finish is what lets something be admitted in its Run's place.
+func (b *engineBuild) noteLostRunMayBeAlive(logger lager.Logger) bool {
+	if b.lostRunNoted.Load() {
+		return true
+	}
+	if err := b.build.NoteLostRunMayBeAlive(); err != nil {
+		logger.Error("failed-to-note-lost-run-may-be-alive", err)
+		return false
+	}
+	b.lostRunNoted.Store(true)
+	return true
+}
+
+// keepLostRunWord makes sure, before the build is finished with anything but
+// an interruption's own record, that its row says what its steps said of a
+// lost run that may be alive. A build that was run before is asked about its
+// pods too, when askPods is true: a step the plan did not reach this time has
+// the pod a web before made for it, and a build that succeeds or fails beside
+// one says so like any other. It reports false when the row could not be
+// told; the build is then left started, and the tracker runs it again.
+func (b *engineBuild) keepLostRunWord(logger lager.Logger, mayBeAlive bool, askPods bool) bool {
+	if !mayBeAlive && !b.lostRuns.MayBeAlive() && askPods {
+		mayBeAlive = b.earlierPodMayBeAlive(logger) != ""
+	}
+	if !mayBeAlive && !b.lostRuns.MayBeAlive() {
+		return true
+	}
+	return b.noteLostRunMayBeAlive(logger)
+}
+
 // abortRequested reports whether the build has been marked as aborted. It
 // reads the flag from the database rather than trusting the in-memory row,
 // which is stale from when the build was first loaded, and rather than
@@ -447,6 +500,12 @@ func (b *engineBuild) saveErrorEvent(logger lager.Logger, message string, interr
 // so those still emit here (review finding, 2026-07-12).
 func (b *engineBuild) finish(logger lager.Logger, err error, succeeded bool, fromRunningStep bool) {
 	if errors.Is(err, context.Canceled) {
+		// An aborted build's pods are being taken down and are not asked
+		// about: an aborted build makes its Run one that is not admitted
+		// again. What its steps said is kept all the same.
+		if !b.keepLostRunWord(logger, false, false) {
+			return
+		}
 		b.saveStatus(logger, atc.StatusAborted)
 		logger.Info("aborted")
 
@@ -481,9 +540,9 @@ func (b *engineBuild) finish(logger lager.Logger, err error, succeeded bool, fro
 		//
 		// That word does not depend on what ended the build. A build that
 		// errored for a reason of its own beside such a run is errored like
-		// any other and keeps the word (besideLostRun), for whatever would
-		// run something in its Run's place.
-		mayBeAlive := exec.InterruptedRunMayBeAlive(err) || b.lostRuns.MayBeAlive()
+		// any other, and its row keeps the word (keepLostRunWord) for
+		// whatever would run something in its Run's place.
+		mayBeAlive := exec.InterruptedRunMayBeAlive(err) || b.lostRuns.MayBeAlive() || b.lostRunNoted.Load()
 		var ended *db.InterruptedBuild
 		if interruption, only := exec.EndedByInterruption(err); only {
 			ended = &db.InterruptedBuild{
@@ -502,13 +561,11 @@ func (b *engineBuild) finish(logger lager.Logger, err error, succeeded bool, fro
 			if !ended.CommandMayBeAlive {
 				ended.EarlierPodMayBeAlive = b.earlierPodMayBeAlive(logger)
 			}
-		} else if ended = b.besideLostRun(logger, atc.StatusErrored, mayBeAlive); ended != nil {
-			if interruption, _, ok := exec.InterruptionMessage(err); ok {
-				ended.Interruption = atc.BuildInterruption{
-					Reason: string(interruption.Reason), Pod: interruption.Pod, Node: interruption.Node,
-					CommandStarted: interruption.CommandStarted,
-				}
-			}
+		}
+		// The interruption's record carries the word for the build it alone
+		// ended; the row is told of it for every other.
+		if !b.keepLostRunWord(logger, mayBeAlive, ended == nil) {
+			return
 		}
 
 		b.endedOnLostExecutions = exec.EndedOnLostExecutions(err)
@@ -516,46 +573,28 @@ func (b *engineBuild) finish(logger lager.Logger, err error, succeeded bool, fro
 		logger.Info("errored", lager.Data{"error": err.Error()})
 
 	} else if succeeded {
+		// A build that succeeded past a step that left a lost run that may
+		// be alive -- under a `try`, an attempt gone past, a hook -- keeps
+		// that word: another job of its Run may end interrupted, and the Run
+		// is not admitted again beside it.
+		if !b.keepLostRunWord(logger, false, true) {
+			return
+		}
 		b.saveStatus(logger, atc.StatusSucceeded)
 		logger.Info("succeeded")
 
 	} else {
-		// A failed build a step of which left a lost run that may be alive
-		// keeps that word too: whatever waits on its Run admits nothing
-		// beside it.
-		b.saveStatusEndedBy(logger, atc.StatusFailed, b.besideLostRun(logger, atc.StatusFailed, false))
+		if !b.keepLostRunWord(logger, false, true) {
+			return
+		}
+		b.saveStatus(logger, atc.StatusFailed)
 		logger.Info("failed")
 	}
 }
 
-// besideLostRun is how a build that something other than an interruption
-// ended is finished when a lost run of it may be alive: with the status it
-// has, and that word (db.InterruptedBuild.EndedOtherwise). It is nil for a
-// build with no such run.
-//
-// mayBeAlive is what the plan's error said; the build's own record
-// (exec.LostRuns) is read here. A Run's build that was run before is also
-// asked about its pods, as a build ended by an interruption is: nothing
-// reruns a build that something else ended, so for a job's build the answer
-// would change nothing, but whatever waits on a Run admits a Run in its
-// place.
-func (b *engineBuild) besideLostRun(logger lager.Logger, status atc.BuildStatus, mayBeAlive bool) *db.InterruptedBuild {
-	mayBeAlive = mayBeAlive || b.lostRuns.MayBeAlive()
-	var earlier string
-	if !mayBeAlive {
-		if _, ofRun := b.build.PipelineRunID(); ofRun {
-			earlier = b.earlierPodMayBeAlive(logger)
-		}
-	}
-	if !mayBeAlive && earlier == "" {
-		return nil
-	}
-	return &db.InterruptedBuild{
-		CommandMayBeAlive:    mayBeAlive,
-		EarlierPodMayBeAlive: earlier,
-		EndedOtherwise:       db.BuildStatus(status),
-	}
-}
+// lostExecutionsAbortInterval is how often a build that is asking whether its
+// executions are lost looks for an abort.
+var lostExecutionsAbortInterval = 2 * time.Second
 
 // runOutputPendingInterval is how long a Run build's finish waits before
 // asking again whether its captures have settled.
@@ -566,9 +605,7 @@ func (b *engineBuild) saveStatus(logger lager.Logger, status atc.BuildStatus) {
 }
 
 // saveInterruptedStatus finishes the build errored; ended is the interruption
-// that alone ended it, or the word that a lost run of it may be alive beside
-// whatever else ended it (db.InterruptedBuild.EndedOtherwise), nil when
-// neither.
+// that alone ended it, nil when something else did.
 func (b *engineBuild) saveInterruptedStatus(logger lager.Logger, ended *db.InterruptedBuild) {
 	b.saveStatusEndedBy(logger, atc.StatusErrored, ended)
 }
@@ -638,7 +675,15 @@ func (b *engineBuild) finishOverRunOutput(logger lager.Logger, status atc.BuildS
 			// else ended is then finished by that interruption.
 			if !askedLost && status == atc.StatusErrored && b.lostExecutions != nil {
 				askedLost = true
-				if lost, closed := b.closeLostExecutions(logger, ended); closed {
+				lost, closed := b.closeLostExecutions(logger, ended)
+				// The asking can hold the finish for minutes. A build aborted
+				// meanwhile is finished aborted, whatever was closed: its
+				// user ended it, and neither it nor its Run is run again.
+				if b.abortRequested(logger) {
+					status = atc.StatusAborted
+					continue
+				}
+				if closed {
 					ended = lost
 					continue
 				}
@@ -673,8 +718,8 @@ func (b *engineBuild) finishOverRunOutput(logger lager.Logger, status atc.BuildS
 // An execution closed with its pod not shown dead makes the build one whose
 // lost run may be alive, which nothing is run beside: not a rerun, and not a
 // Run in its Run's place. That holds for a build that errored for a reason
-// of its own too, which is then finished errored with that word
-// (db.InterruptedBuild.EndedOtherwise).
+// of its own too: its row is told (noteLostRunMayBeAlive), and it is finished
+// errored like any other. closed is false when the row could not be told.
 //
 // closed is false, with no execution left open, when the executions the
 // build ended over all turned out to have an outcome and none is lost: the
@@ -682,15 +727,28 @@ func (b *engineBuild) finishOverRunOutput(logger lager.Logger, status atc.BuildS
 //
 // It can hold the finish for the grace the closer gives a pod that is being
 // taken and a ledger that does not answer. A web that drains stops waiting,
-// and the next web asks again from the top.
+// and the next web asks again from the top. An abort stops the wait too: the
+// build's own abort listener ended with its plan, so the flag is read here
+// while the closer waits.
 func (b *engineBuild) closeLostExecutions(logger lager.Logger, ended *db.InterruptedBuild) (*db.InterruptedBuild, bool) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go func() {
-		select {
-		case <-b.release:
-			cancel()
-		case <-ctx.Done():
+		abort := time.NewTicker(lostExecutionsAbortInterval)
+		defer abort.Stop()
+		for {
+			select {
+			case <-b.release:
+				cancel()
+				return
+			case <-ctx.Done():
+				return
+			case <-abort.C:
+				if b.abortRequested(logger) {
+					cancel()
+					return
+				}
+			}
 		}
 	}()
 
@@ -719,35 +777,29 @@ func (b *engineBuild) closeLostExecutions(logger lager.Logger, ended *db.Interru
 	// Whether a lost run of the build may be alive is read from every lost
 	// closure the build has, those a web before this one recorded included,
 	// and from what the plan's error and the build's own record said.
-	mayBeAlive := ended != nil && ended.CommandMayBeAlive
-	notShownDead := closed.Lost[0]
+	mayBeAlive := b.lostRuns.MayBeAlive() || b.lostRunNoted.Load() || (ended != nil && ended.CommandMayBeAlive)
 	for _, lost := range closed.Lost {
 		said := "an exact execution of this build was " + lostExecutionSentence(lost)
 		b.saveErrorEvent(logger, said, &event.Interruption{
 			Reason: lost.Interruption.Reason, Pod: lost.Interruption.Pod, Node: lost.Interruption.Node,
 			CommandStarted: lost.Interruption.CommandStarted,
 		})
-		if !lost.PodKnownDead && !mayBeAlive {
-			mayBeAlive, notShownDead = true, lost
+		if !lost.PodKnownDead {
+			mayBeAlive = true
 		}
 	}
 
-	switch {
-	case b.endedOnLostExecutions && (ended == nil || ended.EndedOtherwise != ""):
+	if b.endedOnLostExecutions && ended == nil {
 		// Nothing but the loss ended the build, now that its unresolved
 		// outcomes are closed as lost.
-		var earlier string
-		if ended != nil {
-			earlier = ended.EarlierPodMayBeAlive
-		}
-		ended = &db.InterruptedBuild{Interruption: closed.Lost[0].Interruption, EarlierPodMayBeAlive: earlier}
-	case ended == nil && mayBeAlive:
-		// The build also errored for a reason of its own. It is errored like
-		// any other, and says that a lost run of it may be alive.
-		ended = &db.InterruptedBuild{Interruption: notShownDead.Interruption, EndedOtherwise: db.BuildStatusErrored}
+		ended = &db.InterruptedBuild{Interruption: closed.Lost[0].Interruption}
 	}
-	if ended != nil && mayBeAlive {
-		ended.CommandMayBeAlive = true
+	if mayBeAlive {
+		if ended != nil {
+			ended.CommandMayBeAlive = true
+		} else if !b.noteLostRunMayBeAlive(logger) {
+			return ended, false
+		}
 	}
 	return ended, true
 }
@@ -772,21 +824,8 @@ func lostExecutionSentence(lost db.LostRunExecution) string {
 // restart falls between the two. The build's log already says which, written
 // with the status; here it is logged and counted.
 func (b *engineBuild) finishBuild(logger lager.Logger, status atc.BuildStatus, ended *db.InterruptedBuild) error {
-	if ended == nil || status == atc.StatusAborted || (ended.EndedOtherwise == "" && status != atc.StatusErrored) {
+	if ended == nil || status != atc.StatusErrored {
 		return b.build.Finish(db.BuildStatus(status))
-	}
-
-	if ended.EndedOtherwise != "" {
-		// Something else ended the build too: it is finished with the
-		// status it has now, and keeps only the word that a lost run of it
-		// may be alive.
-		beside := *ended
-		beside.EndedOtherwise = db.BuildStatus(status)
-		_, err := b.build.FinishInterrupted(beside)
-		if err == nil {
-			logger.Info("finished-beside-a-lost-run-that-may-be-alive", lager.Data{"status": status, "interruption": ended.Interruption})
-		}
-		return err
 	}
 
 	rerun, err := b.build.FinishInterrupted(*ended)

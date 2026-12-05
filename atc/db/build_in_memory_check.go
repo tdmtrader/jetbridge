@@ -423,10 +423,7 @@ func (b *inMemoryCheckBuild) AcquireTrackingLock(logger lager.Logger, interval t
 // FinishInterrupted finishes the check errored. A check keeps no build row
 // to record the interruption on and is never rerun: it runs again on its
 // interval.
-func (b *inMemoryCheckBuild) FinishInterrupted(ended InterruptedBuild) (InterruptionRerun, error) {
-	if ended.EndedOtherwise != "" {
-		return InterruptionRerun{}, b.Finish(ended.EndedOtherwise)
-	}
+func (b *inMemoryCheckBuild) FinishInterrupted(InterruptedBuild) (InterruptionRerun, error) {
 	return InterruptionRerun{Refusal: RerunRefusedNoJob}, b.Finish(BuildStatusErrored)
 }
 
@@ -579,6 +576,13 @@ func (b *inMemoryCheckBuild) IsAbortedInDB() (bool, error) {
 
 // HasStepContainers is false: an in-memory check build is not resumed by
 // another web, and is never rerun.
+// NoteLostRunMayBeAlive records nothing: a check has no Run, and runs again
+// on its interval.
+func (b *inMemoryCheckBuild) NoteLostRunMayBeAlive() error { return nil }
+
+// LostRunMayBeAlive is false, as nothing is recorded.
+func (b *inMemoryCheckBuild) LostRunMayBeAlive() (bool, error) { return false, nil }
+
 func (b *inMemoryCheckBuild) HasStepContainers() (bool, error) {
 	return false, nil
 }

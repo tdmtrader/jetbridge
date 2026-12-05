@@ -64,12 +64,6 @@ type BuildInterruption struct {
 	// false`, or its config could not be read to tell: the job is gone, or
 	// its config does not parse.
 	RepeatOff bool `json:"repeat_off,omitempty"`
-	// EndedOtherwise is true when something other than an interruption ended
-	// the build too: it errored for a reason of its own, or failed. Such a
-	// build is not one ended by an interruption, and it keeps this record for
-	// one thing only: LostRunMayBeAlive, which holds whatever ended the
-	// build.
-	EndedOtherwise bool `json:"ended_otherwise,omitempty"`
 }
 
 type RerunOfBuild struct {

@@ -196,6 +196,16 @@ type Build interface {
 	// that ended it and, in the same transaction, creates its automatic rerun
 	// when it is due one (see InterruptionRerun).
 	FinishInterrupted(InterruptedBuild) (InterruptionRerun, error)
+	// NoteLostRunMayBeAlive records that a step of the build left a lost
+	// run that may still be running its command. It is written when that is
+	// learnt, not with the build's status, so it holds whatever the build
+	// ends as -- succeeded and aborted included -- and whoever finishes it;
+	// the build's Run reads it when the Run publishes (ADR-0017). Saying it
+	// twice changes nothing.
+	NoteLostRunMayBeAlive() error
+	// LostRunMayBeAlive reads, from the database, whether the build was
+	// said to have left such a run: by this run of it or by a web before.
+	LostRunMayBeAlive() (bool, error)
 
 	Variables(lager.Logger, creds.Secrets, creds.VarSourcePool) (vars.Variables, error)
 
@@ -822,12 +832,16 @@ func (b *build) finish(ctx context.Context, status BuildStatus, cancellation *ru
 		// (runInterruption).
 		lost.Interruption.LostRunMayBeAlive = lost.CommandMayBeAlive || lost.EarlierPodMayBeAlive != ""
 		lost.Interruption.RepeatOff = lost.optedOut || lost.unreadable != nil || lost.jobGone
-		lost.Interruption.EndedOtherwise = lost.EndedOtherwise != ""
 		recorded, err := json.Marshal(lost.Interruption)
 		if err != nil {
 			return err
 		}
 		updateBuilder = updateBuilder.Set("interruption", recorded)
+		// The word is the build's whatever it ends as (NoteLostRunMayBeAlive);
+		// a build ended by the interruption says it here too.
+		if lost.Interruption.LostRunMayBeAlive {
+			updateBuilder = updateBuilder.Set("lost_run_may_be_alive", true)
+		}
 	}
 
 	err = updateBuilder.RunWith(tx).
@@ -1167,9 +1181,21 @@ func (b *build) IsAbortedInDB() (bool, error) {
 	return aborted, nil
 }
 
+func (b *build) NoteLostRunMayBeAlive() error {
+	_, err := b.conn.Exec(`UPDATE builds SET lost_run_may_be_alive = true WHERE id = $1 AND NOT lost_run_may_be_alive`, b.id)
+	return err
+}
+
+func (b *build) LostRunMayBeAlive() (bool, error) {
+	var said bool
+	err := b.conn.QueryRow(`SELECT lost_run_may_be_alive FROM builds WHERE id = $1`, b.id).Scan(&said)
+	return said, err
+}
+
 // HasStepContainers reports whether a container row exists for a step of the
 // build. A step's container is recorded before its pod is made, so a build
 // with none has no pod of an earlier run of any of its steps.
+
 func (b *build) HasStepContainers() (bool, error) {
 	var has bool
 	err := b.conn.QueryRow(`SELECT EXISTS(SELECT 1 FROM containers WHERE build_id = $1)`, b.id).Scan(&has)
