@@ -647,9 +647,14 @@ func (r *Reaper) deleteStepDir(ctx context.Context, logger lager.Logger, handle,
 // and touches no source: the capture's step directory is on the node, held.
 // The Pod stays in the retained set for this sweep; once it is gone, the
 // next sweep finds no Pod, as it would after Wait's own delete.
+//
+// A step Job's pod is owed nothing: its command is its main container, so it
+// terminates by itself and the seal sees that. It is never deleted here -- a
+// step pod goes only through its Job, with its build -- and until then its
+// terminated status is what a web resuming the step reads.
 func (r *Reaper) releaseCapturedPods(ctx context.Context, logger lager.Logger, retained []metav1.ObjectMeta) {
 	for _, podMeta := range retained {
-		if podMeta.Annotations[captureStepAnnotation] == "" || podMeta.DeletionTimestamp != nil {
+		if podMeta.Annotations[captureStepAnnotation] == "" || podMeta.DeletionTimestamp != nil || owningStepJob(podMeta) != "" {
 			continue
 		}
 		err := r.clientset.CoreV1().Pods(r.cfg.Namespace).Delete(ctx, podMeta.Name, metav1.DeleteOptions{})
