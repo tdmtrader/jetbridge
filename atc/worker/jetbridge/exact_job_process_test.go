@@ -1012,6 +1012,83 @@ var _ = Describe("An exact execution on the job step runtime", func() {
 		return NewOutputSource(clientset, config, harness.Signer)
 	}
 
+	// Under the job step runtime the web is to run with no exec transport at
+	// all. Every spec in this file has none, and these say so: the step's
+	// container and the Run's view of the node both hold a nil executor, so
+	// anything that reached for it would be a nil dereference. One step of
+	// each kind is run, attached to, interrupted and recovered by a Run's
+	// cancellation, attached to again once it is over, and resumed by a web
+	// that restarted. The ordinary kinds are in job_runtime_no_exec_test.go.
+	DescribeTable("needs no exec transport",
+		func(kind db.ContainerType) {
+			setUp(kind)
+			Expect(container.executor).To(BeNil(), "the fixture has an exec transport; the spec would prove nothing")
+			source := outputSource()
+			Expect(source.executor).To(BeNil(), "the Run's source has an exec transport; the spec would prove nothing")
+
+			done := start()
+			_, err := container.Attach(ctx, "exact-job-handle", runtime.ProcessIO{})
+			Expect(err).To(HaveOccurred(), "Attach answered for a step that has not started")
+			Expect(fetch("tok-main")).To(Equal(http.StatusOK))
+			start := recorded()[0]
+			Expect(start.ProcessIdentity).To(Equal(executioncontrol.ProcessIdentity("job-v1:uid-" + jobName)))
+
+			// The Run's cancellation, from a web with no step in hand.
+			_, err = source.RecoverExecutionOutcome(ctx, "node-1", start)
+			Expect(err).To(MatchError(output.ErrUnresolved), "a running command was recovered")
+			Expect(source.InterruptExecution(ctx, "node-1", start)).To(Succeed())
+			kubeletEndsOnDeadline(mainPod, 143)
+			recovered, err := source.RecoverExecutionOutcome(ctx, "node-1", start)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(recovered.Classification.Authoritative()).To(BeTrue())
+
+			// The step's own Wait, an attach to the finished step, and a web
+			// that restarted all read the same closed outcome.
+			var finished waited
+			Eventually(done, 15*time.Second).Should(Receive(&finished))
+			Expect(finished.err).ToNot(HaveOccurred())
+			Expect(finished.result.ExitStatus).To(Equal(143))
+			if attached, err := container.Attach(ctx, "exact-job-handle", runtime.ProcessIO{}); err == nil {
+				result, err := attached.Wait(ctx)
+				Expect(err).ToNot(HaveOccurred())
+				Expect(result.ExitStatus).To(Equal(143))
+			}
+			resumed := restartWeb()
+			var again waited
+			Eventually(resumed, 15*time.Second).Should(Receive(&again))
+			Expect(again.err).ToNot(HaveOccurred())
+			Expect(again.result.ExitStatus).To(Equal(143))
+		},
+		Entry("an exact task", db.ContainerTypeTask),
+		Entry("an exact check", db.ContainerTypeCheck),
+		Entry("an exact get", db.ContainerTypeGet),
+		Entry("an exact put", db.ContainerTypePut),
+	)
+
+	DescribeTable("needs no exec transport to stop a step that is aborted",
+		func(kind db.ContainerType) {
+			setUp(kind)
+			Expect(container.executor).To(BeNil(), "the fixture has an exec transport; the spec would prove nothing")
+			waitCtx, abort := context.WithCancel(ctx)
+			defer abort()
+			_, done := startWith(waitCtx)
+			Expect(fetch("tok-main")).To(Equal(http.StatusOK))
+
+			abort()
+			kubeletEndsOnDeadline(mainPod, 143)
+			var finished waited
+			Eventually(done, 15*time.Second).Should(Receive(&finished))
+			Expect(errors.Is(finished.err, ErrExactOutcomeUnresolved)).To(BeFalse(), "the stop left the outcome unresolved: %v", finished.err)
+			closed := classify()
+			Expect(closed.Classification.Authoritative()).To(BeTrue())
+			Expect(closed.Acknowledgement.Outcome.ExitCode).To(Equal(143))
+		},
+		Entry("an exact task", db.ContainerTypeTask),
+		Entry("an exact check", db.ContainerTypeCheck),
+		Entry("an exact get", db.ContainerTypeGet),
+		Entry("an exact put", db.ContainerTypePut),
+	)
+
 	Describe("stopping", func() {
 		It("stops an aborted task through the node and the pod's deadline, and records how it ended", func() {
 			clientset.PrependReactor("patch", "pods", func(action k8stesting.Action) (bool, k8sruntime.Object, error) {
