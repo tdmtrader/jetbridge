@@ -103,6 +103,12 @@ func (c *Container) runExactAsJob(ctx context.Context, processID string, spec ru
 	existing, err := c.stepJob(ctx)
 	switch {
 	case err == nil:
+		// Whose Job it is comes first: another execution's is not this one's
+		// to re-admit, and a refusal of its privilege would be said of the
+		// wrong step.
+		if err := c.ownsExactStepJob(existing); err != nil {
+			return nil, err
+		}
 		// The resumed Job passes the step pod admission again before anything
 		// is done for it. A refusal deletes nothing and replaces nothing: the
 		// Job may have started its command, and it is not this path's to
@@ -116,9 +122,6 @@ func (c *Container) runExactAsJob(ctx context.Context, processID string, spec ru
 			return nil, err
 		}
 		if err := c.readmitStepJob(ctx, existing, allowance); err != nil {
-			return nil, err
-		}
-		if err := c.ownsExactStepJob(existing); err != nil {
 			return nil, err
 		}
 		// A web that died between creating the Job and unsuspending it left
@@ -159,33 +162,47 @@ func (c *Container) runExactAsJob(ctx context.Context, processID string, spec ru
 // its own, registered before the Job exists so its pod never asks for nothing.
 func (p *jobProcess) startExactJob(ctx context.Context) error {
 	c := p.container
-	job, allowance, err := c.buildExactStepJob(p.spec)
+	job, _, err := c.buildExactStepJob(p.spec)
 	if err != nil {
 		return err
 	}
 	e := newExactJobExecution(c, p.id, p.spec, p.processIO, "")
 	c.envelopes.RegisterWithStartGate(c.podName, StepEnvelope{Stdin: p.stdin}, e.startGate())
-	// The envelope is the start gate's, not createStepJob's to publish: a Job
-	// of this name that appeared meanwhile is never this execution's (it is
-	// refused below whatever re-admission says), and the gate serves nothing
-	// before this execution's own Wait admits it (beforeServe), which an
-	// error here never reaches.
-	created, err := c.createStepJob(ctx, job, allowance, nil)
-	if err == nil && !created {
-		err = fmt.Errorf("step job %q appeared while an exact execution's Job was being made", c.podName)
-	}
+	// The envelope is the start gate's, not the creation's to publish: the
+	// gate serves nothing before this execution's own Wait admits it
+	// (beforeServe), which an error here never reaches.
+	created, err := c.createExactStepJob(ctx, job)
 	if err != nil {
 		c.envelopes.Forget(c.podName)
 		return err
 	}
-	c.mu.RLock()
-	uid := c.jobUID
-	c.mu.RUnlock()
 	e.mu.Lock()
-	e.jobUID = uid
+	e.jobUID = created
 	e.mu.Unlock()
-	p.exact, p.jobUID = e, uid
+	p.exact, p.jobUID = e, created
 	return nil
+}
+
+// createExactStepJob creates an exact execution's step Job and unsuspends it:
+// a plain create. The job runtime's own creation (createStepJob) follows a
+// running Job of the same name and replaces a finished one, which is right
+// for a step that may be run again and never for an exact execution. A Job
+// that appeared since runExactAsJob looked -- another web running the same
+// step -- may have started the command, so it is left exactly as it is and
+// the step errors; the Run that comes back to the container resumes it
+// through runExactAsJob, where its ownership and its admission are checked.
+func (c *Container) createExactStepJob(ctx context.Context, job *batchv1.Job) (types.UID, error) {
+	created, err := c.clientset.BatchV1().Jobs(c.config.Namespace).Create(ctx, job, metav1.CreateOptions{})
+	if apierrors.IsAlreadyExists(err) {
+		return "", fmt.Errorf("step job %q appeared while an exact execution's Job was being made: it is neither followed, replaced nor deleted", job.Name)
+	}
+	if err != nil {
+		return "", fmt.Errorf("create step job: %w", err)
+	}
+	if err := c.launchCreatedStepJob(ctx, created, nil); err != nil {
+		return "", err
+	}
+	return created.UID, nil
 }
 
 // buildExactStepJob is buildStepJob for an exact execution: the Job and its
@@ -221,7 +238,7 @@ func (c *Container) buildExactStepJob(spec runtime.ProcessSpec) (*batchv1.Job, p
 // stop.
 func (c *Container) ownsExactStepJob(job *batchv1.Job) error {
 	execution := string(c.containerSpec.ExecutionControl.Identity.ExecutionID)
-	if made := job.Labels[exactExecutionLabelKey]; made != execution || execution == "" {
+	if made := job.Labels[exactExecutionLabelKey]; made != execution {
 		return fmt.Errorf("step job %q is already there and was not made for exact execution %q (it names %q): it is neither resumed, replaced nor deleted",
 			job.Name, execution, made)
 	}

@@ -119,7 +119,11 @@ func (c *Container) answerComesWithOutcome() bool {
 }
 
 // stepJobPodAnswers reports whether a step Job's pod runs a resource command:
-// buildStepJob gives the answer directory to exactly those.
+// buildStepJob gives the answer directory to exactly those. The kind is read
+// off the pod because a Run's recovery of an outcome has only the pod, no
+// container (exact_job_recovery.go), and it and the step's own Wait must
+// record the same exit for a start never delivered: the ledger refuses a
+// second outcome that differs from the first.
 func stepJobPodAnswers(pod *corev1.Pod) bool {
 	for _, volume := range pod.Spec.Volumes {
 		if volume.Name == answerVolumeName {
@@ -363,52 +367,64 @@ func (c *Container) createStepJob(ctx context.Context, job *batchv1.Job, allowan
 		if err != nil {
 			return false, fmt.Errorf("create step job: %w", err)
 		}
-		if created.Spec.Suspend == nil || !*created.Spec.Suspend {
-			return false, errors.New("step job was not created suspended")
-		}
-		// The Job is suspended: nothing of it runs yet. A pod of an earlier
-		// run of the step may be there with no Job of this name (an
-		// interrupted Wait deletes its Job on the way out, and the pod is
-		// still terminating). This Job is then never started: it is deleted
-		// again, and the step ends with that pod's interruption
-		// (earlier_run.go).
-		if lost := c.earlierRunLeft(ctx, created.UID); lost != nil {
-			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-			if delErr := deleteStepJob(cleanupCtx, c.clientset, c.config.Namespace, created.Name, created.UID); delErr != nil {
-				logger.Error("failed-to-delete-step-job-not-started-beside-an-earlier-run", delErr)
-			}
-			cancel()
-			return false, lost
-		}
-		c.madeRun.Store(true)
-		c.mu.Lock()
-		c.jobUID = created.UID
-		c.jobPodName = ""
-		c.mu.Unlock()
-		// The task's params Secret, owned by the Job, before the Job can have
-		// a pod that reads it. A Job whose Secret cannot be made never ran,
-		// and is deleted.
-		if err := c.ensureStepJobEnvSecret(ctx, created.Name, created.UID); err != nil {
-			if delErr := deleteStepJob(ctx, c.clientset, c.config.Namespace, created.Name, created.UID); delErr != nil {
-				logger.Error("failed-to-delete-step-job-without-its-secret", delErr)
-			}
-			c.mu.Lock()
-			c.jobUID = ""
-			c.mu.Unlock()
+		if err := c.launchCreatedStepJob(ctx, created, publish); err != nil {
 			return false, err
-		}
-		if publish != nil {
-			publish()
-		}
-		// The Job that is started is the one made and looked beside above:
-		// the patch names its UID, and the API server refuses it for a Job
-		// of this name that is another.
-		patch := []byte(fmt.Sprintf(`{"metadata":{"uid":%q},"spec":{"suspend":false}}`, string(created.UID)))
-		if _, err := c.clientset.BatchV1().Jobs(c.config.Namespace).Patch(ctx, job.Name, types.MergePatchType, patch, metav1.PatchOptions{}); err != nil {
-			return false, fmt.Errorf("unsuspend step job: %w", err)
 		}
 		return true, nil
 	}
+}
+
+// launchCreatedStepJob takes a step Job this web has just created, suspended,
+// to the point where it may have a pod: the container remembers it, its
+// params Secret exists, its envelope is published, and it is unsuspended.
+func (c *Container) launchCreatedStepJob(ctx context.Context, created *batchv1.Job, publish func()) error {
+	logger := lagerctx.FromContext(ctx).Session("create-step-job", lagerData(c))
+	if created.Spec.Suspend == nil || !*created.Spec.Suspend {
+		return errors.New("step job was not created suspended")
+	}
+	// The Job is suspended: nothing of it runs yet. A pod of an earlier
+	// run of the step may be there with no Job of this name (an
+	// interrupted Wait deletes its Job on the way out, and the pod is
+	// still terminating). This Job is then never started: it is deleted
+	// again, and the step ends with that pod's interruption
+	// (earlier_run.go). An exact execution is never repeated in place and
+	// is asked nothing here (repeatedInPlace).
+	if lost := c.earlierRunLeft(ctx, created.UID); lost != nil {
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		if delErr := deleteStepJob(cleanupCtx, c.clientset, c.config.Namespace, created.Name, created.UID); delErr != nil {
+			logger.Error("failed-to-delete-step-job-not-started-beside-an-earlier-run", delErr)
+		}
+		cancel()
+		return lost
+	}
+	c.madeRun.Store(true)
+	c.mu.Lock()
+	c.jobUID = created.UID
+	c.jobPodName = ""
+	c.mu.Unlock()
+	// The task's params Secret, owned by the Job, before the Job can have
+	// a pod that reads it. A Job whose Secret cannot be made never ran,
+	// and is deleted.
+	if err := c.ensureStepJobEnvSecret(ctx, created.Name, created.UID); err != nil {
+		if delErr := deleteStepJob(ctx, c.clientset, c.config.Namespace, created.Name, created.UID); delErr != nil {
+			logger.Error("failed-to-delete-step-job-without-its-secret", delErr)
+		}
+		c.mu.Lock()
+		c.jobUID = ""
+		c.mu.Unlock()
+		return err
+	}
+	if publish != nil {
+		publish()
+	}
+	// The Job that is started is the one made and looked beside above:
+	// the patch names its UID, and the API server refuses it for a Job
+	// of this name that is another.
+	patch := []byte(fmt.Sprintf(`{"metadata":{"uid":%q},"spec":{"suspend":false}}`, string(created.UID)))
+	if _, err := c.clientset.BatchV1().Jobs(c.config.Namespace).Patch(ctx, created.Name, types.MergePatchType, patch, metav1.PatchOptions{}); err != nil {
+		return fmt.Errorf("unsuspend step job: %w", err)
+	}
+	return nil
 }
 
 // stepJobFinished reads the existing Job of this step's name and reports
@@ -741,6 +757,12 @@ func (c *Container) runAsJob(ctx context.Context, spec runtime.ProcessSpec, pio 
 // pod yet, is answered with an error so the engine falls through to Run,
 // which finds the existing Job and follows it.
 func (c *Container) attachJob(ctx context.Context, processID string) (runtime.Process, error) {
+	// An exact resource command's exit status is not all of its result, so
+	// nothing about its pod can answer for it here: Run resumes the Job, and
+	// reports the ledger's outcome with the answer.
+	if c.answerComesWithOutcome() {
+		return nil, fmt.Errorf("attach: exact step job %q runs a resource command, whose answer is read with its outcome", c.podName)
+	}
 	pod, err := c.findJobPod(ctx)
 	if err != nil {
 		if errors.Is(err, errJobPodNotFound) && !c.exactExecution() {
@@ -764,11 +786,6 @@ func (c *Container) attachJob(ctx context.Context, processID string) (runtime.Pr
 			c.forgetEnvelope()
 			return &interruptedProcess{id: processID, err: lost, container: c}, nil
 		}
-	}
-	// An exact resource command's exit status is not all of its result: Run
-	// resumes the Job, and reports the ledger's outcome with the answer.
-	if c.answerComesWithOutcome() {
-		return nil, fmt.Errorf("attach: exact step job %q runs a resource command, whose answer is read with its outcome", c.podName)
 	}
 	if statusStr, ok := pod.Annotations[exitStatusAnnotationKey]; ok {
 		if status, err := strconv.Atoi(statusStr); err == nil {
