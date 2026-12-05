@@ -189,6 +189,7 @@ var _ = Describe("Running an interrupted step again on the exec runtime", func()
 
 			_, err := run(&runtime.Repeat{Number: 1, ID: "r1", LostNodes: []string{"node-1"}})
 			Expect(errors.Is(err, runtime.ErrRepeatNotStarted)).To(BeTrue(), "got %v", err)
+			Expect(errors.Is(err, runtime.ErrEarlierRunMayBeAlive)).To(BeTrue(), "got %v", err)
 			Expect(err).To(MatchError(ContainSubstring("on node node-1, has not ended and has not left the API")))
 			Expect(err).To(MatchError(ContainSubstring("may still be running the command")))
 
