@@ -119,8 +119,8 @@ func (factory *coreStepFactory) GetStep(
 	return exec.LogError(factory.repeatInterrupted(getStep, db.ContainerTypeGet, plan.Get.NoRepeatOnNodeLoss, delegateFactory), delegateFactory)
 }
 
-// repeatInterrupted makes a task, a get, a put or a check one that is run
-// again in place when an interruption takes its pod
+// repeatInterrupted makes a task, a get or a put one that is run again in
+// place when an interruption takes its pod
 // (exec.RepeatInterruptedStep).
 //
 // It goes directly around the step and inside LogError, and so inside each
@@ -196,7 +196,13 @@ func (factory *coreStepFactory) CheckStep(
 		checkOpts...,
 	)
 
-	return exec.LogError(factory.repeatInterrupted(checkStep, db.ContainerTypeCheck, false, delegateFactory), delegateFactory)
+	// A check runs its own command again after an interruption
+	// (exec.CheckStep), so it is not wrapped. In a Run's build it is told
+	// not to.
+	if delegateFactory.build != nil && delegateFactory.build.RunJobName() != "" {
+		return exec.LogError(exec.WithoutInterruptionRepeats(checkStep), delegateFactory)
+	}
+	return exec.LogError(checkStep, delegateFactory)
 }
 
 func (factory *coreStepFactory) TaskStep(

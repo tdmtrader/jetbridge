@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"time"
 
 	"code.cloudfoundry.org/clock"
@@ -75,6 +76,7 @@ type recordingCheckDelegate struct {
 	configs                 []db.ResourceConfig
 	pointedScopes           []db.ResourceConfigScope
 	startTimeUpdates        []checkStartTimeUpdate
+	endTimeUpdates          []bool
 	lockReleases            int
 	span                    trace.Span
 }
@@ -126,6 +128,11 @@ func (delegate *recordingCheckDelegate) WaitToRun(ctx context.Context, scope db.
 		return nil, run, err
 	}
 	return releaseCountingLock{Lock: acquired, releases: &delegate.lockReleases}, run, err
+}
+
+func (delegate *recordingCheckDelegate) UpdateScopeLastCheckEndTime(scope db.ResourceConfigScope, succeeded bool) (bool, error) {
+	delegate.endTimeUpdates = append(delegate.endTimeUpdates, succeeded)
+	return delegate.CheckDelegate.UpdateScopeLastCheckEndTime(scope, succeeded)
 }
 
 func (delegate *recordingCheckDelegate) PointToCheckedConfig(scope db.ResourceConfigScope) error {
@@ -741,16 +748,6 @@ var _ = Describe("CheckStep", func() {
 						}))
 					})
 
-					Context("when the check is run again after an interruption", func() {
-						BeforeEach(func() {
-							ctx = runtime.WithRepeat(ctx, runtime.Repeat{Number: 1, LostNodes: []string{"spot-1"}})
-						})
-
-						It("tells the runtime which repeat this is and which nodes were lost", func() {
-							Expect(chosenContainer.Spec.Repeat).To(Equal(&runtime.Repeat{Number: 1, LostNodes: []string{"spot-1"}}))
-						})
-					})
-
 					It("does not set the workdir", func() {
 						Expect(chosenContainer.Spec.Dir).To(Equal(""))
 					})
@@ -947,6 +944,107 @@ var _ = Describe("CheckStep", func() {
 				// Finished is for script success/failure, whereas this is an error
 				It("does not emit a Finished event", func() {
 					Expect(execBuildFinishEvents(fixture, realBuild)).To(BeEmpty())
+				})
+			})
+
+			// A check whose pod is lost is run again inside the step: under
+			// the lock it already holds, past the interval gate it already
+			// passed, and before the scope is told the check ended. Told at
+			// the interruption, the scope would say a check just ended and
+			// the step, run again from the top, would not run at all.
+			Context("when the check's pod is lost with its node", func() {
+				var (
+					runs    int
+					repeats []*runtime.Repeat
+					lost    int
+				)
+
+				BeforeEach(func() {
+					runs, repeats = 0, nil
+					chosenContainer.ProcessDefs[0].Stub.Call = func(_ context.Context, process *runtimetest.Process) (runtime.ProcessResult, error) {
+						runs++
+						repeats = append(repeats, chosenContainer.Spec.Repeat)
+						if runs <= lost {
+							return runtime.ProcessResult{}, runtime.NewInterruptionError(runtime.Interruption{
+								Reason: runtime.InterruptionPreempted, Pod: "check-pod", Node: fmt.Sprintf("spot-%d", runs), CommandStarted: true,
+							}, errors.New("pod interrupted"))
+						}
+						_, _ = io.WriteString(process.Stdout(), `[{"ref":"v1"}]`)
+						return runtime.ProcessResult{}, nil
+					}
+					// One process for each run the budget allows.
+					definition := chosenContainer.ProcessDefs[0]
+					chosenContainer.ProcessDefs = append(chosenContainer.ProcessDefs, definition, definition)
+				})
+
+				Context("once", func() {
+					BeforeEach(func() { lost = 1 })
+
+					It("runs the check again in a container that is a repeat, and succeeds", func() {
+						Expect(stepErr).ToNot(HaveOccurred())
+						Expect(stepOk).To(BeTrue())
+						Expect(runs).To(Equal(2))
+						Expect(fakePool.FindOrSelectWorkerCallCount()).To(Equal(2))
+						Expect(repeats[0]).To(BeNil())
+						Expect(repeats[1].Number).To(Equal(1))
+						Expect(repeats[1].LostNodes).To(Equal([]string{"spot-1"}))
+					})
+
+					It("tells the scope the check ended once, and that it succeeded", func() {
+						Expect(delegate.endTimeUpdates).To(Equal([]bool{true}))
+						lastCheck, err := resourceConfigScope.LastCheck()
+						Expect(err).NotTo(HaveOccurred())
+						Expect(lastCheck.Succeeded).To(BeTrue())
+					})
+
+					It("says so in the check's log, and holds the lock throughout", func() {
+						Expect(execBuildLog(fixture, realBuild, event.OriginSourceStderr)).To(ContainSubstring("running the step again on another node (repeat 1 of 2)"))
+						Expect(delegate.lockReleases).To(Equal(1))
+					})
+				})
+
+				Context("three times", func() {
+					BeforeEach(func() { lost = 3 })
+
+					It("ends errored with the interruption as its typed cause", func() {
+						Expect(runs).To(Equal(3))
+						interruption, ok := runtime.InterruptionOf(stepErr)
+						Expect(ok).To(BeTrue(), "got %v", stepErr)
+						Expect(interruption.Node).To(Equal("spot-3"))
+						Expect(stepErr).To(MatchError(ContainSubstring("nodes spot-1, spot-2, spot-3")))
+					})
+
+					It("tells the scope the check ended once, and that it did not succeed", func() {
+						Expect(delegate.endTimeUpdates).To(Equal([]bool{false}))
+					})
+				})
+
+				Context("under a step that turned repeats off", func() {
+					BeforeEach(func() {
+						lost = 1
+						ctx = exec.ContextWithoutInterruptionRepeats(ctx)
+					})
+
+					It("is not run again, and tells the scope once", func() {
+						Expect(runs).To(Equal(1))
+						_, ok := runtime.InterruptionOf(stepErr)
+						Expect(ok).To(BeTrue(), "got %v", stepErr)
+						Expect(delegate.endTimeUpdates).To(Equal([]bool{false}))
+					})
+				})
+
+				Context("when the step it runs inside is itself a repeat", func() {
+					BeforeEach(func() {
+						lost = 1
+						ctx = runtime.WithRepeat(ctx, runtime.Repeat{Number: 2, ID: "the-task's", LostNodes: []string{"task-node"}})
+					})
+
+					It("does not take the outer step's repeat for its own", func() {
+						Expect(repeats[0]).To(BeNil())
+						Expect(repeats[1].Number).To(Equal(1))
+						Expect(repeats[1].ID).ToNot(Equal("the-task's"))
+						Expect(repeats[1].LostNodes).To(Equal([]string{"spot-1"}))
+					})
 				})
 			})
 
