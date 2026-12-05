@@ -77,7 +77,9 @@ type Container struct {
 	storageBackend  StorageBackend
 	// lookedUp is true when the Container was built by LookupContainer
 	// (fly hijack/intercept). Such a Container has no ContainerSpec -- it can
-	// only attach to a pod some step already created, never build one.
+	// only attach to a pod some step already created, never build one. Its
+	// Run starts nothing InterceptRefusal refuses, so under the job step
+	// runtime it execs nothing.
 	lookedUp bool
 	// reused is true when FindOrCreateContainer found an existing container
 	// in the DB (crash-recovery path). In DaemonSet mode this means the
@@ -214,7 +216,39 @@ func newContainer(
 	}
 }
 
+// InterceptRefusal is why this worker's configuration takes no intercept into
+// a container, or nil when it takes one. It is the one place that decides it,
+// and it reads only the configuration, never the pod: under the job step
+// runtime no intercept is exec'd into a step's pod, whichever runtime made the
+// pod (a step Job's, a pause pod left from before a switch to job, a Run-owned
+// exact execution's pause pod) and whether or not this web holds an exec
+// transport. The operator debugs with kubectl exec instead. The API asks
+// it before it opens an intercept session; Run asks it of a looked-up
+// container before anything else, so no looked-up container reaches an exec
+// the configuration refuses.
+func (c *Container) InterceptRefusal() error {
+	if c.config.StepRuntime == StepRuntimeJob {
+		return runtime.InterceptRefusedError{Message: fmt.Sprintf(
+			"intercept refused for container %[1]q: this web runs steps under the job step runtime "+
+				"(--kubernetes-step-runtime=job), which starts no process in a step's pod for an intercept.\n"+
+				"To debug the step, exec into its pod under your own Kubernetes permissions while the pod is still there:\n"+
+				"  kubectl -n %[2]s get pods -l %[3]s=%[1]s\n"+
+				"  kubectl -n %[2]s exec -it <pod> -c %[4]s -- sh",
+			c.handle, c.config.Namespace, handleLabelKey, mainContainerName)}
+	}
+	if c.executor == nil {
+		return runtime.InterceptRefusedError{Message: fmt.Sprintf(
+			"container %q cannot be intercepted: worker %q has no exec transport configured", c.handle, c.workerName)}
+	}
+	return nil
+}
+
 func (c *Container) Run(ctx context.Context, spec runtime.ProcessSpec, io runtime.ProcessIO) (runtime.Process, error) {
+	if c.lookedUp {
+		if err := c.InterceptRefusal(); err != nil {
+			return nil, err
+		}
+	}
 	if c.checkStart != nil {
 		if err := c.checkStart(ctx); err != nil {
 			return nil, err
@@ -282,12 +316,6 @@ func (c *Container) Run(ctx context.Context, spec runtime.ProcessSpec, io runtim
 	// create a fresh one. Otherwise create a new pause pod.
 	if execMode {
 		podName := c.podName
-		if c.lookedUp {
-			// On a job-runtime worker the step's pod is its Job's.
-			if name, err := c.resolvePodName(ctx); err == nil {
-				podName = name
-			}
-		}
 		existingPod, getErr := c.clientset.CoreV1().Pods(c.config.Namespace).Get(ctx, podName, metav1.GetOptions{})
 		needsCreate := getErr != nil // pod doesn't exist
 		if getErr == nil && !c.lookedUp && !podTerminal(existingPod) {
@@ -417,12 +445,9 @@ func (c *Container) Run(ctx context.Context, spec runtime.ProcessSpec, io runtim
 		return process, nil
 	}
 
-	if c.lookedUp {
-		return nil, fmt.Errorf("container %q cannot be intercepted: worker %q has no exec transport configured", c.handle, c.workerName)
-	}
-
 	// Fallback direct mode: only used when no executor is configured
-	// (e.g. tests that don't set up SPDY). Bakes command into Pod spec.
+	// (e.g. tests that don't set up SPDY). Bakes command into Pod spec. A
+	// looked-up container never gets here: InterceptRefusal turned it away.
 	var pod *corev1.Pod
 	pod, err = c.createPod(ctx, spec)
 	if err != nil {
