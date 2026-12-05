@@ -44,9 +44,10 @@ type jobProcess struct {
 	// answer is set for a resource command, whose stdout the launcher wrote
 	// to the step's answer directory rather than to the container log.
 	answer bool
-	// exact is an exact task's control state for its current Job
+	// exact is an exact execution's control state for its current Job
 	// (exact_job_process.go); nil for every other step. The rest is what an
-	// exact task's Wait needs to make another Job for it (exact_job_wait.go).
+	// exact execution's Wait needs to make another Job for it
+	// (exact_job_wait.go).
 	exact           *exactJobExecution
 	spec            runtime.ProcessSpec
 	stdin           []byte

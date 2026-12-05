@@ -1,6 +1,7 @@
 package jetbridge
 
-// An exact execution's task on the job step runtime: its start gate.
+// An exact execution on the job step runtime -- a task, check, get or put --
+// and its start gate.
 //
 // The exec runtime starts an exact command by exec'ing its supervisor after
 // the web has recorded the start (process_control.go: beginExactCommand). A
@@ -74,11 +75,11 @@ var ErrStepEnvelopeNotReady = errors.New("the step envelope is not ready yet")
 // execution's admission before the launcher is told to retry.
 var exactJobAdmissionWait = 10 * time.Second
 
-// exactJobExecution is the control state of one step Job of an exact task:
-// its admission and its start gate. A replaced or moved Job gets a new one.
-// Its admission, witness and outcome are the exec runtime's own code, run on
-// an execProcess that never execs anything: it holds the control envelope
-// and the node's client, and names the Job's pod.
+// exactJobExecution is the control state of one step Job of an exact
+// execution: its admission and its start gate. A replaced or moved Job gets a
+// new one. Its admission, witness and outcome are the exec runtime's own
+// code, run on an execProcess that never execs anything: it holds the control
+// envelope and the node's client, and names the Job's pod.
 type exactJobExecution struct {
 	container *Container
 	control   *execProcess
@@ -381,9 +382,9 @@ type launcherExitRecord struct {
 
 // errEnvelopeNeverDelivered is a step whose exact start was closed as
 // stopped because its launcher never received the step envelope: the command
-// never ran. The node and the Run hold the outcome (143); the step errors
-// rather than fails, as the exec runtime's step errors over a start the Run
-// could not retain.
+// never ran. The node and the Run hold the outcome (exactStoppedExit: 143 for
+// a task, 130 for a resource command); the step errors rather than fails, as
+// the exec runtime's step errors over a start the Run could not retain.
 var errEnvelopeNeverDelivered = errors.New("the command never ran: its step envelope was never delivered to the launcher, and its start was closed as stopped")
 
 // errMainNotTerminated is a step Job's pod whose command has not ended.
@@ -410,15 +411,17 @@ var errNoLauncherRecord = errors.New("the step job's pod has no launcher record 
 // A record saying the envelope was never received is an undelivered start:
 // the node may hold the start, and the command never ran, because the
 // launcher runs nothing without its envelope and has exited. It is closed as
-// the exec runtime closes one, as stopped with the supervisor's own stopped
-// exit (exactTaskStoppedExit, 143), whatever the launcher's own code was (125
-// when it gave up or was refused, 128 plus the signal that ended its fetch).
+// the exec runtime closes one, as stopped with that runtime's own stopped
+// exit for the pod's kind (exactStoppedExit: 143 for a task, 130 for a
+// resource command, which is the pod with an answer directory), whatever the
+// launcher's own code was (125 when it gave up or was refused, 128 plus the
+// signal that ended its fetch).
 // Where exec claims the journal's start in the Pod so a late delivery never
 // runs, here the fence is the launcher's exit -- main never restarts, and the
 // Job's backoffLimit 0 makes no second pod -- and, once the outcome is
 // recorded, the ledger's refusal to replay the start. undelivered says so:
-// the outcome is 143, and a step that was not aborted errors rather than
-// fails (completeExact), since its command never ran.
+// the outcome is the stopped exit, and a step that was not aborted errors
+// rather than fails (completeExact), since its command never ran.
 func jobPodExit(pod *corev1.Pod) (exit int, undelivered bool, err error) {
 	var terminated *corev1.ContainerStateTerminated
 	for _, status := range pod.Status.ContainerStatuses {
@@ -439,7 +442,7 @@ func jobPodExit(pod *corev1.Pod) (exit int, undelivered bool, err error) {
 			ErrExactOutcomeUnresolved, pod.Name, terminated.ExitCode, *record.Exit)
 	}
 	if record.EnvelopeNeverReceived {
-		return exactTaskStoppedExit, true, nil
+		return exactStoppedExit(stepJobPodAnswers(pod)), true, nil
 	}
 	return *record.Exit, false, nil
 }

@@ -1,20 +1,25 @@
 package jetbridge
 
-// An exact task on the job step runtime, against a real artifact daemon
-// output plane (exact_execution_harness_test.go).
+// An exact execution on the job step runtime -- a task, and a check, get or
+// put -- against a real artifact daemon output plane
+// (exact_execution_harness_test.go).
 //
 // The launcher is played by the spec: it asks the web's real envelope
 // handler for its envelope with the token the TokenReview double binds to
 // the Job's pod, and the kubelet's part -- main terminating with the
 // launcher's record -- is a status update on the fake API. Everything the
-// ledger says is the real daemon's.
+// ledger says is the real daemon's. A resource command's answer directory is
+// read through the web's real artifact wire client, from a transport that
+// plays the node's artifact daemon (answerDaemon).
 
 import (
+	"archive/tar"
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -35,9 +40,11 @@ import (
 	k8sruntime "k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/watch"
+	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
 
+	"github.com/concourse/concourse/artifactwire"
 	"github.com/concourse/concourse/atc/db"
 	"github.com/concourse/concourse/atc/runtime"
 	"github.com/concourse/concourse/hangar/executioncontrol"
@@ -148,16 +155,24 @@ func (served *servedRecorder) Write(body []byte) (int, error) {
 	return served.ResponseRecorder.Write(body)
 }
 
-var _ = Describe("An exact task on the job step runtime", func() {
+var _ = Describe("An exact execution on the job step runtime", func() {
 	var (
-		harness   *outputDaemonHarness
-		clientset *fake.Clientset
-		container *Container
-		handler   *StepEnvelopeHandler
-		events    *eventLog
-		ordered   *orderedOutputControl
-		witnesses []executioncontrol.Acknowledgement
-		witnessMu sync.Mutex
+		// stepKind is the kind of step newWeb's container runs: a task,
+		// unless a spec sets the fixture up for a resource command.
+		stepKind db.ContainerType
+		// answers is the node's artifact daemon holding the step's answer
+		// directory; nil for a task, which has none.
+		answers *answerDaemon
+		// stdout and stderr are the step's own writers for the last run.
+		stdout, stderr *lockedBuffer
+		harness        *outputDaemonHarness
+		clientset      *fake.Clientset
+		container      *Container
+		handler        *StepEnvelopeHandler
+		events         *eventLog
+		ordered        *orderedOutputControl
+		witnesses      []executioncontrol.Acknowledgement
+		witnessMu      sync.Mutex
 		// failStartWitnesses is how many start witnesses the Run refuses.
 		failStartWitnesses int
 		ctx                context.Context
@@ -256,12 +271,22 @@ var _ = Describe("An exact task on the job step runtime", func() {
 		err    error
 	}
 
-	// run runs the task, with nothing following it: nothing admits it.
+	// run runs the step, with nothing following it: nothing admits it. A
+	// resource command is handed its request on stdin, as its step hands it,
+	// and reads its answer back from the node's artifact daemon.
 	run := func() *jobProcess {
-		process, err := container.Run(ctx, runtime.ProcessSpec{Path: "/bin/sh", Args: []string{"-c", "exit 3"}},
-			runtime.ProcessIO{Stdout: &bytes.Buffer{}, Stderr: &bytes.Buffer{}})
+		stdout, stderr = &lockedBuffer{}, &lockedBuffer{}
+		pio := runtime.ProcessIO{Stdout: stdout, Stderr: stderr}
+		if answers != nil {
+			pio.Stdin = strings.NewReader(`{"source":{"uri":"https://example.invalid/repo"}}`)
+		}
+		started, err := container.Run(ctx, runtime.ProcessSpec{Path: "/bin/sh", Args: []string{"-c", "exit 3"}}, pio)
 		Expect(err).ToNot(HaveOccurred())
-		return process.(*jobProcess)
+		process := started.(*jobProcess)
+		if answers != nil {
+			process.storageBackend = answers.backend(clientset)
+		}
+		return process
 	}
 	// startWith runs the task and has Wait follow it under waitCtx,
 	// returning once the node has admitted the execution against the Job's
@@ -296,10 +321,42 @@ var _ = Describe("An exact task on the job step runtime", func() {
 		return true
 	}
 
-	BeforeEach(func() {
+	// The web that made the Job is gone; this one is new, with nothing in
+	// memory of it.
+	restartWeb := func() <-chan waited {
+		container = newWeb()
+		process := run()
+		Expect(process.exact.reattached).To(BeTrue(), "the new web made a Job rather than resuming the one there")
+		done := make(chan waited, 1)
+		go func() {
+			defer GinkgoRecover()
+			result, err := process.Wait(ctx)
+			done <- waited{result, err}
+		}()
+		return done
+	}
+	// admitOnly is the first web admitting its pod and dying before it
+	// follows anything.
+	admitOnly := func() {
+		first := run()
+		first.exact.admit(ctx, mainPod)
+		Expect(first.exact.awaitAdmission(ctx)).To(Succeed())
+	}
+	jobUID := func() types.UID {
+		job, err := clientset.BatchV1().Jobs("test-ns").Get(ctx, jobName, metav1.GetOptions{})
+		Expect(err).ToNot(HaveOccurred())
+		return job.UID
+	}
+
+	// setUp is the whole fixture for a step of one kind: the node's ledger,
+	// the API, the web and the Job controller. A resource command also gets
+	// the node's artifact daemon, holding a successful command's answer.
+	setUp := func(kind db.ContainerType) {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(context.Background(), time.Minute)
 		DeferCleanup(cancel)
+
+		stepKind = kind
 
 		started, err := startOutputDaemon()
 		Expect(err).ToNot(HaveOccurred())
@@ -307,6 +364,11 @@ var _ = Describe("An exact task on the job step runtime", func() {
 		DeferCleanup(harness.Stop)
 
 		events = &eventLog{}
+		answers = nil
+		if kind != db.ContainerTypeTask {
+			answers = &answerDaemon{log: events, key: stepAnswerKey("exact-job-handle")}
+			answers.hold(resourceAnswer)
+		}
 		webParams = nil
 		witnesses = nil
 		failStartWitnesses = 0
@@ -345,9 +407,9 @@ var _ = Describe("An exact task on the job step runtime", func() {
 		ordered = &orderedOutputControl{OutputControl: harness.Client, log: events}
 		newWeb = func() *Container {
 			config := jobRuntimeConfig()
-			metadata := db.ContainerMetadata{Type: db.ContainerTypeTask, PipelineName: "p", JobName: "j", BuildName: "1", StepName: "s"}
+			metadata := db.ContainerMetadata{Type: stepKind, PipelineName: "p", JobName: "j", BuildName: "1", StepName: "s"}
 			web := newContainer("exact-job-handle", metadata, runtime.ContainerSpec{
-				Type:      db.ContainerTypeTask,
+				Type:      stepKind,
 				Dir:       "/tmp/build/task",
 				ImageSpec: runtime.ImageSpec{ImageURL: "docker:///busybox"},
 				Params:    webParams,
@@ -360,7 +422,7 @@ var _ = Describe("An exact task on the job step runtime", func() {
 				},
 			}, nil, clientset, config, "worker", nil, nil, nil, stepPodIdentities{}, false, false)
 			web.envelopes = NewStepEnvelopes()
-			web.routeExactTasksToJobRuntime()
+			web.routeExactExecutionsToJobRuntime()
 			web.outputControls = staticOutputControls{control: ordered}
 			web.recordWitness = func(_ context.Context, witness executioncontrol.Acknowledgement) error {
 				witnessMu.Lock()
@@ -381,12 +443,17 @@ var _ = Describe("An exact task on the job step runtime", func() {
 
 		jobName = container.podName
 		mainPod = jobName + "-abcde"
-		// The Job controller gives the Job one running pod on node-1. Two
-		// more pods name the Job as their owner: one owned by this very Job
-		// (a second pod of it, which backoffLimit 0 should never make), and
-		// one owned by an earlier Job of the same name that the garbage
-		// collector has not taken.
-		podFor = func(n int, job *batchv1.Job) *corev1.Pod { return runningJobPod(nthJobPod(jobName, n), "node-1") }
+		// The Job controller gives the Job one running pod on node-1, with
+		// the volumes of the Job's template: a resource command's pod is the
+		// one with an answer directory. Two more pods name the Job as their
+		// owner: one owned by this very Job (a second pod of it, which
+		// backoffLimit 0 should never make), and one owned by an earlier Job
+		// of the same name that the garbage collector has not taken.
+		podFor = func(n int, job *batchv1.Job) *corev1.Pod {
+			pod := runningJobPod(nthJobPod(jobName, n), "node-1")
+			pod.Spec.Volumes = job.Spec.Template.Spec.Volumes
+			return pod
+		}
 		countingJobController(clientset, func(n int, job *batchv1.Job) *corev1.Pod { return podFor(n, job) })
 		for name, owner := range map[string]types.UID{jobName + "-other": types.UID("uid-" + jobName), jobName + "-stale": "uid-an-earlier-job"} {
 			pod := stepJobPod(name, jobName)
@@ -399,7 +466,9 @@ var _ = Describe("An exact task on the job step runtime", func() {
 			"tok-main": mainPod, "tok-other": jobName + "-other", "tok-stale": jobName + "-stale",
 			"tok-2": nthJobPod(jobName, 2), "tok-3": nthJobPod(jobName, 3),
 		})
-	})
+	}
+
+	BeforeEach(func() { setUp(db.ContainerTypeTask) })
 
 	It("records the start at the node and in the Run before the envelope is served", func() {
 		done := start()
@@ -1294,33 +1363,6 @@ var _ = Describe("An exact task on the job step runtime", func() {
 	})
 
 	Describe("after a web restart", func() {
-		// The web that made the Job is gone; this one is new, with nothing in
-		// memory of it.
-		restartWeb := func() <-chan waited {
-			container = newWeb()
-			process := run()
-			Expect(process.exact.reattached).To(BeTrue(), "the new web made a Job rather than resuming the one there")
-			done := make(chan waited, 1)
-			go func() {
-				defer GinkgoRecover()
-				result, err := process.Wait(ctx)
-				done <- waited{result, err}
-			}()
-			return done
-		}
-		// admitOnly is the first web admitting its pod and dying before it
-		// follows anything.
-		admitOnly := func() {
-			first := run()
-			first.exact.admit(ctx, mainPod)
-			Expect(first.exact.awaitAdmission(ctx)).To(Succeed())
-		}
-		jobUID := func() types.UID {
-			job, err := clientset.BatchV1().Jobs("test-ns").Get(ctx, jobName, metav1.GetOptions{})
-			Expect(err).ToNot(HaveOccurred())
-			return job.UID
-		}
-
 		It("serves the start of a Job a web before it made and never started", func() {
 			run()
 			before := jobUID()
@@ -1610,6 +1652,404 @@ var _ = Describe("An exact task on the job step runtime", func() {
 			Expect(fetch("tok-main")).To(Equal(http.StatusOK), "the admitted pod's gate was shut")
 		})
 	})
+
+	// A check, get or put: the exec runtime's exact resource command
+	// (exact_resource_journal_test.go), as a step Job. What the resource
+	// session's journal did in the Pod -- the exit, the stdout, the claim of
+	// the start -- is here main's terminated status with the launcher's
+	// record, the answer directory, and the start gate. Scenarios of that file
+	// with nothing to port: the journal locator (the start names
+	// job-v1:<Job UID> for every kind), and the closed exec stream reaching
+	// the command (there is no exec stream; the launcher's --stdout-file is
+	// launcher_test.go's).
+	Describe("running a check, get or put", func() {
+		finish := func(done <-chan waited) waited {
+			GinkgoHelper()
+			var finished waited
+			Eventually(done, 15*time.Second).Should(Receive(&finished))
+			return finished
+		}
+		exitStatus := func() (string, bool) {
+			properties, err := container.Properties()
+			Expect(err).ToNot(HaveOccurred())
+			status, ok := properties[exitStatusPropertyName]
+			return status, ok
+		}
+		recordOutcome := func(exit int) {
+			GinkgoHelper()
+			_, err := harness.Client.RecordOutcome(ctx, identity, executioncontrol.AcknowledgementFinish, executioncontrol.ExitOutcome{ExitCode: exit})
+			Expect(err).ToNot(HaveOccurred())
+		}
+
+		BeforeEach(func() { setUp(db.ContainerTypeGet) })
+
+		DescribeTable("runs as a step Job: its log is the step's stderr, and its answer the step's stdout once the outcome is recorded",
+			func(kind db.ContainerType) {
+				setUp(kind)
+				done := start()
+				job, err := clientset.BatchV1().Jobs("test-ns").Get(ctx, jobName, metav1.GetOptions{})
+				Expect(err).ToNot(HaveOccurred())
+				Expect(job.Spec.Template.Spec.Containers[0].Args).To(ContainElement("--stdout-file=/jb/answer/stdout"),
+					"the launcher does not send the command's stdout to the answer directory")
+
+				Expect(fetch("tok-main")).To(Equal(http.StatusOK))
+				Expect(recorded()).To(HaveLen(1))
+				Expect(recorded()[0].ProcessIdentity).To(Equal(executioncontrol.ProcessIdentity("job-v1:uid-"+jobName)),
+					"the start does not name the step Job, as a task's does")
+				// The answer is not the step's while the command runs.
+				Consistently(stdout.String, 200*time.Millisecond).Should(BeEmpty())
+				Expect(answers.reads()).To(BeZero())
+
+				terminate(0, launcherRecord(0))
+				finished := finish(done)
+				Expect(finished.err).ToNot(HaveOccurred())
+				Expect(finished.result.ExitStatus).To(BeZero())
+				Expect(events.all()).To(Equal([]string{
+					"node-start", "run-witness-start", "envelope-served", "node-outcome", "run-witness-finish", "answer-read",
+				}), "the answer was read before the outcome was the node's and the Run's")
+				Expect(stdout.String()).To(Equal(resourceAnswer))
+				Expect(stderr.String()).To(ContainSubstring("fake logs"), "main's log, the command's stderr, is not on the step's stderr")
+				Expect(answers.reads()).To(Equal(1))
+				status, _ := exitStatus()
+				Expect(status).To(Equal("0"))
+			},
+			Entry("check", db.ContainerTypeCheck),
+			Entry("get", db.ContainerTypeGet),
+			Entry("put", db.ContainerTypePut),
+		)
+
+		It("serves a launcher's retry on the one start and refuses another pod, as it does for a task", func() {
+			done := start()
+			Expect(fetch("tok-main")).To(Equal(http.StatusOK))
+			Expect(fetch("tok-main")).To(Equal(http.StatusOK))
+			Expect(fetch("tok-other")).To(Equal(http.StatusConflict))
+			Expect(ordered.distinctStarts()).To(Equal(1))
+			Expect(recorded()).To(HaveLen(1))
+
+			terminate(0, launcherRecord(0))
+			Expect(finish(done).err).ToNot(HaveOccurred())
+		})
+
+		It("reads no answer for a command that failed", func() {
+			done := start()
+			Expect(fetch("tok-main")).To(Equal(http.StatusOK))
+			terminate(3, launcherRecord(3))
+			finished := finish(done)
+			Expect(finished.err).ToNot(HaveOccurred())
+			Expect(finished.result.ExitStatus).To(Equal(3))
+			Expect(classify().Acknowledgement.Outcome.ExitCode).To(Equal(3))
+			Expect(stdout.String()).To(BeEmpty())
+			Expect(answers.reads()).To(BeZero(), "a failed command's answer was read: the resource protocol parses none")
+		})
+
+		// The outcome is the node's and the Run's; only the answer is missing.
+		// The exec runtime errors the step there, when it cannot read the
+		// journaled answer of a recorded outcome (exposeJournaledAnswer), and
+		// leaves the outcome as recorded. So does this: neither failed nor
+		// unresolved, no exit status left for Attach, nothing run again, and
+		// the next Wait reads the ledger and the answer.
+		It("errors the step and keeps its recorded outcome when the answer cannot be read, and a later Wait delivers it", func() {
+			answers.lose()
+			done := start()
+			Expect(fetch("tok-main")).To(Equal(http.StatusOK))
+			terminate(0, launcherRecord(0))
+			finished := finish(done)
+			Expect(finished.err).To(MatchError(errExactAnswerUnread))
+			Expect(finished.err).ToNot(MatchError(ErrExactOutcomeUnresolved), "a recorded outcome reported as unresolved")
+			Expect(finished.result).To(Equal(runtime.ProcessResult{}))
+			Expect(stdout.String()).To(BeEmpty())
+			closed := classify()
+			Expect(closed.Classification).To(Equal(executioncontrol.ClassificationAuthoritativeFinish))
+			Expect(closed.Acknowledgement.Outcome.ExitCode).To(BeZero())
+			Expect(recorded()[len(recorded())-1].Kind).To(Equal(executioncontrol.AcknowledgementFinish), "the Run did not retain the outcome")
+			_, exited := exitStatus()
+			Expect(exited).To(BeFalse(), "an exit status stands for a get whose answer was never delivered")
+			Expect(jobExists()).To(BeTrue())
+			before := jobUID()
+
+			answers.hold(resourceAnswer)
+			again := finish(restartWeb())
+			Expect(again.err).ToNot(HaveOccurred())
+			Expect(again.result.ExitStatus).To(BeZero())
+			Expect(stdout.String()).To(Equal(resourceAnswer))
+			Expect(jobUID()).To(Equal(before), "the Job was replaced")
+			Expect(ordered.distinctStarts()).To(Equal(1))
+			Expect(events.count("envelope-served")).To(Equal(1), "the command was served again")
+			Expect(events.count("node-outcome")).To(Equal(1))
+		})
+
+		Describe("after a web restart", func() {
+			It("follows a command a web before it started, and hands over its answer", func() {
+				admitOnly()
+				Expect(fetch("tok-main")).To(Equal(http.StatusOK))
+				done := restartWeb()
+				Consistently(done, 300*time.Millisecond).ShouldNot(Receive(), "a running command was answered without its exit")
+				Expect(answers.reads()).To(BeZero())
+				terminate(0, launcherRecord(0))
+				finished := finish(done)
+				Expect(finished.err).ToNot(HaveOccurred())
+				Expect(finished.result.ExitStatus).To(BeZero())
+				Expect(stdout.String()).To(Equal(resourceAnswer), "a resumed get lost its version")
+				Expect(answers.reads()).To(Equal(1))
+				Expect(ordered.distinctStarts()).To(Equal(1))
+			})
+
+			DescribeTable("reports the outcome the node holds without following anything, with the answer of a command that succeeded",
+				func(exit int, answer string) {
+					admitOnly()
+					Expect(fetch("tok-main")).To(Equal(http.StatusOK))
+					recordOutcome(exit)
+					finished := finish(restartWeb())
+					Expect(finished.err).ToNot(HaveOccurred())
+					Expect(finished.result.ExitStatus).To(Equal(exit))
+					Expect(stdout.String()).To(Equal(answer))
+					Expect(recorded()[len(recorded())-1].Kind).To(Equal(executioncontrol.AcknowledgementFinish), "the Run did not retain the node's outcome")
+					Expect(events.count("envelope-served")).To(Equal(1), "the command was served again")
+				},
+				Entry("a get that succeeded", 0, resourceAnswer),
+				Entry("a get that failed", 3, ""),
+			)
+
+			// The ledger has the outcome and the answer directory is gone (the
+			// node's daemon lost it, or the step directory was swept): the
+			// step errors, as on the exec runtime, and nothing is rewritten.
+			It("errors the step when the node holds the outcome and the answer is gone", func() {
+				admitOnly()
+				Expect(fetch("tok-main")).To(Equal(http.StatusOK))
+				recordOutcome(0)
+				before := classify()
+				answers.lose()
+
+				finished := finish(restartWeb())
+				Expect(finished.err).To(MatchError(errExactAnswerUnread))
+				Expect(finished.err).ToNot(MatchError(ErrExactOutcomeUnresolved))
+				Expect(finished.result).To(Equal(runtime.ProcessResult{}))
+				Expect(stdout.String()).To(BeEmpty())
+				Expect(classify()).To(Equal(before), "the ledger changed")
+				_, exited := exitStatus()
+				Expect(exited).To(BeFalse())
+				Expect(jobExists()).To(BeTrue())
+				Expect(events.count("envelope-served")).To(Equal(1))
+			})
+
+			// A get's or put's step attaches before it runs. An exit status
+			// alone would answer it with no version, so Attach never does:
+			// Run resumes the Job and the ledger's outcome comes with the
+			// answer.
+			It("never answers a finished get from its exit status alone: Run resumes its Job and brings the answer", func() {
+				done := start()
+				Expect(fetch("tok-main")).To(Equal(http.StatusOK))
+				terminate(0, launcherRecord(0))
+				Expect(finish(done).err).ToNot(HaveOccurred())
+				before := jobUID()
+
+				// The same web, its container holding the exit status.
+				_, err := container.Attach(ctx, "exact-job-handle", runtime.ProcessIO{})
+				Expect(err).To(HaveOccurred(), "a get was answered from the exit status in memory, with no answer")
+
+				// A new web: the exit status is on the pod.
+				pod, err := clientset.CoreV1().Pods("test-ns").Get(ctx, mainPod, metav1.GetOptions{})
+				Expect(err).ToNot(HaveOccurred())
+				Expect(pod.Annotations).To(HaveKeyWithValue(exitStatusAnnotationKey, "0"))
+				container = newWeb()
+				_, err = container.Attach(ctx, "exact-job-handle", runtime.ProcessIO{})
+				Expect(err).To(HaveOccurred(), "a get was answered from the pod's exit status, with no answer")
+
+				again := finish(restartWeb())
+				Expect(again.err).ToNot(HaveOccurred())
+				Expect(again.result.ExitStatus).To(BeZero())
+				Expect(stdout.String()).To(Equal(resourceAnswer))
+				Expect(jobUID()).To(Equal(before))
+				Expect(events.count("envelope-served")).To(Equal(1))
+			})
+		})
+
+		// A check's container is its build's and its plan's alone, and so is
+		// its execution: a second Run on that container is the same execution
+		// again, not another check. The non-exact job runtime replaces a
+		// finished Job for a repeated check (createStepJob); an exact one is
+		// never replaced. The ledger answers, with the answer directory's
+		// answer, as the exec runtime answers a second Run from the ledger
+		// and the journal.
+		It("answers a second Run on a check's container from the ledger and the answer directory, its Job neither replaced nor run again", func() {
+			setUp(db.ContainerTypeCheck)
+			done := start()
+			Expect(fetch("tok-main")).To(Equal(http.StatusOK))
+			terminate(0, launcherRecord(0))
+			Expect(finish(done).err).ToNot(HaveOccurred())
+			before := jobUID()
+
+			process := run()
+			Expect(process.exact.reattached).To(BeTrue(), "the finished Job was replaced rather than resumed")
+			result, err := process.Wait(ctx)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(result.ExitStatus).To(BeZero())
+			Expect(stdout.String()).To(Equal(resourceAnswer))
+			Expect(jobUID()).To(Equal(before), "the Job was replaced")
+			Expect(ordered.distinctStarts()).To(Equal(1))
+			Expect(events.count("envelope-served")).To(Equal(1), "the check ran again")
+			Expect(events.count("node-outcome")).To(Equal(1))
+			Expect(fetch("tok-main")).ToNot(Equal(http.StatusOK))
+		})
+
+		Describe("an undelivered start", func() {
+			// The exec runtime closes an undelivered resource start as 130 (the
+			// cancellation marker's exit), a task's as 143. One definition
+			// serves both runtimes (exactStoppedExit); here the pod's answer
+			// directory says which kind it ran.
+			DescribeTable("is closed with the resource command's stopped exit by the step's own Wait, and errors the step",
+				func(kind db.ContainerType) {
+					setUp(kind)
+					done := start()
+					witnessMu.Lock()
+					failStartWitnesses = 1
+					witnessMu.Unlock()
+					Expect(fetch("tok-main")).To(Equal(http.StatusServiceUnavailable))
+					terminate(125, neverReceivedRecord(125))
+
+					finished := finish(done)
+					Expect(finished.err).To(MatchError(errEnvelopeNeverDelivered))
+					Expect(finished.err).ToNot(MatchError(ErrExactOutcomeUnresolved))
+					Expect(finished.result).To(Equal(runtime.ProcessResult{}))
+					closed := classify()
+					Expect(closed.Classification).To(Equal(executioncontrol.ClassificationAuthoritativeFinish))
+					Expect(closed.Acknowledgement.Outcome.ExitCode).To(Equal(130))
+					Expect(closed.Acknowledgement.Outcome.ExitCode).To(Equal(exactStoppedExit(true)))
+					Expect(events.all()).ToNot(ContainElement("envelope-served"))
+					Expect(answers.reads()).To(BeZero())
+				},
+				Entry("check", db.ContainerTypeCheck),
+				Entry("get", db.ContainerTypeGet),
+				Entry("put", db.ContainerTypePut),
+			)
+
+			It("is closed with the resource command's stopped exit by a Run's cancellation, and a resumed web reports it and serves nothing", func() {
+				waitCtx, abort := context.WithCancel(ctx)
+				defer abort()
+				_, done := startWith(waitCtx)
+				loseTheStartAnswer()
+				abort()
+				finished := finish(done)
+				Expect(finished.err).To(MatchError(ErrExactOutcomeUnresolved))
+				Expect(finished.err).To(MatchError(context.Canceled))
+
+				source := outputSource()
+				start, err := source.ExecutionStart(ctx, "node-1", harnessNodeUID, identity)
+				Expect(err).ToNot(HaveOccurred())
+				_, err = source.RecoverExecutionOutcome(ctx, "node-1", start)
+				Expect(err).To(MatchError(output.ErrUnresolved), "an undelivered start was closed by a read")
+				Expect(source.InterruptExecution(ctx, "node-1", start)).To(Succeed())
+				Eventually(func() *int64 {
+					pod, err := clientset.CoreV1().Pods("test-ns").Get(ctx, mainPod, metav1.GetOptions{})
+					Expect(err).ToNot(HaveOccurred())
+					return pod.Spec.ActiveDeadlineSeconds
+				}, 10*time.Second, 20*time.Millisecond).ShouldNot(BeNil())
+				// The pod's stop ended the launcher while it still asked.
+				endPod(mainPod, 143, neverReceivedRecord(143))
+
+				recovered, err := source.RecoverExecutionOutcome(ctx, "node-1", start)
+				Expect(err).ToNot(HaveOccurred())
+				Expect(recovered.Classification).To(Equal(executioncontrol.ClassificationAuthoritativeFinish))
+				Expect(recovered.Acknowledgement.Outcome.ExitCode).To(Equal(130))
+
+				again := finish(restartWeb())
+				Expect(again.err).ToNot(HaveOccurred())
+				Expect(again.result.ExitStatus).To(Equal(130))
+				Expect(fetch("tok-main")).ToNot(Equal(http.StatusOK))
+				Expect(events.all()).ToNot(ContainElement("envelope-served"))
+				Expect(answers.reads()).To(BeZero())
+				Expect(ordered.distinctStarts()).To(Equal(1))
+			})
+		})
+
+		Describe("stopping", func() {
+			// The exec runtime's resource step reports its context's error
+			// and no exit once it is cancelled, whatever its command made of
+			// the stop; the outcome is recorded all the same.
+			It("stops an aborted get through the node and the pod's deadline, records how it ended, and reports the step's cancellation", func() {
+				waitCtx, abort := context.WithCancel(ctx)
+				defer abort()
+				_, done := startWith(waitCtx)
+				Expect(fetch("tok-main")).To(Equal(http.StatusOK))
+
+				abort()
+				kubeletEndsOnDeadline(mainPod, 143)
+				finished := finish(done)
+				Expect(finished.err).To(MatchError(context.Canceled))
+				Expect(finished.err).ToNot(MatchError(ErrExactOutcomeUnresolved))
+				Expect(finished.result).To(Equal(runtime.ProcessResult{}), "a cancelled get reported an exit")
+
+				Expect(events.all()).To(ContainElement("node-stop"))
+				closed := classify()
+				Expect(closed.Classification.Authoritative()).To(BeTrue())
+				Expect(closed.Acknowledgement.Outcome.ExitCode).To(Equal(143))
+				pod, err := clientset.CoreV1().Pods("test-ns").Get(ctx, mainPod, metav1.GetOptions{})
+				Expect(err).ToNot(HaveOccurred(), "the stop deleted the pod that witnesses the outcome")
+				Expect(pod.DeletionTimestamp).To(BeNil())
+				Expect(jobExists()).To(BeTrue())
+				Expect(answers.reads()).To(BeZero())
+			})
+
+			It("reports the step's cancellation when an aborted get had already ended, and stops nothing", func() {
+				waitCtx, abort := context.WithCancel(ctx)
+				defer abort()
+				_, done := startWith(waitCtx)
+				Expect(fetch("tok-main")).To(Equal(http.StatusOK))
+				recordOutcome(0)
+				abort()
+				finished := finish(done)
+				Expect(finished.err).To(MatchError(context.Canceled))
+				Expect(finished.err).ToNot(MatchError(ErrExactOutcomeUnresolved))
+				Expect(finished.result).To(Equal(runtime.ProcessResult{}))
+				pod, err := clientset.CoreV1().Pods("test-ns").Get(ctx, mainPod, metav1.GetOptions{})
+				Expect(err).ToNot(HaveOccurred())
+				Expect(pod.Spec.ActiveDeadlineSeconds).To(BeNil(), "an ended command's pod was stopped")
+				Expect(events.all()).ToNot(ContainElement("node-stop"))
+			})
+
+			It("leaves a stopped get unresolved, with the step's cancellation, when the command is not shown to stop", func() {
+				// No kubelet acts on the stop here: the pod's command never ends.
+				waitCtx, abort := context.WithCancel(ctx)
+				defer abort()
+				_, done := startWith(waitCtx)
+				Expect(fetch("tok-main")).To(Equal(http.StatusOK))
+				abort()
+				finished := finish(done)
+				Expect(finished.err).To(MatchError(ErrExactOutcomeUnresolved))
+				Expect(finished.err).To(MatchError(context.Canceled))
+				Expect(finished.err).ToNot(MatchError(context.DeadlineExceeded))
+				Expect(classify().Classification).To(Equal(executioncontrol.ClassificationExecuting))
+				Expect(jobExists()).To(BeTrue())
+			})
+
+			// exact_resource_journal_test.go: "is interrupted and recovered
+			// through the output source after the web is gone". The start
+			// names job-v1:<Job UID> whatever the kind, and the Run is given
+			// the node's classification, as on the exec runtime.
+			It("is interrupted and recovered for a Run's cancellation, from another web", func() {
+				done := start()
+				Expect(fetch("tok-main")).To(Equal(http.StatusOK))
+				start := recorded()[0]
+				source := outputSource()
+
+				_, err := source.RecoverExecutionOutcome(ctx, "node-1", start)
+				Expect(err).To(MatchError(output.ErrUnresolved), "a running command's outcome was recovered before it had one")
+				Expect(source.InterruptExecution(ctx, "node-1", start)).To(Succeed())
+				kubeletEndsOnDeadline(mainPod, 143)
+
+				recovered, err := source.RecoverExecutionOutcome(ctx, "node-1", start)
+				Expect(err).ToNot(HaveOccurred())
+				Expect(recovered.Classification).To(Equal(executioncontrol.ClassificationAuthoritativeFinish))
+				Expect(recovered.Acknowledgement.Outcome.ExitCode).To(Equal(143))
+
+				// The step's own Wait, not cancelled, reads the same exit.
+				finished := finish(done)
+				Expect(finished.err).ToNot(HaveOccurred())
+				Expect(finished.result.ExitStatus).To(Equal(143))
+				Expect(answers.reads()).To(BeZero())
+			})
+		})
+	})
 })
 
 func indexOf(values []string, value string) int {
@@ -1655,4 +2095,87 @@ func jsonKeys(value any) []string {
 	}
 	sort.Strings(keys)
 	return keys
+}
+
+// resourceAnswer is what a successful resource command wrote to its answer
+// directory.
+const resourceAnswer = `{"version":{"ref":"abc"},"metadata":[]}`
+
+// answerDaemon is a node's artifact daemon as the web reads a step's answer
+// directory from it: the directory's tar when it holds an answer, a 404 when
+// it does not. Everything else the web sends a daemon is accepted.
+type answerDaemon struct {
+	log *eventLog
+	key string
+
+	mu     sync.Mutex
+	answer *string
+	served int
+}
+
+// hold puts answer in the step's answer directory.
+func (daemon *answerDaemon) hold(answer string) {
+	daemon.mu.Lock()
+	defer daemon.mu.Unlock()
+	daemon.answer = &answer
+}
+
+// lose is the answer directory gone from the node.
+func (daemon *answerDaemon) lose() {
+	daemon.mu.Lock()
+	defer daemon.mu.Unlock()
+	daemon.answer = nil
+}
+
+// reads is how many times the answer was served.
+func (daemon *answerDaemon) reads() int {
+	daemon.mu.Lock()
+	defer daemon.mu.Unlock()
+	return daemon.served
+}
+
+func (daemon *answerDaemon) RoundTrip(request *http.Request) (*http.Response, error) {
+	if err := request.Context().Err(); err != nil {
+		return nil, err
+	}
+	respond := func(status int, body []byte) (*http.Response, error) {
+		return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(bytes.NewReader(body)), Request: request}, nil
+	}
+	if request.Method != http.MethodGet || request.URL.Path != artifactwire.ArtifactsPrefix+daemon.key {
+		if request.URL.Path == "/register" {
+			return respond(http.StatusCreated, nil)
+		}
+		return respond(http.StatusAccepted, nil)
+	}
+	daemon.mu.Lock()
+	defer daemon.mu.Unlock()
+	if daemon.answer == nil {
+		return respond(http.StatusNotFound, []byte("no such artifact"))
+	}
+	var directory bytes.Buffer
+	archive := tar.NewWriter(&directory)
+	if err := archive.WriteHeader(&tar.Header{Name: "./" + answerFile, Typeflag: tar.TypeReg, Mode: 0o644, Size: int64(len(*daemon.answer))}); err != nil {
+		return nil, err
+	}
+	if _, err := archive.Write([]byte(*daemon.answer)); err != nil {
+		return nil, err
+	}
+	if err := archive.Close(); err != nil {
+		return nil, err
+	}
+	daemon.served++
+	daemon.log.add("answer-read")
+	return respond(http.StatusOK, directory.Bytes())
+}
+
+// backend is a storage backend whose every daemon is this one.
+func (daemon *answerDaemon) backend(clientset kubernetes.Interface) *DaemonSetBackend {
+	GinkgoHelper()
+	wire, err := artifactwire.NewClient(7780, artifactwire.TLS{})
+	Expect(err).ToNot(HaveOccurred())
+	wire.WithTransport(daemon)
+	backend := NewDaemonSetBackend(testDaemonConfig(), NewArtifactLocator(), NewNodeIPResolver(clientset),
+		&DaemonClient{wire: wire, logger: lagertest.NewTestLogger("answer-daemon")})
+	backend.wire = wire
+	return backend
 }

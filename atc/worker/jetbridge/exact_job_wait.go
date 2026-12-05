@@ -1,12 +1,13 @@
 package jetbridge
 
-// The life of an exact task on the job step runtime once its step Job exists:
-// the outcome, a stop, a web restart, and a pod or node lost before the
-// command started. Each case mirrors the exec runtime's; where the two differ
-// on purpose, it says so.
+// The life of an exact execution on the job step runtime once its step Job
+// exists: the outcome, a stop, a web restart, and a pod or node lost before
+// the command started. Each case mirrors the exec runtime's; where the two
+// differ on purpose, it says so.
 //
 //	outcome    main terminated + the launcher's record -> OUTCOME RECORD -> result
-//	           (exec: the supervisor's exit journal, read through the exec)
+//	           (exec: the supervisor's or the resource session's exit journal,
+//	           read through the exec)
 //	stop       ledger stop request -> the pod's activeDeadlineSeconds cut to now
 //	           -> the kubelet SIGTERMs the launcher, which ends the command and
 //	           writes its record -> OUTCOME RECORD from it
@@ -30,6 +31,23 @@ package jetbridge
 // served after the start is recorded for that pod. So a Job is deleted only
 // on that proof, and kept on every path on which a start exists and no
 // outcome was recorded.
+//
+// A task and a resource command (a check, get or put) share all of it. What
+// a resource command does differently is its own, in four named places:
+//
+//	log        main's log is the command's stderr, so it goes to the step's
+//	           stderr (commandLogWriter); the command's stdout is its answer
+//	answer     read from the answer directory through the node's artifact
+//	           daemon, and handed to the step only once the outcome is the
+//	           node's and the Run's: on completion, and with an outcome the
+//	           ledger already held (exposeExactAnswer). (exec: the transport's
+//	           stdout held until the outcome is recorded, or the journal's.)
+//	           Attach never answers for one from an exit status alone
+//	           (answerComesWithOutcome)
+//	stopped    a start never delivered is closed with the resource's stopped
+//	           exit, 130, as a task's is with 143 (exactStoppedExit)
+//	cancelled  a step whose context ended reports that, and no exit, whatever
+//	           its command made of the stop (cancelledResourceStep)
 
 import (
 	"context"
@@ -68,13 +86,14 @@ const (
 	exactNextRelocate
 )
 
-// runExactAsJob runs an exact task as a step Job. A Job of the step's name
-// that is already there was made by a web before this one, which may have
-// started its command: it is resumed under its own UID, never replaced, and
+// runExactAsJob runs an exact execution as a step Job. A Job of the step's
+// name that is already there is this execution's: made by a web before this
+// one, or by an earlier Run on the same container, either of which may have
+// started its command. It is resumed under its own UID, never replaced, and
 // Wait asks the ledger what became of it before anything else.
 func (c *Container) runExactAsJob(ctx context.Context, processID string, spec runtime.ProcessSpec, pio runtime.ProcessIO, stdin []byte) (runtime.Process, error) {
 	if c.envelopes == nil {
-		return nil, errors.New("job step runtime: no step envelope store; an exact task's start gate is its envelope")
+		return nil, errors.New("job step runtime: no step envelope store; an exact execution's start gate is its envelope")
 	}
 	p := newJobProcess(processID, c, pio)
 	p.spec, p.stdin = spec, stdin
@@ -132,8 +151,8 @@ func (c *Container) runExactAsJob(ctx context.Context, processID string, spec ru
 	return p, nil
 }
 
-// startExactJob makes a new step Job for the task, with a start gate of its
-// own, registered before the Job exists so its pod never asks for nothing.
+// startExactJob makes a new step Job for the execution, with a start gate of
+// its own, registered before the Job exists so its pod never asks for nothing.
 func (p *jobProcess) startExactJob(ctx context.Context) error {
 	c := p.container
 	job, allowance, err := c.buildStepJob(p.spec, true)
@@ -154,7 +173,7 @@ func (p *jobProcess) startExactJob(ctx context.Context) error {
 	// error here never reaches.
 	created, err := c.createStepJob(ctx, job, allowance, nil)
 	if err == nil && !created {
-		err = fmt.Errorf("step job %q appeared while an exact task's Job was being made", c.podName)
+		err = fmt.Errorf("step job %q appeared while an exact execution's Job was being made", c.podName)
 	}
 	if err != nil {
 		c.envelopes.Forget(c.podName)
@@ -181,7 +200,7 @@ func withLabel(labels map[string]string, key, value string) map[string]string {
 	return out
 }
 
-// waitExact is Wait for an exact task: each of the task's Jobs in turn, at
+// waitExact is Wait for an exact execution: each of its Jobs in turn, at
 // most one replacement and the relocations the Run allows.
 func (p *jobProcess) waitExact(ctx context.Context) (runtime.ProcessResult, error) {
 	defer p.container.forgetEnvelope()
@@ -190,17 +209,35 @@ func (p *jobProcess) waitExact(ctx context.Context) (runtime.ProcessResult, erro
 		switch next {
 		case exactNextReplace:
 			if err := p.replaceExactJob(ctx, err); err != nil {
-				return runtime.ProcessResult{}, err
+				return p.cancelledResourceStep(ctx, runtime.ProcessResult{}, err)
 			}
 			continue
 		case exactNextRelocate:
 			if err := p.relocateExactJob(ctx); err != nil {
-				return runtime.ProcessResult{}, err
+				return p.cancelledResourceStep(ctx, runtime.ProcessResult{}, err)
 			}
 			continue
 		}
+		return p.cancelledResourceStep(ctx, result, err)
+	}
+}
+
+// cancelledResourceStep is what Wait returns for a resource command whose
+// step was aborted or timed out: the step's own cancellation and no exit,
+// whatever the command made of the stop and however far the stop got. It is
+// the exec runtime's rule for every resource command (exec_process.go: Wait's
+// deferred cancellation), kept so that an aborted get or put reads the same
+// to its step on either runtime. The outcome the stop recorded is the node's
+// and the Run's all the same. A task, and a step that was not cancelled, keep
+// what they had: a stopped task reports the exit its stop recorded.
+func (p *jobProcess) cancelledResourceStep(ctx context.Context, result runtime.ProcessResult, err error) (runtime.ProcessResult, error) {
+	if !p.answer || ctx.Err() == nil {
 		return result, err
 	}
+	if !errors.Is(err, ctx.Err()) {
+		err = errors.Join(err, ctx.Err())
+	}
+	return runtime.ProcessResult{}, err
 }
 
 // followExactJob follows the current Job to its outcome, or says what is to
@@ -265,8 +302,8 @@ func (p *jobProcess) followExactJob(ctx context.Context) (runtime.ProcessResult,
 		// The pod failed or went after the start. What it recorded, while it
 		// can still be read, is the outcome; anything less is unresolved.
 		result, recordErr := p.completeExact(ctx, podName, false)
-		if errors.Is(recordErr, errEnvelopeNeverDelivered) {
-			// Closed, not unresolved: the command never ran.
+		if outcomeClosed(recordErr) {
+			// Closed, not unresolved: the outcome is recorded.
 			return runtime.ProcessResult{}, exactNextDone, recordErr
 		}
 		if recordErr != nil {
@@ -283,11 +320,13 @@ func (p *jobProcess) followExactJob(ctx context.Context) (runtime.ProcessResult,
 
 // completeExact closes the gate and records the outcome of the command in
 // the Job's pod, or, with no start, deletes the Job of a command that never
-// ran. A start whose envelope was never delivered is closed as stopped (143)
-// at the node and in the Run either way; a step that was not stopped then
-// errors with errEnvelopeNeverDelivered rather than reporting an exit,
-// because its command never ran. A stopped step (stopExactJob) reports the
-// 143 its stop asked for.
+// ran. A start whose envelope was never delivered is closed as stopped (143
+// for a task, 130 for a resource command) at the node and in the Run either
+// way; a step that was not stopped then errors with errEnvelopeNeverDelivered
+// rather than reporting an exit, because its command never ran. A stopped
+// step (stopExactJob) reports the stopped exit its stop asked for. A resource
+// command's answer is handed to the step here, after the outcome is recorded
+// and before anything else is said of the step.
 func (p *jobProcess) completeExact(ctx context.Context, podName string, stopped bool) (runtime.ProcessResult, error) {
 	e := p.exact
 	if !e.closeGate() {
@@ -308,6 +347,9 @@ func (p *jobProcess) completeExact(ctx context.Context, podName string, stopped 
 	}
 	if undelivered && !stopped {
 		return runtime.ProcessResult{}, errEnvelopeNeverDelivered
+	}
+	if err := p.exposeExactAnswer(ctx, nodeName, exit); err != nil {
+		return runtime.ProcessResult{}, err
 	}
 	if p.storageBackend != nil && p.container != nil {
 		recordCtx, cancelRecord := context.WithTimeout(context.WithoutCancel(ctx), outputRecordBudget)
@@ -342,6 +384,38 @@ func (p *jobProcess) recordOutcomeFromPod(ctx context.Context, podName string) (
 	return exit, pod.Spec.NodeName, undelivered, nil
 }
 
+// errExactAnswerUnread is an exact resource command whose outcome is
+// recorded, at the node and in the Run, and whose answer could not be read
+// from the answer directory: the node's artifact daemon did not serve it, or
+// the step directory is gone (the reaper and the sweeper drop it after the
+// build). The outcome stands and nothing is run again; the step errors,
+// neither failed nor unresolved, exactly as the exec runtime's step does
+// when the journaled answer of a recorded outcome cannot be read from its
+// Pod (process_outcome_recovery.go: exposeJournaledAnswer). No exit status
+// is left on the container for it. A later Wait on the same execution finds
+// the ledger's outcome and reads the answer again.
+var errExactAnswerUnread = errors.New("the resource command's outcome is recorded, and its answer could not be read")
+
+// exposeExactAnswer hands the step the answer of an exact resource command
+// whose outcome the node and the Run now hold: exposeAnswer, so only a
+// successful command's, and nothing for a task. It is called once on each
+// path that reports an outcome, after the outcome is recorded, so a step sees
+// an answer exactly once and never one the ledger has no outcome for. The
+// cause is kept as text: it may carry the stop budget's deadline, which is
+// not the step's timeout (unresolvedLedgerError).
+func (p *jobProcess) exposeExactAnswer(ctx context.Context, nodeName string, exit int) error {
+	if err := p.exposeAnswer(ctx, nodeName, exit); err != nil {
+		return fmt.Errorf("%w: %v", errExactAnswerUnread, err)
+	}
+	return nil
+}
+
+// outcomeClosed reports whether err is one a step ends with after its
+// outcome was recorded: the execution is closed, and never unresolved.
+func outcomeClosed(err error) bool {
+	return errors.Is(err, errEnvelopeNeverDelivered) || errors.Is(err, errExactAnswerUnread)
+}
+
 // unresolvedKeeping is ErrExactOutcomeUnresolved with a message. Of cause
 // it keeps only why the outcome is unresolved -- errNoLauncherRecord -- as a
 // sentinel, and the rest as text: a cause may carry the stop budget's or a
@@ -368,7 +442,9 @@ func (p *jobProcess) stopExactJob(ctx context.Context, podName string) (runtime.
 	stopCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), exactJobStopBudget)
 	defer cancel()
 	unresolved := func(err error) (runtime.ProcessResult, error) {
-		err = unresolvedKeeping(err, "stopping the started step job's command: %v", err)
+		if !outcomeClosed(err) {
+			err = unresolvedKeeping(err, "stopping the started step job's command: %v", err)
+		}
 		return runtime.ProcessResult{}, errors.Join(err, ctx.Err())
 	}
 
@@ -411,7 +487,9 @@ func (p *jobProcess) stopExactJob(ctx context.Context, podName string) (runtime.
 
 // reportLedgerOutcome answers with the outcome the node already holds, as
 // the exec runtime's reportExactOutcomeWithoutRerunning does: the Run
-// retains it, nothing is run or followed.
+// retains it, nothing is run or followed. A resource command's answer is
+// read from the answer directory on the node the execution was admitted on,
+// where the exec runtime reads its journal in the Pod.
 func (p *jobProcess) reportLedgerOutcome(ctx context.Context, classified executioncontrol.ClassifyResult) (runtime.ProcessResult, error) {
 	control := p.exact.control
 	if err := control.retainStartWitness(ctx); err != nil {
@@ -422,6 +500,9 @@ func (p *jobProcess) reportLedgerOutcome(ctx context.Context, classified executi
 	}
 	control.exactOutcomeAcknowledged.Store(true)
 	exit := classified.Acknowledgement.Outcome.ExitCode
+	if err := p.exposeExactAnswer(ctx, control.exact.nodeName, exit); err != nil {
+		return runtime.ProcessResult{}, err
+	}
 	p.container.SetProperty(exitStatusPropertyName, strconv.Itoa(exit))
 	return runtime.ProcessResult{ExitStatus: exit}, nil
 }
@@ -552,8 +633,8 @@ func (p *jobProcess) canRelocateExact(pod *corev1.Pod) bool {
 		pod.Spec.NodeName == "" && !p.relocationSpent && !e.recordedStart() && !e.isAdmitted()
 }
 
-// relocateExactJob moves an exact task whose pod could not be scheduled on
-// the node it was admitted on. The proof the command never ran is the gate:
+// relocateExactJob moves an exact execution whose pod could not be scheduled
+// on the node it was admitted on. The proof the command never ran is the gate:
 // the admission still waiting for a bound pod is ended first, so no start
 // can be recorded, then the Job goes and the Run admits the execution
 // elsewhere. A refused move puts the Job back where it was and spends the
@@ -704,17 +785,18 @@ func (p *jobProcess) followExactLogs(ctx context.Context, podName string) (*exac
 	if err != nil {
 		return nil, err
 	}
+	logWriter := p.commandLogWriter()
 	logCtx, cancel := context.WithCancel(ctx)
 	logs := &exactLogs{cancel: cancel, done: make(chan struct{})}
 	logs.drainLog = func(follow logFollow) {
-		if p.processIO.Stdout == nil {
+		if logWriter == nil {
 			return
 		}
-		completeContainerLog(ctx, p.clientset, p.config.Namespace, podName, mainContainerName, p.processIO.Stdout, p.processIO.Stderr, follow)
+		completeContainerLog(ctx, p.clientset, p.config.Namespace, podName, mainContainerName, logWriter, p.processIO.Stderr, follow)
 	}
 	go func() {
 		defer close(logs.done)
-		logs.follow = p.streamLogs(logCtx, podName, p.processIO.Stdout, sidecarWriters)
+		logs.follow = p.streamLogs(logCtx, podName, logWriter, sidecarWriters)
 	}()
 	return logs, nil
 }

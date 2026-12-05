@@ -1,12 +1,16 @@
 package jetbridge
 
-// A Run's cancellation and recovery of an exact task started on the job step
-// runtime: its retained start names job-v1:<step Job UID> rather than a
-// journal in a pause pod. The protocol is the exec runtime's
-// (process_interrupt.go, output_source.go); what differs is how the command
-// is interrupted -- its pod's deadline cut to now, never an exec, never a
-// delete -- and where its outcome is read: main's terminated status and the
-// launcher's record on the pod the start names.
+// A Run's cancellation and recovery of an exact execution started on the job
+// step runtime: its retained start names job-v1:<step Job UID>, whatever its
+// kind, rather than a journal in a pause pod. The protocol is the exec
+// runtime's (process_interrupt.go, output_source.go); what differs is how the
+// command is interrupted -- its pod's deadline cut to now, never an exec,
+// never a delete -- and where its outcome is read: main's terminated status
+// and the launcher's record on the pod the start names. The pod says which
+// kind it runs where that matters (jobPodExit: the stopped exit of a start
+// never delivered). As on the exec runtime, recovery gives the Run the
+// node's classification and no answer: a resource command's answer is its
+// step's to read, from the answer directory (exact_job_wait.go).
 
 import (
 	"context"

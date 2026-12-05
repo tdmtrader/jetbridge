@@ -31,7 +31,7 @@ func exactRoutingContainer(t *testing.T, clientset *fake.Clientset, kind db.Cont
 			Capability: "base-capability",
 		},
 	})
-	container.exactTasksOnJobRuntime = gate
+	container.exactExecutionsOnJobRuntime = gate
 	container.outputControls = staticOutputControls{}
 	container.executor = &controlExecutor{run: func(int) error { return nil }}
 	return container
@@ -39,7 +39,8 @@ func exactRoutingContainer(t *testing.T, clientset *fake.Clientset, kind db.Cont
 
 // Production keeps a Run-owned exact execution on a pause pod under the job
 // runtime: with the test gate unset, Run creates a pod the web execs into
-// and no Job. With it set, only an exact task leaves the pause pod.
+// and no Job, whatever the execution's kind. With it set, every kind leaves
+// the pause pod: a task, a check, a get and a put alike.
 func TestAnExactExecutionStaysOnThePausePodUnlessATestRoutesIt(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -49,8 +50,12 @@ func TestAnExactExecutionStaysOnThePausePodUnlessATestRoutesIt(t *testing.T) {
 	}{
 		{"an exact task, gate unset", db.ContainerTypeTask, false, false},
 		{"an exact check, gate unset", db.ContainerTypeCheck, false, false},
-		{"an exact get, gate set", db.ContainerTypeGet, true, false},
+		{"an exact get, gate unset", db.ContainerTypeGet, false, false},
+		{"an exact put, gate unset", db.ContainerTypePut, false, false},
 		{"an exact task, gate set", db.ContainerTypeTask, true, true},
+		{"an exact check, gate set", db.ContainerTypeCheck, true, true},
+		{"an exact get, gate set", db.ContainerTypeGet, true, true},
+		{"an exact put, gate set", db.ContainerTypePut, true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			clientset := fake.NewSimpleClientset()
@@ -88,13 +93,16 @@ func TestAnExactExecutionStaysOnThePausePodUnlessATestRoutesIt(t *testing.T) {
 // only this package can set it, and no file of the package outside its tests
 // does: the one assignment copies a worker's value into the container it
 // makes. A test sets it on a container (here) or on a worker
-// (RouteExactTasksToJobRuntimeForTesting, a _test file), which no production
-// binary contains.
+// (RouteExactExecutionsToJobRuntimeForTesting, a _test file), which no
+// production binary contains.
 func TestNothingInProductionSetsTheExactJobRuntimeGate(t *testing.T) {
 	files, err := filepath.Glob("*.go")
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The search must have read the gate where it lives, or it proves
+	// nothing: a renamed field would be searched for under its old name.
+	mentions := 0
 	for _, file := range files {
 		if strings.HasSuffix(file, "_test.go") {
 			continue
@@ -103,6 +111,7 @@ func TestNothingInProductionSetsTheExactJobRuntimeGate(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		mentions += bytes.Count(body, []byte(exactGateField))
 		writes, err := exactGateWrites(file, body)
 		if err != nil {
 			t.Fatal(err)
@@ -110,6 +119,9 @@ func TestNothingInProductionSetsTheExactJobRuntimeGate(t *testing.T) {
 		for _, write := range writes {
 			t.Errorf("%s sets the exact job-runtime gate: only a test may", write)
 		}
+	}
+	if mentions == 0 {
+		t.Fatalf("no production file of this package names %s: the search looked for a field that is not there", exactGateField)
 	}
 }
 
@@ -121,20 +133,20 @@ func TestTheExactJobRuntimeGateSearchFindsEveryWrite(t *testing.T) {
 		body  string
 		found int
 	}{
-		{"the worker's copy", `container.exactTasksOnJobRuntime = w.exactTasksOnJobRuntime`, 0},
-		{"a read", `if c.exactTasksOnJobRuntime == true { return }`, 0},
-		{"an assignment", `c.exactTasksOnJobRuntime = true`, 1},
-		{"an assignment with no space", `c.exactTasksOnJobRuntime=true`, 1},
-		{"a copy from something else", `c.exactTasksOnJobRuntime = other.gate`, 1},
-		{"its own negation", `c.exactTasksOnJobRuntime = !c.exactTasksOnJobRuntime`, 1},
-		{"a tuple assignment", `n, c.exactTasksOnJobRuntime = 1, true`, 1},
-		{"a tuple from a call", `c.exactTasksOnJobRuntime, err = parse()`, 1},
-		{"a parenthesized target", `(c.exactTasksOnJobRuntime) = true`, 1},
-		{"a pointer to it", `p := &c.exactTasksOnJobRuntime; *p = true`, 1},
-		{"a pointer through parentheses", `*(&(c.exactTasksOnJobRuntime)) = true`, 1},
-		{"a struct literal", `c := Container{exactTasksOnJobRuntime: true}`, 1},
-		{"a range target", `for _, c.exactTasksOnJobRuntime = range []bool{true} {}`, 1},
-		{"a range key target", `for c.exactTasksOnJobRuntime = range map[bool]int{true: 1} {}`, 1},
+		{"the worker's copy", `container.exactExecutionsOnJobRuntime = w.exactExecutionsOnJobRuntime`, 0},
+		{"a read", `if c.exactExecutionsOnJobRuntime == true { return }`, 0},
+		{"an assignment", `c.exactExecutionsOnJobRuntime = true`, 1},
+		{"an assignment with no space", `c.exactExecutionsOnJobRuntime=true`, 1},
+		{"a copy from something else", `c.exactExecutionsOnJobRuntime = other.gate`, 1},
+		{"its own negation", `c.exactExecutionsOnJobRuntime = !c.exactExecutionsOnJobRuntime`, 1},
+		{"a tuple assignment", `n, c.exactExecutionsOnJobRuntime = 1, true`, 1},
+		{"a tuple from a call", `c.exactExecutionsOnJobRuntime, err = parse()`, 1},
+		{"a parenthesized target", `(c.exactExecutionsOnJobRuntime) = true`, 1},
+		{"a pointer to it", `p := &c.exactExecutionsOnJobRuntime; *p = true`, 1},
+		{"a pointer through parentheses", `*(&(c.exactExecutionsOnJobRuntime)) = true`, 1},
+		{"a struct literal", `c := Container{exactExecutionsOnJobRuntime: true}`, 1},
+		{"a range target", `for _, c.exactExecutionsOnJobRuntime = range []bool{true} {}`, 1},
+		{"a range key target", `for c.exactExecutionsOnJobRuntime = range map[bool]int{true: 1} {}`, 1},
 		{"an unkeyed Container literal", `c := Container{"handle", nil}`, 1},
 		{"an unkeyed Worker literal", `w := &Worker{nil, true}`, 1},
 		{"another package's Container literal", `c := corev1.Container{Name: "main"}`, 0},
@@ -155,7 +167,10 @@ func TestTheExactJobRuntimeGateSearchFindsEveryWrite(t *testing.T) {
 	}
 }
 
-// exactGateWrites is every place in src that may set exactTasksOnJobRuntime:
+// exactGateField is the gate's name in Container and Worker.
+const exactGateField = "exactExecutionsOnJobRuntime"
+
+// exactGateWrites is every place in src that may set exactExecutionsOnJobRuntime:
 //   - an assignment to it, tuples and parentheses included, or a range
 //     statement's key or value naming it;
 //   - its address taken;
@@ -169,7 +184,7 @@ func TestTheExactJobRuntimeGateSearchFindsEveryWrite(t *testing.T) {
 //     function returning a whole Container stored so would be missed.
 //
 // The one write allowed is the copy of a worker's field into a container's,
-// x.exactTasksOnJobRuntime = y.exactTasksOnJobRuntime.
+// x.exactExecutionsOnJobRuntime = y.exactExecutionsOnJobRuntime.
 //
 // Out of reach of a syntax search, and why that is enough: a value copy
 // (c := *other, a struct passed or returned by value) makes a new value
@@ -178,7 +193,7 @@ func TestTheExactJobRuntimeGateSearchFindsEveryWrite(t *testing.T) {
 // of this package imports for it (the search would have to read types to say
 // more); and another package cannot name the unexported field at all.
 func exactGateWrites(filename string, src []byte) ([]string, error) {
-	const field = "exactTasksOnJobRuntime"
+	const field = exactGateField
 	fset := token.NewFileSet()
 	file, err := parser.ParseFile(fset, filename, src, parser.SkipObjectResolution)
 	if err != nil {
@@ -262,5 +277,5 @@ func exactGateWrites(filename string, src []byte) ([]string, error) {
 	return writes, nil
 }
 
-// routeExactTasksToJobRuntime is the gate on one container.
-func (c *Container) routeExactTasksToJobRuntime() { c.exactTasksOnJobRuntime = true }
+// routeExactExecutionsToJobRuntime is the gate on one container.
+func (c *Container) routeExactExecutionsToJobRuntime() { c.exactExecutionsOnJobRuntime = true }
