@@ -73,9 +73,20 @@ func repeatInterruptedRuns(
 	announce func(logger lager.Logger, interruption runtime.Interruption, repeat int),
 	run func(context.Context) (bool, error),
 ) (ok bool, err error) {
-	// Whatever way the step ends, a lost run it left possibly alive is the
-	// build's to know (LostRuns).
-	defer func() { err = noteLostRun(ctx, err) }()
+	// unsettled is the error of each interrupted run that nothing here has
+	// shown dead. The runtime shows an earlier run dead when it sets a
+	// repeat up, but this step cannot see that it did: a repeat can end, or
+	// succeed, without reaching the runtime -- a config file that cannot be
+	// read, a get answered from a cache, a step it runs inside itself.
+	var unsettled []error
+	// Whatever way the step ends -- an ordinary error, a failure, success --
+	// every run it lost is asked about, and one left possibly alive is the
+	// build's to know (LostRuns), so that nothing reruns the build beside
+	// it. Asking of a run the runtime already disposed of finds nothing.
+	defer func() {
+		noteUnsettledLostRuns(ctx, unsettled, err)
+		err = noteLostRun(ctx, err)
+	}()
 	ctx = runtime.WithoutRepeat(ctx)
 	if interruptionRepeatsOff(ctx) {
 		return run(ctx)
@@ -102,6 +113,7 @@ func repeatInterruptedRuns(
 		if alive := runtime.ConfirmLostRunDead(ctx, lastErr); alive != nil {
 			return fmt.Errorf("%w; %w", cause, alive)
 		}
+		unsettled = unsettled[:len(unsettled)-1]
 		return cause
 	}
 	for repeat := 0; ; repeat++ {
@@ -161,13 +173,18 @@ func repeatInterruptedRuns(
 		lost = append(lost, interruption.Interruption().Node)
 		if repeat == InterruptionRepeats {
 			// No repeat follows to show this last run dead.
+			alive := runtime.ConfirmLostRunDead(ctx, err)
+			if alive != nil {
+				unsettled = append(unsettled, err)
+			}
 			return ok, &InterruptedStepError{
 				interruption: last,
 				outcome: fmt.Sprintf("the step was run %d times and lost its pod each time (%s); it is not run again",
 					len(lost), nodeList(lost)),
-				cause: runtime.ConfirmLostRunDead(ctx, err),
+				cause: alive,
 			}
 		}
+		unsettled = append(unsettled, err)
 
 		logger.Info("repeating-interrupted-step", lager.Data{
 			"kind": kind, "repeat": repeat + 1, "interruption": interruption.Interruption(),

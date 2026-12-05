@@ -918,6 +918,38 @@ var _ = Describe("Engine", func() {
 									})
 								})
 
+								// A step lost its run, and its repeat ended on an
+								// ordinary error before it reached the runtime, so
+								// nothing showed the lost run dead; a `try` swallowed
+								// that error. The build then ends by another step's
+								// interruption.
+								Context("and an earlier step's lost run was never shown dead, its repeat's ordinary error swallowed by a try", func() {
+									BeforeEach(func() {
+										runs := 0
+										unsettled := exec.Try(exec.RepeatInterrupted(&scriptedStep{RunStub: func(context.Context, exec.RunState) (bool, error) {
+											runs++
+											if runs == 1 {
+												return false, &lossThatStaysAlive{error: interrupted()}
+											}
+											return false, errors.New("reading the task's config: input/output error")
+										}}, "task", unannouncedRepeats{}))
+										fakeStep.RunStub = func(ctx context.Context, state exec.RunState) (bool, error) {
+											ok, err := unsettled.Run(ctx, state)
+											Expect(err).NotTo(HaveOccurred())
+											Expect(ok).To(BeTrue())
+											return false, interrupted()
+										}
+									})
+
+									It("errors the build, records the interruption and reruns nothing", func() {
+										waitGroup.Wait()
+										Expect(realBuild.Reload()).To(BeTrue())
+										Expect(realBuild.Status()).To(Equal(db.BuildStatusErrored))
+										Expect(realBuild.Interruption()).NotTo(BeNil())
+										Expect(pendingReruns()).To(BeEmpty())
+									})
+								})
+
 								// An abort that came with the loss: the step ends by
 								// its interruption, not by the cancelled context.
 								Context("and the build was aborted", func() {
@@ -1128,3 +1160,13 @@ func (unannouncedRepeats) BuildStepDelegate(exec.RunState) exec.BuildStepDelegat
 type unannouncedRepeat struct{ exec.BuildStepDelegate }
 
 func (unannouncedRepeat) RepeatingInterrupted(lager.Logger, runtime.Interruption, int, int) {}
+
+// lossThatStaysAlive is an interrupted run's error whose run is never shown
+// dead.
+type lossThatStaysAlive struct{ error }
+
+func (l *lossThatStaysAlive) Unwrap() error { return l.error }
+
+func (l *lossThatStaysAlive) ConfirmLostRunDead(context.Context) error {
+	return errors.New("the pod has not ended and has not left the API")
+}
