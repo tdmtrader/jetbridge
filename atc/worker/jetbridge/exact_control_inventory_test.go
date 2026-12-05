@@ -172,10 +172,10 @@ func TestEveryPathThatRunsACommandOrReplacesAPodIsInventoried(t *testing.T) {
 
 // execSitesUnderJobRuntime says, for every production call of the exec
 // transport, whether a web on the job step runtime can still reach it and
-// through what. The job runtime's web is to run with no exec transport at
-// all, so this is the list of what stands between it and that: a site added
-// to the package has to say which kind it is, and the day the kinds other
-// than "never" are empty, the transport need not be constructed under job.
+// through what. A web on the job step runtime needs no exec transport for a
+// step of its own, so this is the list of what else reaches for one there: a
+// site added to the package has to say which kind it is, and with the kinds
+// other than "never" empty the transport need not be constructed under job.
 //
 // The kinds:
 //
@@ -192,8 +192,10 @@ func TestEveryPathThatRunsACommandOrReplacesAPodIsInventoried(t *testing.T) {
 //	            deployment switched (runtime_switch.go): a Run's interrupt or
 //	            recovery of a start whose process is a supervisor-v1: or
 //	            resource-v1: journal, or a pause pod still owed its end. With
-//	            no transport each answers that it cannot (output.ErrIncomplete,
-//	            an unresolved outcome, a no-op), never a nil dereference
+//	            no transport the Run's interrupt and recovery leave the
+//	            execution unresolved and say so in the log
+//	            (OutputSource.requireExecTransport), and the rest answer
+//	            that they cannot; none is a nil dereference
 //	credential  the Run credential handoff, which execs a fixed helper into
 //	            the pod a Run's start names, whichever runtime made it
 var execSitesUnderJobRuntime = map[string]string{

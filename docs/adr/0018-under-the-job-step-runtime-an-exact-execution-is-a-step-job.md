@@ -104,9 +104,19 @@ The alternatives were each worse for an exact execution:
   state decided by a deployment change.
 
 Refusing loses nothing that can still be proven, and the cost is stated: a
-switch made without draining errors the steps in flight, and a Run whose
-exact execution had started stays running until the deployment is switched
-back and a web on the original runtime reads its outcome.
+switch made without draining errors the steps that were mid-command, and a
+Run whose exact execution is left open stays running until the execution is
+closed, by the runtime that started it or by an abort that can reach its
+witness.
+
+Amended 2026-12-05: refusal is for a step whose result cannot be read. A
+step that had finished under the other runtime is reported from its durable
+result -- the exit status on an ordinary step's pod, the ledger's closed
+outcome for an exact execution, and for a step Job whose command has ended,
+the outcome its launcher record proves -- because reading it needs neither
+the other runtime's pod process nor an exec. A get or put the `exec` runtime
+finished successfully still errors on a `job` web: its answer is in the
+pause pod's journal.
 
 ## Consequences
 
@@ -116,11 +126,12 @@ back and a web on the original runtime reads its outcome.
   into a looked-up container; the Run credential handoff; and reads and stops
   of a start whose process identity is the exec runtime's, which only a step
   left over from a runtime switch has. `pods/exec` therefore stays in the
-  chart's Role for now; removing it is its own change.
+  chart's Role; removing it is its own change.
 - A finished exact step reserves nothing by construction, since its pod is
   terminal. ADR-0014's mechanism -- the exit status and owed mark in one
   patch, the signal to the pause shell, the reaper's retry -- is the `exec`
-  runtime's only; a `job` web writes no owed mark and acts on none.
+  runtime's only; a `job` web writes no owed mark for a step of its own. Its
+  reaper still ends a pause pod the `exec` runtime left owed its end.
 - A capture-selected execution's pod ends by itself, which is what the seal
   waits for. Nothing deletes it to make it terminal, and the reaper's capture
   release leaves a Job-owned pod alone.
@@ -133,12 +144,21 @@ back and a web on the original runtime reads its outcome.
   the stricter one.
 - After a web restart the pod, while it exists, still says whether its
   command was stopped with it, and the resumed web reports the same
-  interruption. Once the pod is gone the ledger's outcome is an exit and
+  interruption. The interruption is also noted on the Job when it is first
+  established, so a web that resumes after the pod is gone reports it too.
+  Where that note could not be written, the ledger's outcome is an exit and
   nothing more, and that exit is the step's result.
+- The launcher's `stopped_by` is the proof a command was killed. A pod taken
+  with its command is an interruption whatever the pod's phase and the
+  command's exit: a handler that exits 0, or 3, after the signal is still a
+  command that was being stopped.
 - A deployment that switches runtime with a Run mid-execution has a Run that
-  does not finish until it is switched back or its build is aborted and the
-  cancellation can reach a witness. `deploy/chart/MIGRATING.md` says to drain
-  first.
+  does not finish until the execution is closed: by switching back, or by
+  aborting its build where the cancellation can reach a witness. A step
+  Job's witness is the API, on either runtime. A pause pod's is an exec, so
+  it needs a web that holds the exec transport, and the pause container's 24
+  hours; a web that holds none says so in its log. `deploy/chart/MIGRATING.md`
+  says to drain first.
 - Upgrading a deployment that already runs `job` is a runtime switch for its
   Runs: their exact executions in flight are on pause pods, which the new web
   refuses. Runs are drained before that upgrade, or finished afterwards under

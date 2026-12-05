@@ -18,8 +18,8 @@ import (
 	"github.com/concourse/concourse/atc/runtime"
 )
 
-// Under the job step runtime the web is to run with no exec transport at
-// all. Here it has none: the container's executor is nil, so anything that
+// A web on the job step runtime needs no exec transport for a step of its
+// own. Here it has none: the container's executor is nil, so anything that
 // reached for it would be a nil dereference and fail the test. An ordinary
 // step of every kind is run to its exit, attached to while it runs and once
 // it has finished, and stopped. The exact kinds, with the Run's own interrupt

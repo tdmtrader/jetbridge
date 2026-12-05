@@ -244,7 +244,8 @@ func (c *Container) reportOrRefuseExact(ctx context.Context, processID string, p
 			return nil, fmt.Errorf("%w: %w (retaining the node's outcome in the Run: %v)", ErrExactOutcomeUnresolved, refusal, err)
 		}
 	}
-	// Closed from here. What is left is how the step reads.
+	// The node holds the outcome, and the Run has retained it where a Run is
+	// there to retain it. What is left is how the step reads.
 	if left.job != nil && ctx.Err() == nil {
 		if interruption := recordedInterruption(left.job, left.pod); interruption != nil {
 			return nil, interruption

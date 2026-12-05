@@ -1055,8 +1055,8 @@ var _ = Describe("An exact execution on the job step runtime", func() {
 		Entry("get", db.ContainerTypeGet),
 	)
 
-	// Under the job step runtime the web is to run with no exec transport at
-	// all. Every spec in this file has none, and these say so: the step's
+	// A web on the job step runtime needs no exec transport for a step of its
+	// own. Every spec in this file has none, and these say so: the step's
 	// container and the Run's view of the node both hold a nil executor, so
 	// anything that reached for it would be a nil dereference. One step of
 	// each kind is run, attached to, interrupted and recovered by a Run's
