@@ -84,6 +84,11 @@ func (p *jobProcess) SetTTY(runtime.TTYSpec) error { return nil }
 // which ends the pod with its termination grace; the context's error is the
 // result, whatever the pod made of the signal.
 func (p *jobProcess) Wait(ctx context.Context) (runtime.ProcessResult, error) {
+	result, err := p.wait(ctx)
+	return result, p.container.lostRun(err)
+}
+
+func (p *jobProcess) wait(ctx context.Context) (runtime.ProcessResult, error) {
 	logger := lagerctx.FromContext(ctx).Session("job-process-wait", lager.Data{
 		"job":        p.jobName,
 		"process-id": p.id,

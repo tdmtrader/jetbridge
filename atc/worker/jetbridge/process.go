@@ -202,12 +202,14 @@ func podDeletedInterruption(ctx context.Context, pod *corev1.Pod, commandStarted
 type interruptedProcess struct {
 	id  string
 	err runtime.InterruptionError
+	// container is the step's, which can show the lost run dead (lostRun).
+	container *Container
 }
 
 func (p *interruptedProcess) ID() string { return p.id }
 
 func (p *interruptedProcess) Wait(context.Context) (runtime.ProcessResult, error) {
-	return runtime.ProcessResult{}, p.err
+	return runtime.ProcessResult{}, p.container.lostRun(p.err)
 }
 
 func (p *interruptedProcess) SetTTY(runtime.TTYSpec) error { return nil }

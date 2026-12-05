@@ -214,7 +214,10 @@ func newContainer(
 	}
 }
 
-func (c *Container) Run(ctx context.Context, spec runtime.ProcessSpec, io runtime.ProcessIO) (runtime.Process, error) {
+func (c *Container) Run(ctx context.Context, spec runtime.ProcessSpec, io runtime.ProcessIO) (_ runtime.Process, retErr error) {
+	// An interruption leaves carrying the way to show the run dead (lostRun).
+	defer func() { retErr = c.lostRun(retErr) }()
+
 	if c.checkStart != nil {
 		if err := c.checkStart(ctx); err != nil {
 			return nil, err
@@ -435,6 +438,11 @@ func (c *Container) bindVolumesToPod(podName string) {
 }
 
 func (c *Container) Attach(ctx context.Context, processID string, io runtime.ProcessIO) (runtime.Process, error) {
+	process, err := c.attach(ctx, processID, io)
+	return process, c.lostRun(err)
+}
+
+func (c *Container) attach(ctx context.Context, processID string, io runtime.ProcessIO) (runtime.Process, error) {
 	logger := lagerctx.FromContext(ctx).Session("container-attach", lager.Data{
 		"handle":     c.handle,
 		"process-id": processID,
