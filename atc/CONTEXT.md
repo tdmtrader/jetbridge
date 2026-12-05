@@ -228,7 +228,25 @@ _Avoid_: run policy key (the same value under another name), run job name
 
 **Run status**:
 The run's derived lifecycle state: running, succeeded, failed, errored or
-aborted.
+aborted. An **Interrupted run** is errored; interrupted is not a status.
+
+**Interrupted run**:
+A pipeline run that ended errored with nothing but interruptions (the loss
+of step pods with their nodes) as its cause: every build that decided its
+status as errored was ended by one, and none was aborted (ADR-0017). Its
+terminal publication records what it was lost with, in which job, and why
+no run may be admitted in its place when one may not. It is never continued
+and its builds are never rerun.
+_Avoid_: lost run (that is one run of a step, the runtime's), retried run
+
+**Re-admission**:
+A pipeline run admitted in place of an **Interrupted run** by whoever
+admitted that one and waits on it: a landing queue's gate, or a waited
+`run_pipeline` step. At most two for one gate of one candidate or one step
+of one build, and never beside a lost run that may still be running its
+command, nor for a template job or a calling job that says
+`repeat_on_node_loss: false`. A run nobody waits on is not re-admitted.
+_Avoid_: rerun (a build's), repeat (a step's), retry
 
 **Terminal run**:
 A completed run. Its payload is paused and it refuses further builds; doing
@@ -397,14 +415,19 @@ _Avoid_: check, required status
 What a gate Run's outcome says. Succeeded passes. Failed is red: the entry is
 ejected naming the gate and its Run. Errored, aborted, gone, or not finished
 within the gate's wait is no verdict: the gate gets one more Run, and a second
-no verdict in a row pauses the queue. A composition no longer bindable when a
+no verdict in a row pauses the queue. An **Interrupted run** is not a
+verdict and not a no verdict: the gate gets a **Re-admission**, at most two,
+which spends no retry and pauses nothing; with the two spent, or the
+template opted out, it is a no verdict like any errored Run. One that left a
+lost run possibly alive pauses the queue at once, with no retry. A composition no longer bindable when a
 gate Run is admitted is moved: the entry is composed again.
 _Avoid_: flake (for no verdict), result (for the verdict)
 
 **Paused queue**:
-A landing queue held on a gate that gave no verdict twice in a row: it admits
+A landing queue held on a gate that gave no verdict twice in a row, or whose
+interrupted Run left a lost run possibly alive: it admits
 and settles nothing until `fly resume-landing-queue` clears it, which gives
-that gate a fresh Run and its retry back, or until the held entry is ejected
+that gate a fresh Run and its retry and re-admissions back, or until the held entry is ejected
 by hand, when no other open candidate holds it.
 _Avoid_: stopped, disabled
 

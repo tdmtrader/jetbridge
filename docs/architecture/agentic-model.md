@@ -43,7 +43,8 @@ Build ─ step ──▶ Composition call ──1:n──▶ Composition iterati
                  (build id, plan id)        (ordinal)                (pipeline run)
 ```
 
-- A **composition call** is identified by build id and plan id alone. The
+- A **composition call** is identified by build id and plan id alone; an
+  iteration of it by those and its ordinal. The
   identity is derived, never minted, and is deliberately not a digest of
   the inputs: keying on inputs would move the key on pod eviction and admit
   one invocation twice.
@@ -55,7 +56,13 @@ Build ─ step ──▶ Composition call ──1:n──▶ Composition iterati
 - The **input digest** is recorded on first admission and verified on every
   replay. A mismatch is refused; it is never part of the key.
 - A **composition iteration** records which child run an admission
-  produced. Today every call has exactly one, ordinal 1.
+  produced. A call's first is ordinal 1. A waited step whose child run was
+  interrupted asks for the call again as its next readmission (ADR-0017):
+  that is ordinal n+1, under the contract key of the call with `.again.<n>`
+  appended, admitted only when ordinal n is recorded and the digest
+  presented is the call's. The step asks only after it has observed the run
+  before it terminal, so one child of a call runs at a time, and at most
+  three iterations exist.
 
 ## Invariants the store enforces
 
