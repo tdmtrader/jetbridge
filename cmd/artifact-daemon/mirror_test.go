@@ -467,7 +467,7 @@ func TestMirror_Trigger_SourceDisappearsBeforeJobRuns(t *testing.T) {
 	defer mirror.Stop()
 
 	// Prove this fixture can deliver before testing a missing source.
-	mirror.run(context.Background(), "race-handle/out")
+	mirror.run(context.Background(), "race-handle/out", false)
 	if got := atomic.SwapInt32(&puts, 0); got != 1 {
 		t.Fatalf("expected one PUT while source exists, got %d", got)
 	}
@@ -635,7 +635,7 @@ func TestMirror_Trigger_ReplicasZero_NoOp(t *testing.T) {
 	// Prove discovery and transport work when replication is enabled.
 	// The pool has drained, so run the control synchronously.
 	mirror.replicas = 2
-	mirror.run(context.Background(), "h/o")
+	mirror.run(context.Background(), "h/o", false)
 	if got := atomic.LoadInt32(&puts); got != 1 {
 		t.Fatalf("expected one peer hit with replicas=2, got %d", got)
 	}
