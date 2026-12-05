@@ -59,8 +59,14 @@ func TestWhichStepsAreRunAgainAfterAnInterruption(t *testing.T) {
 	if !repeatsInterruptions(t, factory.GetStep(get, exec.StepMetadata{}, db.ContainerMetadata{}, jobBuild)) {
 		t.Error("a get interrupted by the loss of its pod is not run again")
 	}
-	if !repeatsInterruptions(t, factory.CheckStep(check, exec.StepMetadata{}, db.ContainerMetadata{}, jobBuild)) {
-		t.Error("a check interrupted by the loss of its pod is not run again")
+	// A check runs its own command again (exec.CheckStep, check_step_test.go):
+	// a step around it would run it again from the top, where the interval
+	// gate would find a check that just ended and run nothing.
+	if repeatsInterruptions(t, factory.CheckStep(check, exec.StepMetadata{}, db.ContainerMetadata{}, jobBuild)) {
+		t.Error("a check is wrapped in a step that runs it again from the top")
+	}
+	if turnsRepeatsOff(t, factory.CheckStep(check, exec.StepMetadata{}, db.ContainerMetadata{}, jobBuild)) {
+		t.Error("a check of a job's build is told not to run its command again")
 	}
 	if !repeatsInterruptions(t, factory.PutStep(put, exec.StepMetadata{}, db.ContainerMetadata{}, jobBuild)) {
 		t.Error("a put interrupted by the loss of its pod is not run again")
@@ -73,7 +79,7 @@ func TestWhichStepsAreRunAgainAfterAnInterruption(t *testing.T) {
 	if repeatsInterruptions(t, factory.GetStep(get, exec.StepMetadata{}, db.ContainerMetadata{}, runBuild)) {
 		t.Error("a get of a Run's build would be run again in place")
 	}
-	if repeatsInterruptions(t, factory.CheckStep(check, exec.StepMetadata{}, db.ContainerMetadata{}, runBuild)) {
+	if !turnsRepeatsOff(t, factory.CheckStep(check, exec.StepMetadata{}, db.ContainerMetadata{}, runBuild)) {
 		t.Error("a check of a Run's build would be run again in place")
 	}
 	if repeatsInterruptions(t, factory.PutStep(put, exec.StepMetadata{}, db.ContainerMetadata{}, runBuild)) {

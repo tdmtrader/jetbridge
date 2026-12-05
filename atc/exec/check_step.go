@@ -116,6 +116,10 @@ func (step *CheckStep) run(ctx context.Context, state RunState, delegate CheckDe
 		"step-name": step.plan.Name,
 	})
 
+	// A repeat ctx carries is that of the step this check runs inside (a
+	// task checking its image). The check's own is set around its command.
+	ctx = runtime.WithoutRepeat(ctx)
+
 	oteltrace.SpanFromContext(ctx).AddEvent("step.initializing")
 	delegate.Initializing(logger)
 
@@ -221,8 +225,23 @@ func (step *CheckStep) run(ctx context.Context, state RunState, delegate CheckDe
 		if step.resolver != nil && step.plan.Type == "registry-image" && imageresolver.ResolvesNatively(source) {
 			versions, runErr = step.resolveNatively(ctx, logger, source)
 		} else {
+			// A check whose pod is lost is run again here, inside the step,
+			// not by a step around it: under the lock this step holds and
+			// past the interval gate it already passed. The scope is told
+			// the check ended once, below, by whichever run ends the step.
+			// Run again from the top, the step would find a check that
+			// "just ended" and not run at all.
 			var processResult runtime.ProcessResult
-			versions, processResult, runErr = step.runCheck(ctx, logger, delegate, imageSpec, resourceConfig, source, fromVersion)
+			_, runErr = repeatInterruptedRuns(ctx, string(db.ContainerTypeCheck),
+				func(logger lager.Logger, interruption runtime.Interruption, repeat int) {
+					delegate.RepeatingInterrupted(logger, interruption, repeat, InterruptionRepeats)
+				},
+				func(ctx context.Context) (bool, error) {
+					var err error
+					versions, processResult, err = step.runCheck(ctx, logger, delegate, imageSpec, resourceConfig, source, fromVersion)
+					return err == nil, err
+				},
+			)
 			if processResult.ExitStatus != 0 {
 				metric.Metrics.ChecksFinishedWithError.Inc()
 
