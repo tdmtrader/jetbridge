@@ -10,6 +10,7 @@ import (
 	"github.com/concourse/concourse/hangar/executioncontrol"
 	"github.com/concourse/concourse/hangar/output"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 )
@@ -87,22 +88,41 @@ func (s *OutputSource) ExecBoundSession(ctx context.Context, node string, start 
 	return s.checkBoundSession(ctx, pod.Name, node, start, containerID, seconds, deadline)
 }
 
+// sessionDeadlineAttempts bounds how often the session deadline's patch is
+// tried against a pod that changed under it, and sessionDeadlineRetryPause is
+// the pause before the first retry; each later one waits that much longer.
+const sessionDeadlineAttempts = 5
+
+var sessionDeadlineRetryPause = 100 * time.Millisecond
+
 // installSessionDeadline holds a session's pod to lifetime from the pod's
 // start, as its activeDeadlineSeconds: the kubelet ends the pod then, whatever
 // becomes of this web. A deadline the pod already has that is tighter is
 // kept, never raised. It returns the pod as patched, the seconds the pod is
 // held to and the moment they run out; a lifetime already spent is refused
 // and nothing is patched.
+//
+// The patch is tested against the pod that was read, by UID and
+// resourceVersion, so the deadline lands on the pod that was judged and on no
+// later state of it. Any write to the pod in between fails that test, and a
+// pod that has just started its command is written to by its kubelet. A
+// refused patch is therefore tried again a bounded number of times, each on a
+// fresh read that must be the same pod, still live: the caller has already
+// spent a one-use claim, and one status write must not cost it. The API
+// server answers a failed test, like a refused change, with 422.
 func (s *OutputSource) installSessionDeadline(ctx context.Context, pod *corev1.Pod, lifetime time.Duration) (*corev1.Pod, int64, time.Time, error) {
-	seconds := int64((lifetime-1)/time.Second) + 1
-	if pod.Spec.ActiveDeadlineSeconds != nil && *pod.Spec.ActiveDeadlineSeconds < seconds {
-		seconds = *pod.Spec.ActiveDeadlineSeconds
-	}
-	deadline := pod.Status.StartTime.Add(time.Duration(seconds) * time.Second)
-	if !time.Now().Before(deadline) {
-		return nil, 0, time.Time{}, fmt.Errorf("%w: session lifetime expired", output.ErrConflict)
-	}
-	if pod.Spec.ActiveDeadlineSeconds == nil || *pod.Spec.ActiveDeadlineSeconds > seconds {
+	for attempt := 1; ; attempt++ {
+		seconds := int64((lifetime-1)/time.Second) + 1
+		if pod.Spec.ActiveDeadlineSeconds != nil && *pod.Spec.ActiveDeadlineSeconds < seconds {
+			seconds = *pod.Spec.ActiveDeadlineSeconds
+		}
+		deadline := pod.Status.StartTime.Add(time.Duration(seconds) * time.Second)
+		if !time.Now().Before(deadline) {
+			return nil, 0, time.Time{}, fmt.Errorf("%w: session lifetime expired", output.ErrConflict)
+		}
+		if pod.Spec.ActiveDeadlineSeconds != nil && *pod.Spec.ActiveDeadlineSeconds <= seconds {
+			return pod, seconds, deadline, nil
+		}
 		patch, err := json.Marshal([]map[string]any{
 			{"op": "test", "path": "/metadata/uid", "value": string(pod.UID)},
 			{"op": "test", "path": "/metadata/resourceVersion", "value": pod.ResourceVersion},
@@ -111,12 +131,34 @@ func (s *OutputSource) installSessionDeadline(ctx context.Context, pod *corev1.P
 		if err != nil {
 			return nil, 0, time.Time{}, err
 		}
-		pod, err = s.client.CoreV1().Pods(pod.Namespace).Patch(ctx, pod.Name, types.JSONPatchType, patch, metav1.PatchOptions{})
+		patched, err := s.client.CoreV1().Pods(pod.Namespace).Patch(ctx, pod.Name, types.JSONPatchType, patch, metav1.PatchOptions{})
+		if err == nil {
+			return patched, seconds, deadline, nil
+		}
+		if !apierrors.IsInvalid(err) && !apierrors.IsConflict(err) {
+			return nil, 0, time.Time{}, err
+		}
+		if attempt == sessionDeadlineAttempts {
+			return nil, 0, time.Time{}, fmt.Errorf("%w: pod %s changed under each of %d attempts to install its session deadline: %v",
+				output.ErrConflict, pod.Name, attempt, err)
+		}
+		select {
+		case <-ctx.Done():
+			return nil, 0, time.Time{}, ctx.Err()
+		case <-time.After(time.Duration(attempt) * sessionDeadlineRetryPause):
+		}
+		current, err := s.client.CoreV1().Pods(pod.Namespace).Get(ctx, pod.Name, metav1.GetOptions{})
 		if err != nil {
 			return nil, 0, time.Time{}, err
 		}
+		if current.UID != pod.UID {
+			return nil, 0, time.Time{}, output.ErrInvalidIdentity
+		}
+		if _, err := liveSessionContainer(current); err != nil {
+			return nil, 0, time.Time{}, err
+		}
+		pod = current
 	}
-	return pod, seconds, deadline, nil
 }
 
 func (s *OutputSource) checkBoundSession(ctx context.Context, name, node string, start executioncontrol.Acknowledgement, containerID string, seconds int64, deadline time.Time) error {
