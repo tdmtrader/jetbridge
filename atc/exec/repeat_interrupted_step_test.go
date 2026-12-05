@@ -109,10 +109,13 @@ var _ = Describe("RepeatInterruptedStep", func() {
 				Expect(execBuildLog(fixture, build, event.OriginSourceStderr)).To(ContainSubstring("(repeat 2 of 2)"))
 			})
 
-			It("counts the runs it did not see in the error the build shows", func() {
+			// The build is told what this web saw, and what the pod says of
+			// the runs before: never that this web ran the step three times.
+			It("says in the error the build shows which repeat was lost, and claims no run this web did not see", func() {
 				Expect(runErr).To(MatchError(ContainSubstring(
-					"the step was run 3 times and lost its pod each time (the last 2 on nodes spot-2, spot-3; " +
-						"the web restarted and does not know the nodes of the runs before them); it is not run again")))
+					"the pod lost was that of the step's repeat 2 of 2, counted on from the repeat the pod of an earlier run carries; " +
+						"this web saw the step's pod lost 2 times (nodes spot-2, spot-3); it is not run again")))
+				Expect(runErr).NotTo(MatchError(ContainSubstring("was run 3 times")))
 			})
 		})
 
@@ -125,7 +128,11 @@ var _ = Describe("RepeatInterruptedStep", func() {
 				Expect(inner.RunCallCount()).To(Equal(1))
 				_, interrupted := runtime.InterruptionOf(runErr)
 				Expect(interrupted).To(BeTrue())
-				Expect(runErr).To(MatchError(ContainSubstring("the step was run 3 times and lost its pod each time")))
+				// This web ran the step no more than once, and says no more.
+				Expect(runErr).To(MatchError(ContainSubstring(
+					"the pod lost was that of the step's repeat 2 of 2, counted on from the repeat the pod of an earlier run carries; " +
+						"this web saw the step's pod lost once (node spot-3); it is not run again")))
+				Expect(runErr).NotTo(MatchError(ContainSubstring("was run 3 times")))
 			})
 		})
 	})
@@ -1163,3 +1170,157 @@ type numberedLoss struct {
 
 func (e numberedLoss) Unwrap() error      { return e.error }
 func (e numberedLoss) LostRunRepeat() int { return e.number }
+
+// A web that restarted runs every step of a started build from the top, and
+// a step's runtime looks for a pod the web before it left before it makes
+// one. A step that ends before its runtime got that far asked about no pod.
+// When a failed sibling of a fail-fast in_parallel cancels it, its error is
+// dropped and the build ends by the sibling's interruption alone: the build
+// has to know that one of its steps never asked, or it is rerun beside a pod
+// nobody looked for.
+var _ = Describe("A step of a build that was run before, ended before its earlier run was asked about", func() {
+	lost := func(node string) error {
+		return fmt.Errorf("run task: %w", runtime.NewInterruptionError(runtime.Interruption{
+			Reason: runtime.InterruptionPreempted, Pod: "task-" + node, Node: node, CommandStarted: true,
+		}, errors.New("pod interrupted")))
+	}
+	// answers is a step whose runtime answered what its earlier runs left
+	// before the step went on to end as it does.
+	answers := func(end func(ctx context.Context) (bool, error)) Step {
+		step := new(scriptedStep)
+		step.RunStub = func(ctx context.Context, _ RunState) (bool, error) {
+			runtime.EarlierRunsAnswered(ctx)
+			return end(ctx)
+		}
+		return step
+	}
+	cancelled := func(ctx context.Context) (bool, error) {
+		<-ctx.Done()
+		return false, fmt.Errorf("listing the pods the step's earlier runs left: %w", ctx.Err())
+	}
+	neverAsks := func() Step {
+		step := new(scriptedStep)
+		step.RunStub = func(ctx context.Context, _ RunState) (bool, error) { return cancelled(ctx) }
+		return step
+	}
+	loses := answers(func(context.Context) (bool, error) { return false, lost("spot-1") })
+
+	var (
+		ctx       context.Context
+		lostRuns  *LostRuns
+		runBefore bool
+	)
+	BeforeEach(func() { runBefore = true })
+	JustBeforeEach(func() {
+		ctx, lostRuns = WithLostRuns(context.Background())
+		if runBefore {
+			lostRuns.BuildWasRunBefore()
+		}
+	})
+
+	failFast := func(first, second Step) error {
+		GinkgoHelper()
+		state := NewRunState(noopStepper, vars.StaticVariables{})
+		ok, err := InParallel([]Step{first, second}, 2, true).Run(ctx, state)
+		Expect(ok).To(BeFalse())
+		// The build ends by the sibling's interruption alone, and that
+		// error says nothing of the cancelled step.
+		_, only := EndedByInterruption(err)
+		Expect(only).To(BeTrue())
+		Expect(InterruptedRunMayBeAlive(err)).To(BeFalse())
+		return err
+	}
+
+	for name, wrap := range map[string]func(Step) Step{
+		"a step that is repeated": func(step Step) Step { return RepeatInterrupted(step, "task", nil) },
+		"a step with repeats off": func(step Step) Step { return WithoutInterruptionRepeats(step) },
+	} {
+		Context(name+", cancelled by a failed sibling of a fail-fast in_parallel", func() {
+			It("tells the build when it was cancelled before its runtime answered", func() {
+				failFast(WithoutInterruptionRepeats(loses), wrap(neverAsks()))
+				Expect(lostRuns.EarlierRunNotAsked()).To(BeTrue())
+			})
+
+			It("tells the build nothing when its runtime had answered", func() {
+				failFast(WithoutInterruptionRepeats(loses), wrap(answers(cancelled)))
+				Expect(lostRuns.EarlierRunNotAsked()).To(BeFalse())
+			})
+
+			Context("in a build that nothing ran before", func() {
+				BeforeEach(func() { runBefore = false })
+
+				It("tells the build nothing: the step has no pod from before", func() {
+					failFast(WithoutInterruptionRepeats(loses), wrap(neverAsks()))
+					Expect(lostRuns.EarlierRunNotAsked()).To(BeFalse())
+				})
+			})
+		})
+	}
+
+	It("gives a step run inside another an answer of its own", func() {
+		// The image fetch inside the task answered; the task, cancelled
+		// before its own container was reached, did not.
+		inner := RepeatInterrupted(answers(func(context.Context) (bool, error) { return true, nil }), "get", nil)
+		outer := new(scriptedStep)
+		outer.RunStub = func(ctx context.Context, state RunState) (bool, error) {
+			ok, err := inner.Run(ctx, state)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(ok).To(BeTrue())
+			return cancelled(ctx)
+		}
+		failFast(WithoutInterruptionRepeats(loses), RepeatInterrupted(outer, "task", nil))
+		Expect(lostRuns.EarlierRunNotAsked()).To(BeTrue())
+	})
+
+	It("tells the build of a step that ended by the interruption of a step inside it, its own pod never looked for", func() {
+		state := NewRunState(noopStepper, vars.StaticVariables{})
+		inner := WithoutInterruptionRepeats(loses)
+		outer := new(scriptedStep)
+		outer.RunStub = func(ctx context.Context, state RunState) (bool, error) { return inner.Run(ctx, state) }
+		_, err := WithoutInterruptionRepeats(outer).Run(ctx, state)
+		_, only := EndedByInterruption(err)
+		Expect(only).To(BeTrue())
+		Expect(lostRuns.EarlierRunNotAsked()).To(BeTrue())
+	})
+
+	It("tells the build nothing of a step that succeeded without reaching its runtime", func() {
+		state := NewRunState(noopStepper, vars.StaticVariables{})
+		cached := new(scriptedStep)
+		cached.RunReturns(true, nil)
+		ok, err := RepeatInterrupted(cached, "get", nil).Run(ctx, state)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(ok).To(BeTrue())
+		Expect(lostRuns.EarlierRunNotAsked()).To(BeFalse())
+	})
+
+	It("tells the build nothing of a repeat that ended before its runtime: the run it follows is the one this step lost, and is shown dead", func() {
+		state := NewRunState(noopStepper, vars.StaticVariables{})
+		runs := 0
+		step := new(scriptedStep)
+		step.RunStub = func(ctx context.Context, _ RunState) (bool, error) {
+			runs++
+			if runs == 1 {
+				runtime.EarlierRunsAnswered(ctx)
+				return false, lost("spot-1")
+			}
+			return false, fmt.Errorf("%w: its config file", runtime.ErrInputLost)
+		}
+		delegates := buildStepDelegateFactory(func(RunState) BuildStepDelegate { return unannouncedRepeats{} })
+		_, err := RepeatInterrupted(step, "task", delegates).Run(ctx, state)
+		_, only := EndedByInterruption(err)
+		Expect(only).To(BeTrue())
+		Expect(lostRuns.EarlierRunNotAsked()).To(BeFalse())
+	})
+
+	// A build its user aborted ends aborted, as it did: the cancellation is
+	// the step's error, untouched.
+	It("leaves the error of an aborted build as the cancellation it was", func() {
+		state := NewRunState(noopStepper, vars.StaticVariables{})
+		aborted, abort := context.WithCancel(ctx)
+		abort()
+		_, err := RepeatInterrupted(neverAsks(), "task", nil).Run(aborted, state)
+		Expect(errors.Is(err, context.Canceled)).To(BeTrue())
+		_, err = InParallel([]Step{RepeatInterrupted(neverAsks(), "task", nil), WithoutInterruptionRepeats(loses)}, 2, true).Run(aborted, state)
+		Expect(err).To(Equal(context.Canceled))
+	})
+})

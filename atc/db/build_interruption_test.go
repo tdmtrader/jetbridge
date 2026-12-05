@@ -483,6 +483,18 @@ var _ = Describe("a build finished by an interruption", func() {
 			Expect(errorEvents(build)[0].Message).To(Equal(outcome.NotRerun))
 		})
 
+		It("a build one of whose steps ended before the pod of an earlier run of it was looked for", func() {
+			build := startedBuild()
+			outcome, err := build.FinishInterrupted(db.InterruptedBuild{Interruption: spot1, EarlierRunNotAsked: true})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(outcome.Build).To(BeNil())
+			Expect(outcome.NotRerun).To(Equal("this build was lost with node spot-1 (preempted); it is not rerun automatically: " +
+				"a step the web had run before it restarted ended before the web looked for a pod that earlier run left, " +
+				"and nothing is run beside a command that may still be running"))
+			Expect(automaticReruns()).To(BeZero())
+			Expect(errorEvents(build)[0].Message).To(Equal(outcome.NotRerun))
+		})
+
 		// Left started, such a build would be tracked, lost and finished
 		// again for as long as the config stays unreadable.
 		It("a build of a job whose config cannot be read, which is still finished", func() {
@@ -563,5 +575,42 @@ var _ = Describe("a build finished by an interruption", func() {
 
 			expectNotRerun(build, "")
 		})
+	})
+})
+
+var _ = Describe("Whether a build has a container for a step", func() {
+	It("is false until one is made, and true from then on", func() {
+		build, err := defaultJob.CreateBuild(defaultBuildCreatedBy)
+		Expect(err).NotTo(HaveOccurred())
+
+		has, err := build.HasStepContainers()
+		Expect(err).NotTo(HaveOccurred())
+		Expect(has).To(BeFalse())
+
+		_, err = defaultWorker.CreateContainer(
+			db.NewBuildStepContainerOwner(build.ID(), "some-plan", defaultTeam.ID()),
+			db.ContainerMetadata{Type: db.ContainerTypeTask},
+		)
+		Expect(err).NotTo(HaveOccurred())
+
+		has, err = build.HasStepContainers()
+		Expect(err).NotTo(HaveOccurred())
+		Expect(has).To(BeTrue())
+	})
+
+	It("is false for a build beside one that has a container", func() {
+		with, err := defaultJob.CreateBuild(defaultBuildCreatedBy)
+		Expect(err).NotTo(HaveOccurred())
+		without, err := defaultJob.CreateBuild(defaultBuildCreatedBy)
+		Expect(err).NotTo(HaveOccurred())
+		_, err = defaultWorker.CreateContainer(
+			db.NewBuildStepContainerOwner(with.ID(), "some-plan", defaultTeam.ID()),
+			db.ContainerMetadata{Type: db.ContainerTypeTask},
+		)
+		Expect(err).NotTo(HaveOccurred())
+
+		has, err := without.HasStepContainers()
+		Expect(err).NotTo(HaveOccurred())
+		Expect(has).To(BeFalse())
 	})
 })

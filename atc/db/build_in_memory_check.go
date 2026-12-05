@@ -574,6 +574,12 @@ func (b *inMemoryCheckBuild) IsAbortedInDB() (bool, error) {
 	return false, nil
 }
 
+// HasStepContainers is false: an in-memory check build is not resumed by
+// another web, and is never rerun.
+func (b *inMemoryCheckBuild) HasStepContainers() (bool, error) {
+	return false, nil
+}
+
 // ResourceCacheUser will use in-memory build's preId as key in order to avoid unnecessary
 // db init. To ensure preId is unique across all ATCs, also use build's create time in
 // the key.
