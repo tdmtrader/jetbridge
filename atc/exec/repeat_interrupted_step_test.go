@@ -337,6 +337,35 @@ var _ = Describe("RepeatInterruptedStep", func() {
 		})
 	})
 
+	// The runtime could not start the repeat: the earlier run could not be
+	// shown to be dead, what it left could not be removed, or no node can
+	// take the repeat. Nothing ran. The step's cause is still the
+	// interruption, so whatever reruns builds can tell, and the line says why.
+	Context("when the runtime cannot start the repeat", func() {
+		BeforeEach(func() {
+			results = []scriptedResult{
+				{err: lostOn("spot-1", runtime.InterruptionNodeLost, true)},
+				{err: fmt.Errorf("find or create container: %w: pod task-spot-1 of the earlier run has not ended and its node spot-1 still exists: the node may still be running the command", runtime.ErrRepeatNotStarted)},
+				{ok: true},
+			}
+		})
+
+		It("ends errored with the interruption as its typed cause, and is not tried again", func() {
+			Expect(inner.RunCallCount()).To(Equal(2))
+			interruption, ok := runtime.InterruptionOf(runErr)
+			Expect(ok).To(BeTrue(), "got %v", runErr)
+			Expect(interruption.Node).To(Equal("spot-1"))
+			Expect(interruption.Reason).To(Equal(runtime.InterruptionNodeLost))
+			Expect(errors.Is(runErr, runtime.ErrRepeatNotStarted)).To(BeTrue())
+		})
+
+		It("says why the step was not run again", func() {
+			Expect(runErr).To(MatchError(ContainSubstring("the step was not run again")))
+			Expect(runErr).To(MatchError(ContainSubstring("its node spot-1 still exists: the node may still be running the command")))
+			Expect(execBuildErrorMessages(fixture, build)).To(ConsistOf(ContainSubstring("may still be running the command")))
+		})
+	})
+
 	// A task that is run again runs its image check again. That check is a
 	// step of its own: the task's repeat is not the check's, or the runtime
 	// would take the check's finished Job for a lost run and remove it, and
