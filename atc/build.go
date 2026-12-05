@@ -50,6 +50,15 @@ type BuildInterruption struct {
 	Node   string `json:"node,omitempty"`
 	// CommandStarted is false only when nothing of the step's command ran.
 	CommandStarted bool `json:"command_started"`
+	// LostRunMayBeAlive is true when a lost run of one of the build's steps
+	// was not shown to have ended: its pod neither ended nor left the API,
+	// or the step ended before a pod of an earlier run was looked for.
+	// Nothing is run beside such a build: no automatic rerun of it, and no
+	// Run admitted again in place of its Run.
+	LostRunMayBeAlive bool `json:"lost_run_may_be_alive,omitempty"`
+	// RepeatOff is true when the build's job says `repeat_on_node_loss:
+	// false`, or its config could not be read to tell.
+	RepeatOff bool `json:"repeat_off,omitempty"`
 }
 
 type RerunOfBuild struct {
