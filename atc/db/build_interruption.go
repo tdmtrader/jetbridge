@@ -46,7 +46,9 @@ const (
 	RerunRefusedLostRunMayBeAlive InterruptionRerunRefusal = "lost_run_may_be_alive"
 	// A pod of a build that was run before is not known dead, or the
 	// build's pods could not be asked about.
-	RerunRefusedEarlierPods      InterruptionRerunRefusal = "earlier_pods"
+	RerunRefusedEarlierPods InterruptionRerunRefusal = "earlier_pods"
+	// A child run the build's call was asked to stop was not seen to end.
+	RerunRefusedStoppedChildRun  InterruptionRerunRefusal = "stopped_child_run"
 	RerunRefusedConfigUnreadable InterruptionRerunRefusal = "config_unreadable"
 	// The job says repeat_on_node_loss: false.
 	RerunRefusedOptedOut         InterruptionRerunRefusal = "opted_out"
@@ -62,7 +64,8 @@ const (
 func InterruptionRerunRefusals() []InterruptionRerunRefusal {
 	return []InterruptionRerunRefusal{
 		RerunRefusedNoJob, RerunRefusedRunBuild, RerunRefusedAborted,
-		RerunRefusedLostRunMayBeAlive, RerunRefusedEarlierPods, RerunRefusedConfigUnreadable,
+		RerunRefusedLostRunMayBeAlive, RerunRefusedEarlierPods, RerunRefusedStoppedChildRun,
+		RerunRefusedConfigUnreadable,
 		RerunRefusedOptedOut, RerunRefusedJobRemoved, RerunRefusedPipelineArchived,
 		RerunRefusedPipelinePaused, RerunRefusedJobPaused, RerunRefusedBudgetSpent,
 	}
@@ -79,13 +82,26 @@ type InterruptedBuild struct {
 	// still be running.
 	CommandMayBeAlive bool
 	// EarlierPodMayBeAlive says, when it is not empty, that a pod the
-	// build's steps were given is not known dead, or that the build's pods
-	// could not be asked about: the clause the build's log gives as the
-	// reason. A build that was run before -- by a web before this one -- is
+	// build's steps were given is not known dead, on the runtime's answer:
+	// the clause the build's log gives as the reason. A build that was run before -- by a web before this one -- is
 	// asked about its pods as it ends, because a plan run again from the top
 	// does not reach every step it reached before. Such a build is never
 	// rerun automatically either.
 	EarlierPodMayBeAlive string
+	// EarlierPodsUnanswered says, when it is not empty, that the pods of a
+	// build that was run before could not be asked about, and why: the
+	// clause the build's log gives. Nobody answered, so it is not a lost
+	// run that may be alive, and the build's row is not told of one; a
+	// job's build is not rerun automatically all the same, because the
+	// rerun would be made without knowing.
+	EarlierPodsUnanswered string
+	// StoppedChildRun says, when it is not empty, that a child run a waited
+	// run_pipeline step of the build asked to stop was not seen to end
+	// before the build finished: the clause the build's log gives. A run
+	// that is stopping is not a lost run, and the row is told nothing; a
+	// job's build is not rerun automatically, because the rerun is a new
+	// build whose step would admit another run beside that one.
+	StoppedChildRun string
 }
 
 // interruptedFinish is a finish by an interruption, carried into the
@@ -118,7 +134,10 @@ type interruptedFinish struct {
 //   - for a build its user aborted;
 //   - for a build one of whose lost runs may still be running its command;
 //   - for a build that was run before and has a pod that is not known
-//     dead, or whose pods could not be asked about;
+//     dead, or whose pods could not be asked about (which is recorded as
+//     that, and not as a lost run that may be alive);
+//   - for a build one of whose steps asked a child run to stop that was
+//     not seen to end;
 //   - for a job that says `repeat_on_node_loss: false`, or whose config
 //     cannot be read to tell;
 //   - for a job that is paused or no longer in its pipeline, or whose
@@ -211,6 +230,10 @@ func (b *build) rerunInterrupted(tx Tx, lost *interruptedFinish) error {
 		return refuse(RerunRefusedLostRunMayBeAlive, "a step's lost run could not be shown to have ended, and nothing is run beside a command that may still be running")
 	case lost.EarlierPodMayBeAlive != "":
 		return refuse(RerunRefusedEarlierPods, lost.EarlierPodMayBeAlive+", and nothing is run beside a command that may still be running")
+	case lost.EarlierPodsUnanswered != "":
+		return refuse(RerunRefusedEarlierPods, lost.EarlierPodsUnanswered+", and it is not rerun while nobody can say whether one of them is still running")
+	case lost.StoppedChildRun != "":
+		return refuse(RerunRefusedStoppedChildRun, lost.StoppedChildRun+", and its rerun would admit another run beside it")
 	case lost.unreadable != nil:
 		return refuse(RerunRefusedConfigUnreadable, "its job's config could not be read ("+lost.unreadable.Error()+")")
 	case lost.optedOut:

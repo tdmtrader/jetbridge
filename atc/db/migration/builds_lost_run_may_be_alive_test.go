@@ -32,11 +32,18 @@ var _ = Describe("1789793175 lets any build say a lost run of it may be alive", 
 		Expect(alive).To(BeFalse())
 	})
 
-	It("keeps the word once a build says it", func() {
-		_, err := database.Exec(`UPDATE builds SET lost_run_may_be_alive = true WHERE id = 1`)
+	// A web that predates the column inserts builds without naming it, and
+	// its builds say nothing; and no build can be left saying neither.
+	It("gives a build made without the column the default, and refuses one that says neither", func() {
+		_, err := database.Exec(`SET session_replication_role = replica`)
+		Expect(err).NotTo(HaveOccurred())
+		_, err = database.Exec(`INSERT INTO builds (id, name, status, team_id) VALUES (2, '2', 'started', 1)`)
 		Expect(err).NotTo(HaveOccurred())
 		var alive bool
-		Expect(database.QueryRow(`SELECT lost_run_may_be_alive FROM builds WHERE id = 1`).Scan(&alive)).To(Succeed())
-		Expect(alive).To(BeTrue())
+		Expect(database.QueryRow(`SELECT lost_run_may_be_alive FROM builds WHERE id = 2`).Scan(&alive)).To(Succeed())
+		Expect(alive).To(BeFalse())
+
+		_, err = database.Exec(`UPDATE builds SET lost_run_may_be_alive = NULL WHERE id = 2`)
+		Expect(err).To(MatchError(ContainSubstring("lost_run_may_be_alive")))
 	})
 })

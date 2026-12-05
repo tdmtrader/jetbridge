@@ -53,7 +53,7 @@ func TestAFreshProcessCarriesEveryInterruptionSeriesAtZero(t *testing.T) {
 		}),
 		"concourse_builds_interruption_reruns_total": cross([]string{"reason"}, reasons),
 		"concourse_builds_interruption_reruns_refused_total": cross([]string{"why"}, []string{
-			"no_job", "run_build", "aborted", "lost_run_may_be_alive", "earlier_pods", "config_unreadable",
+			"no_job", "run_build", "aborted", "lost_run_may_be_alive", "earlier_pods", "stopped_child_run", "config_unreadable",
 			"opted_out", "job_removed", "pipeline_archived", "pipeline_paused", "job_paused", "budget_spent",
 		}),
 		"concourse_builds_earlier_pods_questions_total": cross([]string{"answer", "before"},

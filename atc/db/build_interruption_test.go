@@ -508,6 +508,48 @@ var _ = Describe("a build finished by an interruption", func() {
 			Expect(errorEvents(build)[0].Message).To(Equal(outcome.NotRerun))
 		})
 
+		// A question that got no answer refuses the rerun and is not the
+		// word that a lost run may be alive: the two are different facts,
+		// in the record and on the row.
+		It("a build that was run before, whose pods could not be asked about, which says nothing of a lost run", func() {
+			build := startedBuild()
+			outcome, err := build.FinishInterrupted(db.InterruptedBuild{
+				Interruption:          spot1,
+				EarlierPodsUnanswered: "the build's pods could not be asked about (pods is forbidden)",
+			})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(outcome.Build).To(BeNil())
+			Expect(outcome.NotRerun).To(Equal("this build was lost with node spot-1 (preempted); it is not rerun automatically: " +
+				"the build's pods could not be asked about (pods is forbidden), " +
+				"and it is not rerun while nobody can say whether one of them is still running"))
+			Expect(automaticReruns()).To(BeZero())
+			recorded := spot1
+			recorded.EarlierPodsUnanswered = true
+			Expect(reload(build).Interruption()).To(Equal(&recorded))
+			Expect(build.LostRunMayBeAlive()).To(BeFalse())
+			Expect(errorEvents(build)[0].Message).To(Equal(outcome.NotRerun))
+		})
+
+		// The rerun is a new build, and its run_pipeline step would admit a
+		// new child beside the one that was never seen to end.
+		It("a build whose step asked a child run to stop that was not seen to end, which says nothing of a lost run", func() {
+			build := startedBuild()
+			outcome, err := build.FinishInterrupted(db.InterruptedBuild{
+				Interruption:    spot1,
+				StoppedChildRun: "run #7, which a step of this build asked to stop, was not seen to end",
+			})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(outcome.Build).To(BeNil())
+			Expect(outcome.NotRerun).To(Equal("this build was lost with node spot-1 (preempted); it is not rerun automatically: " +
+				"run #7, which a step of this build asked to stop, was not seen to end, " +
+				"and its rerun would admit another run beside it"))
+			Expect(automaticReruns()).To(BeZero())
+			recorded := spot1
+			recorded.StoppedChildRunNotSeenToEnd = true
+			Expect(reload(build).Interruption()).To(Equal(&recorded))
+			Expect(build.LostRunMayBeAlive()).To(BeFalse())
+		})
+
 		// Left started, such a build would be tracked, lost and finished
 		// again for as long as the config stays unreadable.
 		It("a build of a job whose config cannot be read, which is still finished", func() {

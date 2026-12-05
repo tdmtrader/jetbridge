@@ -177,6 +177,19 @@ var _ = Describe("a Run ended by an interruption", func() {
 			Expect(run.Interruption().LostRunMayBeAlive).To(BeTrue())
 		})
 
+		// Pods that could not be asked about are not a lost run that may be
+		// alive: the Run is an interrupted Run like any other.
+		It("but not when the lost build's pods could only not be asked about", func() {
+			run, builds := runOf(atc.JobConfig{Name: "entry"})
+			lose(builds["entry"], db.InterruptedBuild{Interruption: spot1, EarlierPodsUnanswered: "the build's pods could not be asked about (pods is forbidden)"})
+
+			run = published(run)
+			Expect(run.Interruption()).NotTo(BeNil())
+			Expect(run.Interruption().Interrupted()).To(BeTrue())
+			Expect(run.Interruption().NotRepeated).To(BeEmpty())
+			Expect(run.Interruption().LostRunMayBeAlive).To(BeFalse())
+		})
+
 		It("when the lost build's job says repeat_on_node_loss: false", func() {
 			off := false
 			run, builds := runOf(atc.JobConfig{Name: "entry", RepeatOnNodeLoss: &off})
