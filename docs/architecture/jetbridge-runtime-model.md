@@ -232,28 +232,49 @@ minutes; an aborted build does not wait. Reruns are counted by
 
 ### Preemption notice
 
-A node says when it is being taken, on its Node object (ADR-0018). The
-node's artifact daemon learns of it from a termination taint on its own Node
-(`cloud.google.com/impending-node-termination`, read every five seconds) and,
-where a metadata server answers as Google's, from Compute Engine's
-`instance/preempted` and `instance/maintenance-event`. Off Compute Engine it
-watches no metadata. On the first notice it does two things in parallel:
+A node says when it is being taken, on its Node object (ADR-0018). A notice
+is a state: the node's artifact daemon holds the node withdrawn while any of
+its sources gives notice and puts it back when the last one takes it back.
+Its sources are about its own node only:
+
+- its own stop: on SIGTERM it reads its Node, and a Node whose `Ready`
+  condition says it is shutting down makes the stop a notice. A rollout of
+  the DaemonSet, on a Node that is Ready, does not;
+- a termination taint on its Node
+  (`cloud.google.com/impending-node-termination`), read about every 15
+  seconds with `get`;
+- where a metadata server answers as Google's and serves the keys, Compute
+  Engine's `instance/preempted` (final) and `instance/maintenance-event`
+  (while it reads `TERMINATE_ON_HOST_MAINTENANCE`), each read by a held
+  request. Off Compute Engine, and behind GKE's Workload Identity metadata
+  server, which does not serve them, nothing is watched.
+
+When a notice begins the daemon does two things in parallel:
 
 - one patch to its Node removes the artifact-cache ready label, which every
   step pod requires, and writes `concourse-ci.org/preemption-notice` with the
-  time;
+  time. The patch is tried again for 30 seconds if it fails, and the time is
+  written again every five minutes while the notice holds;
 - it evacuates its mirror: every output it was asked to mirror and has not is
-  sent to peers at once, for up to 30 seconds. It does the same when it is
-  told to stop.
+  sent at once, for up to 30 seconds, to peers that are ready and whose own
+  Node carries no notice. A key no peer could be chosen for stays
+  outstanding. A daemon told to stop evacuates in any case.
+
+When the notice is over the daemon puts the label back and clears the
+annotation. A daemon that starts labels its node only if no source gives
+notice. If every node of a pool is under notice at once, no node carries the
+label and new step pods stay Pending until a notice is taken back or a
+machine is replaced.
 
 The web reads the notice in two places and watches nothing. A step pod lost
-on a node that carries notice (the annotation, not older than 15 minutes, or
-the taint) is `preempted`. A repeat is kept off every node that carries
-notice or a taint of a node Kubernetes has lost. No repeat starts on a
-notice: the earlier run must be known dead, as above, and on a node that is
-shutting down the kubelet ends the pod at the moment of the notice. A job
-with `repeat_on_node_loss: false` gets the same reason and the same
-evacuation, and nothing of it is run again.
+on a node that carries notice (the annotation, not older than 15 minutes and
+not dated ahead, or the taint) is `preempted`. A repeat is kept off every
+node that carries notice, is declared out of service, or is not Ready under
+an unreachable or not-ready taint. No repeat starts on a notice: the earlier
+run must be known dead, as above, and on a node that is shutting down the
+kubelet ends the pod at the moment of the notice. A job with
+`repeat_on_node_loss: false` gets the same reason and the same evacuation,
+and nothing of it is run again.
 
 Not detected: a node that stops answering while its pod still reads Running.
 Nothing watches nodes. On the job step runtime the step waits until
