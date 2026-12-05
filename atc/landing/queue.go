@@ -139,8 +139,12 @@ func (e *Engine) settleCompose(ctx context.Context, queue db.LandingQueue, inten
 		return e.admitGates(ctx, queue, intent)
 	case status == atc.RunStatusSucceeded:
 		return e.admitLand(ctx, queue, intent)
-	case status == atc.RunStatusErrored && lost != nil:
-		return e.composeInterrupted(ctx, intent, *lost)
+	case status == atc.RunStatusErrored && lost.Interrupted():
+		return e.composeInterrupted(ctx, intent, fmt.Sprintf("compose Run %d was lost with %s", intent.ComposeRunID, lostWith(*lost)), *lost)
+	case lost.MayBeAlive():
+		// Something else ended the Run, and a lost run of it may be alive
+		// all the same: nothing is composed beside it.
+		return e.composeInterrupted(ctx, intent, fmt.Sprintf("compose Run %d %s", intent.ComposeRunID, status), *lost)
 	default:
 		return e.eject(ctx, intent, fmt.Sprintf("compose Run %d %s", intent.ComposeRunID, status))
 	}
@@ -153,17 +157,17 @@ func (e *Engine) settleCompose(ctx context.Context, queue db.LandingQueue, inten
 // most atc.InterruptedRunReadmissions times for the entry, and is not
 // ejected for a node it happened to be on.
 //
-// A Run that left a lost run possibly alive is not composed beside: the
-// queue is paused naming it, and the entry is composed again when a person
-// resumes the queue. With the entry's budget spent, or a compose template
+// A Run that left a lost run possibly alive is not composed beside,
+// whatever ended it -- an interruption or, beside one, a reason of its own:
+// the queue is paused naming it, and the entry is composed again when a
+// person resumes the queue. was says how the Run ended. With the entry's budget spent, or a compose template
 // whose job says repeat_on_node_loss: false, the entry is ejected, as it is
 // for any compose Run that did not succeed.
-func (e *Engine) composeInterrupted(ctx context.Context, intent db.LandingIntent, lost atc.RunInterruption) (bool, error) {
+func (e *Engine) composeInterrupted(ctx context.Context, intent db.LandingIntent, was string, lost atc.RunInterruption) (bool, error) {
 	entry, err := e.Queues.Entry(ctx, intent.EntryRowID)
 	if err != nil {
 		return true, err
 	}
-	was := fmt.Sprintf("compose Run %d was lost with %s", intent.ComposeRunID, lostWith(lost))
 	switch {
 	case lost.LostRunMayBeAlive:
 		reason := fmt.Sprintf("%s; nothing is composed in its place: %s, so the queue is paused", was, lost.NotRepeated)
@@ -202,8 +206,13 @@ func (e *Engine) settleLand(ctx context.Context, queue db.LandingQueue, intent d
 		return e.failLand(ctx, intent, "land Run is gone")
 	case status == atc.RunStatusRunning:
 		return true, nil
-	case status == atc.RunStatusErrored && lost != nil:
-		return e.landInterrupted(ctx, queue, intent, landRun, *lost)
+	case status == atc.RunStatusErrored && lost.Interrupted():
+		return e.landInterrupted(ctx, queue, intent, fmt.Sprintf("land Run %d was lost with %s", landRun, lostWith(*lost)), *lost)
+	case status != atc.RunStatusSucceeded && lost.MayBeAlive():
+		// Something else ended the Run, and a lost run of it may be alive
+		// all the same: the land Run an ordinary failure is given at once
+		// would run beside it.
+		return e.landInterrupted(ctx, queue, intent, fmt.Sprintf("land Run %d %s", landRun, status), *lost)
 	case status != atc.RunStatusSucceeded:
 		return e.failLand(ctx, intent, fmt.Sprintf("land Run %d %s", landRun, status))
 	}
@@ -232,7 +241,9 @@ func (e *Engine) settleLand(ctx context.Context, queue db.LandingQueue, intent d
 }
 
 // landInterrupted settles a candidate whose land Run was interrupted
-// (atc.RunInterruption). A land Run is not admitted in its place.
+// (atc.RunInterruption), or ended for another reason beside a lost run that
+// may be alive; was says which, naming the Run. A land Run is not admitted
+// in its place.
 //
 // The land step pushes the trunk. A land Run lost with its node may have
 // pushed before it was lost, and the land step cannot find that out: it
@@ -244,10 +255,10 @@ func (e *Engine) settleLand(ctx context.Context, queue db.LandingQueue, intent d
 // Run of the same candidate, which is admitted when a person resumes the
 // queue. It is not an ordinary failed land, which is admitted again at once,
 // and the entry is not ejected.
-func (e *Engine) landInterrupted(ctx context.Context, queue db.LandingQueue, intent db.LandingIntent, landRun int, lost atc.RunInterruption) (bool, error) {
-	reason := fmt.Sprintf("land Run %d was lost with %s and may have pushed %s before it was lost; "+
+func (e *Engine) landInterrupted(ctx context.Context, queue db.LandingQueue, intent db.LandingIntent, was string, lost atc.RunInterruption) (bool, error) {
+	reason := fmt.Sprintf("%s and may have pushed %s before it was lost; "+
 		"no land Run is admitted in its place, so the queue is paused. If %s already holds the candidate, eject the entry; "+
-		"resume the queue to land it again", landRun, lostWith(lost), queue.Config.Trunk, queue.Config.Trunk)
+		"resume the queue to land it again", was, queue.Config.Trunk, queue.Config.Trunk)
 	if lost.LostRunMayBeAlive {
 		reason += ". " + lost.NotRepeated + ": do not resume until its node is known to be gone"
 	}

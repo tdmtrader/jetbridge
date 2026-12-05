@@ -180,6 +180,7 @@ func (e *Engine) settleGate(ctx context.Context, queue db.LandingQueue, intent d
 		return e.noVerdict(ctx, queue, intent, gate, fmt.Sprintf("gate %s: its Run is gone", gate.Template), false)
 	}
 	name := fmt.Sprintf("gate %s Run #%d", gate.Template, run.Number())
+	lost := run.Interruption()
 	switch status := run.Status(); {
 	case status == atc.RunStatusRunning && gate.Overdue:
 		return e.noVerdict(ctx, queue, intent, gate, fmt.Sprintf("%s did not finish within %s", name, gate.Wait), true)
@@ -192,10 +193,16 @@ func (e *Engine) settleGate(ctx context.Context, queue db.LandingQueue, intent d
 		})
 		return open, false, err
 	case status == atc.RunStatusFailed:
+		// A red verdict ejects the entry, and admits nothing in the Run's
+		// place.
 		open, err := e.red(ctx, queue, intent, gate, gates, name+" failed")
 		return open, false, err
-	case status == atc.RunStatusErrored && run.Interruption() != nil:
-		return e.interrupted(ctx, queue, intent, gate, name, *run.Interruption())
+	case status == atc.RunStatusErrored && lost.Interrupted():
+		return e.interrupted(ctx, queue, intent, gate, name+" was lost with "+lostWith(*lost), *lost)
+	case lost.MayBeAlive():
+		// Something else ended the Run, and a lost run of it may be alive
+		// all the same. The no-verdict retry is a Run beside it too.
+		return e.interrupted(ctx, queue, intent, gate, fmt.Sprintf("%s %s", name, status), *lost)
 	default:
 		return e.noVerdict(ctx, queue, intent, gate, fmt.Sprintf("%s %s", name, status), false)
 	}
@@ -223,7 +230,9 @@ func (e *Engine) red(ctx context.Context, queue db.LandingQueue, intent db.Landi
 	})
 }
 
-// interrupted settles a gate whose Run was interrupted (atc.RunInterruption).
+// interrupted settles a gate whose Run was interrupted (atc.RunInterruption),
+// or ended for another reason beside a lost run that may be alive; was says
+// which, naming the Run.
 //
 // The gate is due another Run in its place while it has had fewer than
 // atc.InterruptedRunReadmissions of them. That is a budget of its own: the
@@ -235,8 +244,7 @@ func (e *Engine) red(ctx context.Context, queue db.LandingQueue, intent db.Landi
 // resume. Where the Run's template turned repeats off, or the budget is
 // spent, the Run is what it was before interruptions were told apart: an
 // errored Run, a no verdict.
-func (e *Engine) interrupted(ctx context.Context, queue db.LandingQueue, intent db.LandingIntent, gate db.LandingGateRow, name string, lost atc.RunInterruption) (bool, bool, error) {
-	was := name + " was lost with " + lostWith(lost)
+func (e *Engine) interrupted(ctx context.Context, queue db.LandingQueue, intent db.LandingIntent, gate db.LandingGateRow, was string, lost atc.RunInterruption) (bool, bool, error) {
 	switch {
 	case lost.LostRunMayBeAlive:
 		open, err := e.inTx(ctx, intent, func(tx db.Tx, intent db.LandingIntent) (bool, error) {
