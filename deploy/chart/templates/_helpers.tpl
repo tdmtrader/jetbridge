@@ -96,6 +96,26 @@ Kubernetes namespace for task pods. Defaults to release namespace.
 {{- end }}
 
 {{/*
+The step channel's port: where a web on the job step runtime serves step pods
+over TLS (docs/adr/0019). It is the default of the binary's
+--kubernetes-step-channel-bind-port, which the chart never renders: a web
+built before the flag existed would refuse to start on it, and no deployment
+has a reason to choose another number. A guard at the repo root holds the two
+equal (TestTheChartsStepChannelPortIsTheBinarysDefault).
+*/}}
+{{- define "concourse.stepChannelPort" -}}
+8444
+{{- end }}
+
+{{/*
+The step channel's Service: its name is the host of the step envelope URL,
+and so the one name the web's step channel certificate carries.
+*/}}
+{{- define "concourse.stepChannelServiceName" -}}
+{{- printf "%s-web-step" (include "concourse.fullname" .) }}
+{{- end }}
+
+{{/*
 Artifact-daemon headless service name.
 Uses artifactDaemon.serviceName verbatim when set, otherwise defaults to
 <fullname>-artifact-daemon.

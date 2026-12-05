@@ -394,6 +394,12 @@ spec:
             {{- end }}
             - containerPort: 2222
               name: tsa
+            {{- if eq .Values.kubernetes.stepRuntime "job" }}
+            # The step channel listener (--kubernetes-step-channel-bind-port,
+            # never rendered: this is its default).
+            - containerPort: {{ include "concourse.stepChannelPort" . }}
+              name: step
+            {{- end }}
           {{- with .Values.web.livenessProbe }}
           livenessProbe:
             {{- toYaml . | nindent 12 }}

@@ -28,11 +28,15 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
     {{- if eq .Values.kubernetes.stepRuntime "job" }}
-    # Step pods fetch their step envelope from the web on the HTTP port. Not
-    # under ingressFrom, which names the UI and TSA's callers: every step pod
-    # the runtime builds carries the worker label, in whichever namespace
-    # kubernetes.namespace puts it.
+    # Step pods call the web for their step envelope and their Run's
+    # credential: on the step channel's port, and on the HTTP port, where the
+    # same routes are still served to a step Job built with a plain-HTTP step
+    # envelope URL. Not under ingressFrom, which names the UI and TSA's
+    # callers: every step pod the runtime builds carries the worker label, in
+    # whichever namespace kubernetes.namespace puts it.
     - ports:
+        - port: {{ include "concourse.stepChannelPort" . }}
+          protocol: TCP
         - port: 8080
           protocol: TCP
       from:
@@ -168,13 +172,17 @@ spec:
         - port: {{ .Values.artifactDaemon.port | default 7780 }}
           protocol: TCP
     {{- if eq .Values.kubernetes.stepRuntime "job" }}
-    # The web, for the step envelope (job step runtime).
+    # The web, for the step envelope and a Run's credential (job step
+    # runtime): the step channel's port, and the HTTP port a step Job built
+    # with a plain-HTTP step envelope URL still calls.
     - to:
         - namespaceSelector: {}
           podSelector:
             matchLabels:
               {{- include "concourse.selectorLabels" . | nindent 14 }}
       ports:
+        - port: {{ include "concourse.stepChannelPort" . }}
+          protocol: TCP
         - port: 8080
           protocol: TCP
     {{- end }}
