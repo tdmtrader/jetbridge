@@ -42,6 +42,7 @@ func Definitions() []brine.StepDefinition {
 	defs = append(defs, RemoteArtifactDefinitions()...)
 	defs = append(defs, SidecarLogDefinitions()...)
 	defs = append(defs, LiveExecDefinitions()...)
+	defs = append(defs, LiveInterruptionRepeatDefinitions()...)
 	defs = append(defs, PauseRecoveryDefinitions()...)
 	defs = append(defs, S3PutDefinitions()...)
 	defs = append(defs, LivePeerReadDefinitions()...)

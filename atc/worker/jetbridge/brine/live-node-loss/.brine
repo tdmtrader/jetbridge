@@ -1,0 +1,31 @@
+# The node-loss tier: a job's build run by the production engine on the live
+# cluster, whose step pod the scenario takes away (docs/adr/0015, 0016). It
+# makes and deletes only pods in its own namespace and touches no node.
+#
+# NOT RUN BY CI. Kept out of the suite root's recursive walk, and scripts/coverage
+# does not name it, so the pipeline's brine job never reaches it. The reason
+# is one permission: a repeat's setup lists the step Jobs an earlier run may
+# have left, on either step runtime, and takes a refused list as no answer
+# (nothing is run again). The chart grants the web that list; the live tier's
+# service account (jetbridge-brine-live, declared in home-infra) has no rule
+# for batch/jobs, so under it every repeat ends "jobs.batch is forbidden".
+# Once that role carries
+#   - apiGroups: ["batch"], resources: ["jobs"], verbs: ["list", "delete"]
+# (what deploy/chart/templates/rbac.yaml gives the web under stepRuntime=exec)
+# move ../features/live-node-loss/*.feature into ../features/live/recovery/,
+# raise that manifest's scenarios_min by five, and delete this directory.
+# Until then it runs from this directory with a context that has the web's
+# permissions (README.md, "Node-loss tier").
+discover: false
+runner:
+  name: jetbridge
+  binary: ../scripts/run-live-cluster
+  contract: 5
+contract: 5
+features: ../features/live-node-loss/*.feature
+budgets:
+  undefined: 0
+  # Counted out of ../features/live-node-loss/*.feature on 2026-12-05: two
+  # rows of the task outline, the spent budget, the put, the pod that does
+  # not end.
+  scenarios_min: 5
