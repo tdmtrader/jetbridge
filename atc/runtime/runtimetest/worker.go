@@ -76,6 +76,10 @@ func (w *Worker) FindOrCreateContainer(ctx context.Context, owner db.ContainerOw
 			fmt.Sprintf("missing owner: %+v", owner))
 	}
 	c.Spec = &spec
+	// As a runtime does once it has set a repeat up.
+	if spec.Repeat != nil {
+		runtime.RepeatStarted(ctx)
+	}
 	return c.Container, c.Mounts, nil
 }
 

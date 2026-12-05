@@ -34,10 +34,13 @@ type BuildStepDelegate interface {
 	// Interrupted is Errored for a step whose pod was lost with its node:
 	// the error event also records what was lost.
 	Interrupted(lager.Logger, runtime.Interruption, string)
-	// RepeatingInterrupted says, in the step's log, that its pod was lost and
-	// that the step is being run again in place: repeat number repeat of
-	// budget.
-	RepeatingInterrupted(logger lager.Logger, interruption runtime.Interruption, repeat, budget int)
+	// PreparingRepeat says, in the step's log, that its pod was lost and
+	// that a repeat is being prepared: repeat number repeat of budget. It
+	// claims no more: the runtime may yet refuse the repeat.
+	PreparingRepeat(logger lager.Logger, interruption runtime.Interruption, repeat, budget int)
+	// RepeatingInterrupted says, in the step's log, that the step is being
+	// run again in place, once the runtime has set that repeat up.
+	RepeatingInterrupted(logger lager.Logger, repeat, budget int)
 
 	BeforeSelectWorker(lager.Logger) error
 	WaitingForWorker(lager.Logger)

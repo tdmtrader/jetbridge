@@ -142,6 +142,12 @@ func LiveInterruptionRepeatDefinitions() []brine.StepDefinition {
 			func(in LostPodOutcome) string { return "errors: " + strings.Join(in.Errors, " | ") }),
 		CheckContains[LostPodOutcome]("the step's log says {string}", "the step's log",
 			func(in LostPodOutcome) (string, error) { return in.Log, nil }),
+		// The log says the step is running again only once the runtime has
+		// set a repeat up: a repeat that was refused leaves no such line.
+		CheckInt[LostPodOutcome]("the step's log says {int} times that the step is running again", "how many times the step's log says the step is running again",
+			func(in LostPodOutcome) (int, error) {
+				return strings.Count(in.Log, "running the step again on another node"), nil
+			}),
 		CheckContains[LostPodOutcome]("the build's errors say {string}", "the build's errors",
 			func(in LostPodOutcome) (string, error) { return strings.Join(in.Errors, "\n"), nil }),
 		CheckInt[LostPodOutcome]("the command was started {int} times", "how many times the command was started",

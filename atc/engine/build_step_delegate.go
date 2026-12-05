@@ -280,11 +280,21 @@ func (delegate *buildStepDelegate) Interrupted(logger lager.Logger, interruption
 	delegate.saveErrorEvent(logger, message, interruptionEvent(interruption))
 }
 
-// RepeatingInterrupted writes one line to the step's log: what was lost, and
-// that the step is being run again in place.
-func (delegate *buildStepDelegate) RepeatingInterrupted(logger lager.Logger, interruption runtime.Interruption, repeat, budget int) {
-	_, err := fmt.Fprintf(delegate.Stderr(), "%s; running the step again on another node (repeat %d of %d)\n",
+// PreparingRepeat writes one line to the step's log: what was lost, and that
+// a repeat is being prepared. It does not say the step is running again: the
+// runtime has not set the repeat up yet, and may refuse it.
+func (delegate *buildStepDelegate) PreparingRepeat(logger lager.Logger, interruption runtime.Interruption, repeat, budget int) {
+	_, err := fmt.Fprintf(delegate.Stderr(), "%s; preparing to run the step again (repeat %d of %d)\n",
 		interruption.String(), repeat, budget)
+	if err != nil {
+		logger.Error("failed-to-log-interruption", err)
+	}
+}
+
+// RepeatingInterrupted writes one line to the step's log: that the step is
+// being run again in place. The runtime has set the repeat up.
+func (delegate *buildStepDelegate) RepeatingInterrupted(logger lager.Logger, repeat, budget int) {
+	_, err := fmt.Fprintf(delegate.Stderr(), "running the step again on another node (repeat %d of %d)\n", repeat, budget)
 	if err != nil {
 		logger.Error("failed-to-log-interruption-repeat", err)
 	}

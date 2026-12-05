@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"testing"
@@ -97,4 +98,23 @@ func TestNoNodeForRepeatMarksAnErrorAndAddsNothingToWhatItSays(t *testing.T) {
 	if NoNodeForRepeat(nil) != nil {
 		t.Fatal("NoNodeForRepeat(nil) is an error")
 	}
+}
+
+func TestARuntimeTellsTheStepThatItsRepeatStarted(t *testing.T) {
+	told := 0
+	ctx := WithRepeatStarted(context.Background(), func() { told++ })
+
+	RepeatStarted(ctx)
+	if told != 1 {
+		t.Fatalf("the step was told %d times, want once", told)
+	}
+
+	// A step that runs inside this one is not this one's repeat.
+	RepeatStarted(WithoutRepeat(ctx))
+	if told != 1 {
+		t.Fatalf("a step run inside the repeated one told the outer step its repeat started")
+	}
+
+	// A first run has nothing to tell.
+	RepeatStarted(context.Background())
 }
