@@ -2,6 +2,7 @@ package metric
 
 import (
 	"context"
+	"slices"
 	"strconv"
 
 	"github.com/concourse/concourse/atc/db"
@@ -48,22 +49,28 @@ const (
 	EarlierPodsCouldNotAsk  = "could_not_ask"
 )
 
-// interruptionReasons are the reasons an interruption has
-// (runtime.InterruptionReason). A reason that is none of them is counted as
-// "other": the label is a closed set whatever a caller passes.
-var interruptionReasons = map[string]bool{
-	"pod_deleted": true,
-	"evicted":     true,
-	"node_lost":   true,
-	"preempted":   true,
-}
+// interruptionReasonLabels are the reasons an interruption has
+// (runtime.InterruptionReason), and "other": what a reason that is none of
+// them is counted as, so that the label is a closed set whatever a caller
+// passes.
+var interruptionReasonLabels = []string{"pod_deleted", "evicted", "node_lost", "preempted", "other"}
 
 func interruptionReasonLabel(reason string) string {
-	if interruptionReasons[reason] {
+	if reason != "other" && slices.Contains(interruptionReasonLabels, reason) {
 		return reason
 	}
 	return "other"
 }
+
+// repeatedStepTypeLabels are the steps that are run again in place.
+var repeatedStepTypeLabels = []string{
+	string(db.ContainerTypeTask), string(db.ContainerTypeGet), string(db.ContainerTypePut), string(db.ContainerTypeCheck),
+}
+
+var (
+	earlierPodsBeforeLabels = []string{EarlierPodsBeforeRerun, EarlierPodsBeforeAttempt}
+	earlierPodsAnswerLabels = []string{EarlierPodsDead, EarlierPodsNotKnownDead, EarlierPodsCouldNotAsk}
+)
 
 var stepInterruptionOutcomeLabels = []string{
 	StepInterruptionRecovered, StepInterruptionBudgetSpent, StepInterruptionEarlierRunMayBeAlive,
@@ -72,19 +79,28 @@ var stepInterruptionOutcomeLabels = []string{
 	StepInterruptionTimedOut, StepInterruptionErrored,
 }
 
-// The families whose labels are closed sets carry every member from the
-// start, at zero: a rate() over an outcome that has not happened reads 0,
-// and an alert on it is not "no data". The reasons are left to appear as
-// they are met.
+// Every family carries every member of its labels from the start, at zero: a
+// rate() over a reason or an outcome that has not happened reads 0, and an
+// alert on it is not "no data" on a cluster that has lost no node yet. The
+// sets are small and closed: 10, 20, 11, 5, 12 and 6 series.
 func init() {
+	for _, reason := range interruptionReasonLabels {
+		for _, started := range []bool{true, false} {
+			stepInterruptions.WithLabelValues(reason, strconv.FormatBool(started))
+		}
+		for _, stepType := range repeatedStepTypeLabels {
+			stepInterruptionRepeats.WithLabelValues(reason, stepType)
+		}
+		buildInterruptionReruns.WithLabelValues(reason)
+	}
 	for _, outcome := range stepInterruptionOutcomeLabels {
 		stepInterruptionOutcomes.WithLabelValues(outcome)
 	}
 	for _, refusal := range db.InterruptionRerunRefusals() {
 		buildInterruptionRerunsNot.WithLabelValues(string(refusal))
 	}
-	for _, before := range []string{EarlierPodsBeforeRerun, EarlierPodsBeforeAttempt} {
-		for _, answer := range []string{EarlierPodsDead, EarlierPodsNotKnownDead, EarlierPodsCouldNotAsk} {
+	for _, before := range earlierPodsBeforeLabels {
+		for _, answer := range earlierPodsAnswerLabels {
 			buildEarlierPodsQuestions.WithLabelValues(before, answer)
 		}
 	}

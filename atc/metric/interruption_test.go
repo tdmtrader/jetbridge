@@ -33,14 +33,15 @@ var _ = Describe("What the loss of a step's pod cost, on the /metrics page", fun
 	It("counts a reason it does not know as other, so the label stays a closed set", func() {
 		reg := freshRegistry()
 		other := map[string]string{"reason": "other"}
-		before := gathered(reg, "concourse_steps_interruptions_total", other)
+		otherStarted := map[string]string{"reason": "other", "command_started": "true"}
+		before := gathered(reg, "concourse_steps_interruptions_total", otherStarted)
 		beforeRerun := gathered(reg, "concourse_builds_interruption_reruns_total", other)
 
 		metric.StepInterrupted("pod spot-1-abc went away", true)
 		metric.BuildInterruptionRerun("")
 
-		Expect(gathered(reg, "concourse_steps_interruptions_total", other) - before).To(BeNumerically("==", 1))
-		Expect(gathered(reg, "concourse_steps_interruptions_total", map[string]string{"reason": "pod spot-1-abc went away"})).To(BeZero())
+		Expect(gathered(reg, "concourse_steps_interruptions_total", otherStarted) - before).To(BeNumerically("==", 1))
+		Expect(seriesOf(reg, "concourse_steps_interruptions_total", "reason")).NotTo(ContainElement("pod spot-1-abc went away"))
 		Expect(gathered(reg, "concourse_builds_interruption_reruns_total", other) - beforeRerun).To(BeNumerically("==", 1))
 	})
 
@@ -133,6 +134,29 @@ var _ = Describe("What the loss of a step's pod cost, as OTel instruments", func
 		return value.Emit()
 	}
 
+	counted := func(name string) metricdata.DataPoint[float64] {
+		GinkgoHelper()
+		point := onlyCounted(points(name))
+		Expect(point.Value).To(BeNumerically("==", 1))
+		return point
+	}
+
+	It("carries every member of every attribute from the start, at zero", func() {
+		for name, series := range map[string]int{
+			"concourse.steps.interruptions":                10,
+			"concourse.steps.interruption_repeats":         20,
+			"concourse.steps.interruption_outcomes":        11,
+			"concourse.builds.interruption_reruns":         5,
+			"concourse.builds.interruption_reruns_refused": len(db.InterruptionRerunRefusals()),
+			"concourse.builds.earlier_pods_questions":      6,
+		} {
+			Expect(points(name)).To(HaveLen(series), name)
+			for _, point := range points(name) {
+				Expect(point.Value).To(BeZero(), name)
+			}
+		}
+	})
+
 	It("records each count the page carries", func() {
 		metric.StepInterrupted("evicted", false)
 		metric.StepInterruptionRepeated("evicted", "get")
@@ -141,31 +165,21 @@ var _ = Describe("What the loss of a step's pod cost, as OTel instruments", func
 		metric.BuildInterruptionRerunRefused(db.RerunRefusedBudgetSpent)
 		metric.EarlierPodsAsked(metric.EarlierPodsBeforeAttempt, metric.EarlierPodsNotKnownDead)
 
-		interrupted := points("concourse.steps.interruptions")
-		Expect(interrupted).To(HaveLen(1))
-		Expect(attribute(interrupted[0], "interruption.reason")).To(Equal("evicted"))
-		Expect(attribute(interrupted[0], "interruption.command_started")).To(Equal("false"))
+		interrupted := counted("concourse.steps.interruptions")
+		Expect(attribute(interrupted, "interruption.reason")).To(Equal("evicted"))
+		Expect(attribute(interrupted, "interruption.command_started")).To(Equal("false"))
 
-		repeats := points("concourse.steps.interruption_repeats")
-		Expect(repeats).To(HaveLen(1))
-		Expect(attribute(repeats[0], "step.type")).To(Equal("get"))
+		repeated := counted("concourse.steps.interruption_repeats")
+		Expect(attribute(repeated, "interruption.reason")).To(Equal("evicted"))
+		Expect(attribute(repeated, "step.type")).To(Equal("get"))
 
-		outcomes := points("concourse.steps.interruption_outcomes")
-		Expect(outcomes).To(HaveLen(1))
-		Expect(attribute(outcomes[0], "outcome")).To(Equal("no_node"))
+		Expect(attribute(counted("concourse.steps.interruption_outcomes"), "outcome")).To(Equal("no_node"))
+		Expect(attribute(counted("concourse.builds.interruption_reruns"), "interruption.reason")).To(Equal("evicted"))
+		Expect(attribute(counted("concourse.builds.interruption_reruns_refused"), "why")).To(Equal("budget_spent"))
 
-		reruns := points("concourse.builds.interruption_reruns")
-		Expect(reruns).To(HaveLen(1))
-		Expect(attribute(reruns[0], "interruption.reason")).To(Equal("evicted"))
-
-		refused := points("concourse.builds.interruption_reruns_refused")
-		Expect(refused).To(HaveLen(1))
-		Expect(attribute(refused[0], "why")).To(Equal("budget_spent"))
-
-		asked := points("concourse.builds.earlier_pods_questions")
-		Expect(asked).To(HaveLen(1))
-		Expect(attribute(asked[0], "before")).To(Equal("attempt"))
-		Expect(attribute(asked[0], "answer")).To(Equal("not_known_dead"))
+		asked := counted("concourse.builds.earlier_pods_questions")
+		Expect(attribute(asked, "before")).To(Equal("attempt"))
+		Expect(attribute(asked, "answer")).To(Equal("not_known_dead"))
 	})
 })
 

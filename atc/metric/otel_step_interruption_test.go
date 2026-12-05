@@ -36,11 +36,11 @@ var _ = Describe("OTel Step Interruption", func() {
 				found = true
 				sum, ok := m.Data.(metricdata.Sum[float64])
 				Expect(ok).To(BeTrue())
-				Expect(sum.DataPoints).To(HaveLen(1))
-				Expect(sum.DataPoints[0].Value).To(BeNumerically("==", 1))
-				reason, _ := sum.DataPoints[0].Attributes.Value("interruption.reason")
+				counted := onlyCounted(sum.DataPoints)
+				Expect(counted.Value).To(BeNumerically("==", 1))
+				reason, _ := counted.Attributes.Value("interruption.reason")
 				Expect(reason.AsString()).To(Equal("preempted"))
-				stepType, _ := sum.DataPoints[0].Attributes.Value("step.type")
+				stepType, _ := counted.Attributes.Value("step.type")
 				Expect(stepType.AsString()).To(Equal("task"))
 			}
 		}
@@ -62,12 +62,26 @@ var _ = Describe("OTel Step Interruption", func() {
 				found = true
 				sum, ok := m.Data.(metricdata.Sum[float64])
 				Expect(ok).To(BeTrue())
-				Expect(sum.DataPoints).To(HaveLen(1))
-				Expect(sum.DataPoints[0].Value).To(BeNumerically("==", 1))
-				reason, _ := sum.DataPoints[0].Attributes.Value("interruption.reason")
+				counted := onlyCounted(sum.DataPoints)
+				Expect(counted.Value).To(BeNumerically("==", 1))
+				reason, _ := counted.Attributes.Value("interruption.reason")
 				Expect(reason.AsString()).To(Equal("node_lost"))
 			}
 		}
 		Expect(found).To(BeTrue())
 	})
 })
+
+// onlyCounted is the one point that is not at zero: every series is there
+// from the start.
+func onlyCounted(points []metricdata.DataPoint[float64]) metricdata.DataPoint[float64] {
+	GinkgoHelper()
+	var counted []metricdata.DataPoint[float64]
+	for _, point := range points {
+		if point.Value != 0 {
+			counted = append(counted, point)
+		}
+	}
+	Expect(counted).To(HaveLen(1))
+	return counted[0]
+}
