@@ -2,7 +2,7 @@ package jetbridge
 
 // What a Node object says of its own end, read by the web where it already
 // reads the node: when a step's pod is lost there, and when a repeat is
-// placed. The web keeps no watch on nodes (ADR-0017). A node that is being
+// placed. The web keeps no watch on nodes (ADR-0018). A node that is being
 // terminated loses its pods within moments, and the watch each step holds on
 // its own pod is what ends the wait.
 //
@@ -36,7 +36,7 @@ const preemptionNoticeValidity = 15 * time.Minute
 
 // terminationTaints are the taints that say a node's machine is being taken.
 // GKE's is here from the name it is known by; its documentation of Spot VMs
-// does not describe it (ADR-0017), so the daemon's annotation, written from
+// does not describe it (ADR-0018), so the daemon's annotation, written from
 // the machine's own metadata, is what a GKE cluster is expected to rely on.
 var terminationTaints = []string{
 	"cloud.google.com/impending-node-termination",
