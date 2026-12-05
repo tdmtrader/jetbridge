@@ -282,6 +282,49 @@ type Mirror struct {
 	client *http.Client
 	logger lager.Logger
 	guard  *ReadGuard
+
+	// mu guards unmirrored and evacuations.
+	mu sync.Mutex
+	// unmirrored is every key the daemon was asked to mirror and has not:
+	// waiting in the pool's queue, being sent, or failed. A key that was
+	// mirrored is forgotten. It is what an evacuation sends (Evacuate).
+	unmirrored map[string]*mirrorWork
+	// evacuations counts the evacuations still sending; Stop waits for them.
+	evacuations int
+	idle        sync.Cond
+}
+
+// mirrorWork is what is outstanding for one key.
+type mirrorWork struct {
+	// queued is how many pool jobs for the key have not started. An
+	// evacuation that takes the key sets it to zero, and the pool's jobs for
+	// it then do nothing.
+	queued int
+	// running is how many sends of the key are in flight.
+	running int
+	// failed is whether the last send of the key did not reach every peer
+	// chosen for it.
+	failed bool
+}
+
+// maxUnmirrored bounds the keys remembered as failed. Past it a failed key is
+// forgotten to make room: it is then mirrored only if it is asked for again.
+const maxUnmirrored = 4096
+
+// evacuationConcurrency is how many outputs an evacuation sends at once. It
+// is more than the pool's: the node is going, and what is not sent is lost.
+const evacuationConcurrency = 16
+
+// EvacuationResult is what an evacuation did with the outputs it took.
+type EvacuationResult struct {
+	// Mirrored reached every peer chosen for them, or had nothing to send.
+	Mirrored int
+	// Failed did not: a peer refused or could not be reached, or the window
+	// ended first. They stay unmirrored.
+	Failed int
+	// InFlight were already being sent by the pool when the evacuation
+	// began, and were left to it.
+	InFlight int
 }
 
 // MirrorConfig configures a Mirror manager.
@@ -334,14 +377,147 @@ func (m *Mirror) Trigger(ctx context.Context, key string) {
 	if m == nil || m.replicas == 0 {
 		return
 	}
+	m.queue(key)
 	if !m.pool.Submit(func() {
-		m.run(context.Background(), key)
+		// An evacuation may have taken the key since it was queued.
+		if !m.start(key) {
+			return
+		}
+		m.settle(key, m.run(context.Background(), key))
 	}) {
 		m.logger.Debug("mirror-pool-stopped", lager.Data{"key": key})
 	}
 }
 
-func (m *Mirror) run(ctx context.Context, key string) {
+// queue notes one more pool job for key.
+func (m *Mirror) queue(key string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.unmirrored == nil {
+		m.unmirrored = map[string]*mirrorWork{}
+	}
+	work := m.unmirrored[key]
+	if work == nil {
+		if len(m.unmirrored) >= maxUnmirrored {
+			for other, outstanding := range m.unmirrored {
+				if outstanding.queued == 0 && outstanding.running == 0 {
+					delete(m.unmirrored, other)
+					break
+				}
+			}
+		}
+		work = &mirrorWork{}
+		m.unmirrored[key] = work
+	}
+	work.queued++
+}
+
+// start takes one queued pool job for key, or reports that none is left.
+func (m *Mirror) start(key string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	work := m.unmirrored[key]
+	if work == nil || work.queued == 0 {
+		return false
+	}
+	work.queued--
+	work.running++
+	return true
+}
+
+// settle records how one send of key ended, and forgets a key with nothing
+// outstanding.
+func (m *Mirror) settle(key string, mirrored bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	work := m.unmirrored[key]
+	if work == nil {
+		return
+	}
+	work.running--
+	work.failed = !mirrored
+	if work.queued == 0 && work.running == 0 && !work.failed {
+		delete(m.unmirrored, key)
+	}
+}
+
+// Evacuate sends, at once, every output the daemon was asked to mirror and
+// has not: what the pool's queue still holds and what failed before. It is
+// what the daemon does on notice that its node is being taken, and when it
+// is told to stop. It returns when every send has ended or ctx has: a send
+// cut off by ctx has failed. What the pool is already sending is left to the
+// pool. Safe on a nil receiver.
+//
+// It can send only what the daemon was told is finished: the web asks for an
+// output to be mirrored when its step has ended. An output of a step still
+// running, or one the web had not yet asked for, is not known here.
+func (m *Mirror) Evacuate(ctx context.Context) EvacuationResult {
+	if m == nil || m.replicas == 0 {
+		return EvacuationResult{}
+	}
+	var result EvacuationResult
+	var keys []string
+	m.mu.Lock()
+	for key, work := range m.unmirrored {
+		switch {
+		case work.queued > 0 || (work.failed && work.running == 0):
+			work.queued, work.failed = 0, false
+			work.running++
+			keys = append(keys, key)
+		case work.running > 0:
+			result.InFlight++
+		}
+	}
+	m.evacuations++
+	m.mu.Unlock()
+	defer func() {
+		m.mu.Lock()
+		m.evacuations--
+		if m.idle.L != nil {
+			m.idle.Broadcast()
+		}
+		m.mu.Unlock()
+	}()
+
+	var sends sync.WaitGroup
+	var counted sync.Mutex
+	slots := make(chan struct{}, evacuationConcurrency)
+	for _, key := range keys {
+		sends.Add(1)
+		go func(key string) {
+			defer sends.Done()
+			mirrored := false
+			select {
+			case slots <- struct{}{}:
+				mirrored = m.run(ctx, key)
+				<-slots
+			case <-ctx.Done():
+			}
+			m.settle(key, mirrored)
+			counted.Lock()
+			defer counted.Unlock()
+			if mirrored {
+				result.Mirrored++
+			} else {
+				result.Failed++
+			}
+		}(key)
+	}
+	sends.Wait()
+	return result
+}
+
+// unmirroredCount is how many keys have something outstanding.
+func (m *Mirror) unmirroredCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.unmirrored)
+}
+
+// run mirrors key to the peers chosen for it and reports whether it is
+// mirrored: every chosen peer took it, or there was nothing to send (no such
+// output, no peer to choose).
+func (m *Mirror) run(ctx context.Context, key string) bool {
 	// Routed through the same guard as every other join. This got the lexical
 	// key check at the handler but no symlink resolution, so a link planted
 	// under steps/ let POST /mirror tar a tree from outside the root and PUT it
@@ -351,24 +527,24 @@ func (m *Mirror) run(ctx context.Context, key string) {
 	sourceDir, err := locateArtifact(stepsRoot, key)
 	if err != nil {
 		m.logger.Info("mirror-key-refused", lager.Data{"key": key, "reason": err.Error()})
-		return
+		return true
 	}
 	if _, err := os.Stat(sourceDir); err != nil {
 		m.logger.Error("mirror-source-missing", err, lager.Data{
 			"key": key,
 			"src": sourceDir,
 		})
-		return
+		return true
 	}
 
 	if m.peers == nil {
 		m.logger.Debug("mirror-no-peer-resolver", lager.Data{"key": key})
-		return
+		return true
 	}
 	peerIPs, err := m.peers.peerIPs(ctx)
 	if err != nil {
 		m.logger.Error("mirror-peer-discovery-failed", err, lager.Data{"key": key})
-		return
+		return false
 	}
 
 	chosen := peerSelector{}.Select(key, peerIPs, m.replicas)
@@ -378,7 +554,7 @@ func (m *Mirror) run(ctx context.Context, key string) {
 			"peers_total": len(peerIPs),
 			"replicas":    m.replicas,
 		})
-		return
+		return true
 	}
 
 	job := &mirrorJob{
@@ -396,14 +572,29 @@ func (m *Mirror) run(ctx context.Context, key string) {
 	outcomes := job.Run(ctx)
 
 	m.logger.Info("mirror-complete", lager.Data{"key": key, "outcomes": outcomes})
+	for _, outcome := range outcomes {
+		if outcome.Status != "ok" {
+			return false
+		}
+	}
+	return true
 }
 
-// Stop drains in-flight mirror jobs and prevents new ones. Safe to call on
-// a nil receiver.
+// Stop drains in-flight mirror jobs and prevents new ones, and waits for an
+// evacuation that is still sending. Safe to call on a nil receiver.
 func (m *Mirror) Stop() {
 	if m == nil {
 		return
 	}
 	m.pool.Stop()
 	m.pool.Wait()
+	// An evacuation sends outside the pool.
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.idle.L == nil {
+		m.idle.L = &m.mu
+	}
+	for m.evacuations > 0 {
+		m.idle.Wait()
+	}
 }
