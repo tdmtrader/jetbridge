@@ -42,8 +42,11 @@ import (
 	"github.com/concourse/concourse/atc/runtime"
 	"github.com/concourse/concourse/hangar/executioncontrol"
 	"github.com/concourse/concourse/hangar/output"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/kubernetes"
 )
 
 // jobIdentityPrefix starts the process identity an exact start on the job
@@ -523,25 +526,35 @@ func mainTerminated(pod *corev1.Pod) *corev1.ContainerStateTerminated {
 // is recorded at the node and in the Run, as the exit of a command that was
 // stopped (stoppedCommandExit), and the execution is closed. And its step did
 // not fail by itself: the pod was taken, which every other step reports as an
-// interruption (interruptionErrorForPod; ADR-0015), so the step's error is the
-// interruption and its build ends errored with that as the cause, not failed
-// with an exit of 143. An exact execution is never repeated in place
-// (prepareRepeat), so the interruption is for whatever reruns the Run.
+// interruption (ADR-0015), so the step's error is the interruption and its
+// build ends errored with that as the cause, not failed with an exit of 143.
+// An exact execution is never repeated in place (prepareRepeat), so the
+// interruption is for whatever reruns the Run.
 //
 // Which came first, the command's own end or the pod's, is known only inside
 // the pod, and the launcher's record says it: stopped_by is the signal it
 // forwarded before it collected the exit. Without it the command ended by
 // itself, and its exit is its result even if the pod was taken afterwards: an
 // exact command runs at most once, so a finish that happened is not thrown
-// away for an interruption nothing can repeat. Beside it, the pod's lifecycle
-// state must still show what took it, as for any step; a stop with no such
-// sign is this web's own (stopExactJob) or one nobody can name, and reports
-// the recorded exit.
+// away for an interruption nothing can repeat.
+//
+// With it the command was killed, whatever it then exited with, and the pod
+// is read as any pod whose command was killed is read
+// (interruptionReasonForKilledCommand): by its lifecycle state, whatever
+// phase it reports. A command that trapped the signal and exited 0 leaves its
+// pod Succeeded, and one that exited 3 leaves an exit that is no signal's;
+// neither phase nor exit code says it was told to stop, and stopped_by does.
+// So a signalled command that then failed by its own code is an interruption
+// too: nothing tells a handler that exits 3 from a failure that happened to
+// follow the signal, and the rule that records such a command as stopped
+// (stoppedCommandExit) reports it as stopped. A stop with no sign on the pod
+// of what took it is the deadline a web cut (stopExactJob, a Run's
+// cancellation) or one nobody can name, and reports the recorded exit.
 //
 // A web that resumes the Job while its pod is still there reads the same
-// record and says the same (reconcileReattached). Once the pod is gone the
-// ledger's outcome is an exit and nothing more, and that exit is the result
-// (reportOutcomeWithoutPod), as for an undelivered start.
+// record and says the same (reportLedgerOutcome). The interruption is also
+// written on the Job when it is first established (interruptionAnnotationKey),
+// so a web that resumes the Job after its pod is gone still says it.
 func stoppedWithItsPod(pod *corev1.Pod) runtime.InterruptionError {
 	terminated := mainTerminated(pod)
 	if terminated == nil {
@@ -554,5 +567,67 @@ func stoppedWithItsPod(pod *corev1.Pod) runtime.InterruptionError {
 	if record.EnvelopeNeverReceived || record.StoppedBy == 0 {
 		return nil
 	}
-	return interruptionErrorForPod(pod, false, true, nil)
+	reason, ok := interruptionReasonForKilledCommand(pod)
+	if !ok {
+		return nil
+	}
+	return runtime.NewInterruptionError(runtime.Interruption{
+		Reason: reason, Pod: pod.Name, Node: pod.Spec.NodeName, CommandStarted: true,
+	}, fmt.Errorf("pod interrupted: %s", reason))
+}
+
+// interruptionAnnotationKey is, on an exact execution's step Job, the
+// interruption that stopped its command (stoppedWithItsPod), as JSON. The pod
+// is what shows the interruption and the pod may go; the Job is kept for as
+// long as its build runs, so the fact is written where it lasts.
+const interruptionAnnotationKey = "concourse.ci/interruption"
+
+// recordedInterruption is the interruption that stopped the command of an
+// exact execution's step Job, or nil: what its pod shows while the pod is
+// there, else what a web wrote on the Job when the pod showed it.
+func recordedInterruption(job *batchv1.Job, pod *corev1.Pod) runtime.InterruptionError {
+	if pod != nil {
+		if interruption := stoppedWithItsPod(pod); interruption != nil {
+			return interruption
+		}
+	}
+	if job == nil {
+		return nil
+	}
+	var interruption runtime.Interruption
+	if err := json.Unmarshal([]byte(job.Annotations[interruptionAnnotationKey]), &interruption); err != nil || interruption.Reason == "" {
+		return nil
+	}
+	return runtime.NewInterruptionError(interruption, errors.New("recorded on the step Job when its pod was taken"))
+}
+
+// noteInterruptionOnJob writes the interruption on the step Job of uid, for a
+// web that resumes it after its pod is gone. Best effort: the step's result
+// is the same whether or not this lands, and a later web then has the
+// recorded exit alone, as before the note existed.
+func noteInterruptionOnJob(ctx context.Context, clientset kubernetes.Interface, namespace, name string, uid types.UID, interruption runtime.Interruption) error {
+	value, err := json.Marshal(interruption)
+	if err != nil {
+		return err
+	}
+	noteCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	job, err := clientset.BatchV1().Jobs(namespace).Get(noteCtx, name, metav1.GetOptions{})
+	if err != nil {
+		return err
+	}
+	if job.UID != uid {
+		return fmt.Errorf("step job %s is no longer the Job of this execution", name)
+	}
+	if job.Annotations[interruptionAnnotationKey] != "" {
+		return nil
+	}
+	op := fmt.Sprintf(`{"op":"add","path":"/metadata/annotations/%s","value":%q}`,
+		strings.ReplaceAll(interruptionAnnotationKey, "/", "~1"), string(value))
+	if job.Annotations == nil {
+		op = fmt.Sprintf(`{"op":"add","path":"/metadata/annotations","value":{%q:%q}}`, interruptionAnnotationKey, string(value))
+	}
+	patch := fmt.Sprintf(`[{"op":"test","path":"/metadata/uid","value":%q},%s]`, uid, op)
+	_, err = clientset.BatchV1().Jobs(namespace).Patch(noteCtx, name, types.JSONPatchType, []byte(patch), metav1.PatchOptions{})
+	return err
 }
