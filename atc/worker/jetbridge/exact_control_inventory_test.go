@@ -50,7 +50,12 @@ var commandOrPodSites = map[string]string{
 	"container.go:Run->createPausePod": "the pause Pod a step's exec transport attaches to. " +
 		"The terminal-Pod replacement in the same function consults the ledger first " +
 		"(refuseIfCaptureHeld), because deleting a terminal Pod to make a fresh one is a new " +
-		"Pod UID over the same step",
+		"Pod UID over the same step. A step run again after an interruption (runtime.Repeat) " +
+		"reaches this call with its lost run's pause Pod already removed by prepareRepeat " +
+		"(interruption_repeat.go), which deletes that Pod although its command had started: the " +
+		"one path that does, taken only for a task, get or check the engine repeats, and refused " +
+		"for an exact execution (runtime.ErrNeverRepeated) before anything is deleted, so no " +
+		"controlled command is re-issued and no capture-held source gets a new Pod",
 	"container.go:Run->createPod": "the direct-mode fallback, used only when no executor is " +
 		"configured. It bakes the command into the Pod spec and runs it once; there is no " +
 		"retry path through it at all",

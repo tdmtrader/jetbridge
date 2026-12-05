@@ -161,6 +161,11 @@ func (w *Worker) FindOrCreateContainer(
 			return nil, nil, err
 		}
 	}
+	// An exact execution is never run again in place, whoever asks: its pod
+	// and its unresolved outcome are left as they are.
+	if containerSpec.Repeat != nil && containerSpec.ExecutionControl != nil {
+		return nil, nil, fmt.Errorf("%w: the outcome of one lost with its node stays unresolved", runtime.ErrNeverRepeated)
+	}
 	logger := lagerctx.FromContext(ctx).Session("find-or-create-container", lager.Data{
 		"worker": w.Name(),
 	})
@@ -214,6 +219,11 @@ func (w *Worker) FindOrCreateContainer(
 		container.envelopes = w.stepEnvelopes
 		container.exactTasksOnJobRuntime = w.exactTasksOnJobRuntime
 		w.bindStartCheck(container, owner)
+		// A step run again after an interruption: what its lost run left is
+		// removed before anything is attached to (interruption_repeat.go).
+		if err := container.prepareRepeat(ctx); err != nil {
+			return nil, nil, err
+		}
 		return container, mounts, nil
 	}
 
@@ -234,6 +244,9 @@ func (w *Worker) FindOrCreateContainer(
 	container.envelopes = w.stepEnvelopes
 	container.exactTasksOnJobRuntime = w.exactTasksOnJobRuntime
 	w.bindStartCheck(container, owner)
+	if err := container.prepareRepeat(ctx); err != nil {
+		return nil, nil, err
+	}
 	return container, mounts, nil
 }
 
