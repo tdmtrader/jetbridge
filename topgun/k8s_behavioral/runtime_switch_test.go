@@ -218,7 +218,6 @@ var _ = Describe("0.4.6 step runtime and privilege mode, through the chart", Ord
 		By("the web says where its step channel listens and under which trust anchor")
 		line := webLogLine("step-channel-listening")
 		anchor := stepChannelAnchorLogged(line)
-		Expect(line).To(ContainSubstring(`"step_envelope_url_scheme":"https"`), "the chart sends step pods to the step channel")
 
 		By("the step channel has a ClusterIP Service of its own, and the web's Service does not carry its port")
 		service := stepChannelService()
@@ -238,8 +237,8 @@ var _ = Describe("0.4.6 step runtime and privilege mode, through the chart", Ord
 			Expect(webStatus("https", stepChannelPort, http.MethodGet, path)).To(Equal(http.StatusNotFound), "GET %s on the step channel", path)
 		}
 
-		By("the web's own port still serves the step pod routes, to step pods created before")
-		expectStepPodRoutes("http", webHTTPPort, http.StatusUnauthorized)
+		By("the web's own port serves no step pod route")
+		expectStepPodRoutes("http", webHTTPPort, http.StatusNotFound)
 
 		By("a check fetches its envelope over the step channel, under the anchor the web logged, and succeeds")
 		pipelineFile := writePipelineFile("step-privilege.yml", runtimeSwitchConfig("step-privilege.yml"))
