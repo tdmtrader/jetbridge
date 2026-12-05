@@ -315,7 +315,7 @@ func (p *jobProcess) followPod(ctx context.Context, podName string) (jobPodOutco
 			secretRecheck = left
 			continue
 		}
-		state := podStateFor(pod)
+		state := podStateFor(pod, commandMayHaveStarted(pod))
 		if err := reportPodFailure(ctx, p.clientset, pod, p.processIO.Stderr, state); err != nil {
 			return jobPodOutcome{}, err
 		}
@@ -354,6 +354,27 @@ func (p *jobProcess) followPod(ctx context.Context, podName string) (jobPodOutco
 			unschedulableNotified = false
 		}
 	}
+}
+
+// commandMayHaveStarted reports whether the command of a pod whose main
+// container is the step's command may have run. It is false only on the API's
+// evidence that it did not: the pod was never bound to a node, or its init
+// containers had not finished and main had no started status. A kubelet that
+// started main and was lost before reporting it is past that evidence, so a
+// pod whose inits were done counts as started.
+func commandMayHaveStarted(pod *corev1.Pod) bool {
+	if mainStarted(pod) {
+		return true
+	}
+	if pod.Spec.NodeName == "" {
+		return false
+	}
+	for _, condition := range pod.Status.Conditions {
+		if condition.Type == corev1.PodInitialized && condition.Status == corev1.ConditionTrue {
+			return true
+		}
+	}
+	return false
 }
 
 // mainStarted reports whether the main container has started: running, or

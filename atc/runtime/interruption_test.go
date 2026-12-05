@@ -2,12 +2,14 @@ package runtime
 
 import (
 	"errors"
+	"fmt"
 	"testing"
 )
 
-func TestInterruptionErrorPreservesCauseAndIsRetryable(t *testing.T) {
+func TestInterruptionErrorPreservesCauseAndCarriesWhatWasLost(t *testing.T) {
 	cause := errors.New("pod disappeared")
-	err := NewInterruptionError(InterruptionNodeLost, cause)
+	lost := Interruption{Reason: InterruptionNodeLost, Pod: "task-abc", Node: "spot-1", CommandStarted: true}
+	err := NewInterruptionError(lost, cause)
 
 	if !errors.Is(err, cause) {
 		t.Fatalf("error does not preserve cause: %v", err)
@@ -15,7 +17,64 @@ func TestInterruptionErrorPreservesCauseAndIsRetryable(t *testing.T) {
 	if err.InterruptionReason() != InterruptionNodeLost {
 		t.Fatalf("reason = %q, want %q", err.InterruptionReason(), InterruptionNodeLost)
 	}
-	if !err.IsRetryable() {
-		t.Fatal("interruption error is not retryable")
+	if err.Interruption() != lost {
+		t.Fatalf("interruption = %+v, want %+v", err.Interruption(), lost)
+	}
+
+	// Wrapped by the layers between the runtime and the engine, the typed
+	// cause is still there to be read.
+	wrapped := fmt.Errorf("run step: %w", fmt.Errorf("exec in pod: %w", err))
+	got, ok := InterruptionOf(wrapped)
+	if !ok || got != lost {
+		t.Fatalf("InterruptionOf(wrapped) = (%+v, %t), want (%+v, true)", got, ok, lost)
+	}
+	if _, ok := InterruptionOf(errors.New("exit status 1")); ok {
+		t.Fatal("an ordinary error was read as an interruption")
+	}
+}
+
+// IsRetryable means only "nothing of the command ran". An interruption that
+// found the command started carries its reason all the same.
+func TestInterruptionIsRetryableOnlyWhenTheCommandNeverStarted(t *testing.T) {
+	notStarted := NewInterruptionError(Interruption{Reason: InterruptionPreempted}, nil)
+	if !notStarted.IsRetryable() {
+		t.Fatal("an interruption before the command started is not retryable")
+	}
+	started := NewInterruptionError(Interruption{Reason: InterruptionPreempted, CommandStarted: true}, nil)
+	if started.IsRetryable() {
+		t.Fatal("an interruption of a started command claims it is safe to run again")
+	}
+	if started.InterruptionReason() != InterruptionPreempted {
+		t.Fatalf("reason = %q, want %q", started.InterruptionReason(), InterruptionPreempted)
+	}
+}
+
+func TestInterruptionStatesPlainlyWhatHappened(t *testing.T) {
+	for _, tc := range []struct {
+		lost Interruption
+		want string
+	}{
+		{Interruption{Reason: InterruptionPreempted, Pod: "task-abc", Node: "spot-1", CommandStarted: true},
+			"the step's pod task-abc was lost: it was preempted on node spot-1; its command had started"},
+		{Interruption{Reason: InterruptionEvicted, Pod: "task-abc", Node: "spot-1"},
+			"the step's pod task-abc was lost: it was evicted from node spot-1; its command had not started"},
+		{Interruption{Reason: InterruptionNodeLost, Pod: "task-abc", Node: "spot-1", CommandStarted: true},
+			"the step's pod task-abc was lost: node spot-1 was lost; its command had started"},
+		{Interruption{Reason: InterruptionNodeLost, CommandStarted: true},
+			"the step's pod was lost: its node was lost; its command had started"},
+		{Interruption{Reason: InterruptionPodDeleted, Pod: "task-abc"},
+			"the step's pod task-abc was lost: it was deleted; its command had not started"},
+	} {
+		if got := tc.lost.String(); got != tc.want {
+			t.Errorf("String() = %q, want %q", got, tc.want)
+		}
+	}
+
+	err := NewInterruptionError(
+		Interruption{Reason: InterruptionPodDeleted, Pod: "task-abc", Node: "n1", CommandStarted: true},
+		errors.New("pod deleted externally: Running"))
+	want := "the step's pod task-abc was lost: it was deleted on node n1; its command had started (pod deleted externally: Running)"
+	if err.Error() != want {
+		t.Errorf("Error() = %q, want %q", err.Error(), want)
 	}
 }

@@ -76,15 +76,39 @@ func (p *exitedProcess) SetTTY(_ runtime.TTYSpec) error {
 
 // interruptionReasonForPod uses structured Kubernetes lifecycle state only.
 // Status messages are diagnostic text, never recovery evidence.
+//
+// A preemption notice on the pod turns whatever took it into a preemption:
+// the notice is why the node went.
 func interruptionReasonForPod(pod *corev1.Pod, deleted bool) (runtime.InterruptionReason, bool) {
 	if pod == nil {
 		return "", false
 	}
+	reason, ok := lifecycleReasonForPod(pod, deleted)
+	if ok && pod.Annotations[preemptionAnnotation] == "true" {
+		return runtime.InterruptionPreempted, true
+	}
+	return reason, ok
+}
 
-	if pod.Status.Phase == corev1.PodFailed || deleted {
-		if deleted && pod.Annotations[preemptionAnnotation] == "true" {
-			return runtime.InterruptionPreempted, true
+func lifecycleReasonForPod(pod *corev1.Pod, deleted bool) (runtime.InterruptionReason, bool) {
+	failed := pod.Status.Phase == corev1.PodFailed
+	// A command killed by its pod's termination exits with the signal's code.
+	// That is evidence only beside a sign the pod was being taken.
+	signalled := mainExitedOnSignal(pod)
+
+	// The pod's own reason first: the kubelet's graceful node shutdown also
+	// sets the TerminationByKubelet condition a node-pressure eviction does,
+	// and only the reason tells them apart.
+	if failed {
+		switch pod.Status.Reason {
+		case "NodeLost", "Shutdown", "Terminated", "NodeShutdown":
+			return runtime.InterruptionNodeLost, true
+		case "Evicted":
+			return runtime.InterruptionEvicted, true
 		}
+	}
+
+	if failed || deleted || signalled {
 		for _, condition := range pod.Status.Conditions {
 			if condition.Type != corev1.DisruptionTarget || condition.Status != corev1.ConditionTrue {
 				continue
@@ -97,24 +121,40 @@ func interruptionReasonForPod(pod *corev1.Pod, deleted bool) (runtime.Interrupti
 			case "DeletionByTaintManager", "EvictionByEvictionAPI", "TerminationByKubelet":
 				return runtime.InterruptionEvicted, true
 			}
+			if signalled {
+				return runtime.InterruptionEvicted, true
+			}
 		}
 	}
 
-	if pod.Status.Phase == corev1.PodFailed {
-		switch pod.Status.Reason {
-		case "Evicted":
-			return runtime.InterruptionEvicted, true
-		case "NodeLost", "Shutdown":
-			return runtime.InterruptionNodeLost, true
-		}
-	}
 	if deleted {
 		return runtime.InterruptionPodDeleted, true
+	}
+	if signalled && pod.DeletionTimestamp != nil {
+		return runtime.InterruptionPodDeleted, true
+	}
+	if signalled && pod.Annotations[preemptionAnnotation] == "true" {
+		return runtime.InterruptionPreempted, true
 	}
 	return "", false
 }
 
-func interruptionErrorForPod(pod *corev1.Pod, deleted bool, cause error) runtime.InterruptionError {
+// mainExitedOnSignal reports whether the main container ended with the exit
+// code of a termination signal: 143 (SIGTERM) or 137 (SIGKILL).
+func mainExitedOnSignal(pod *corev1.Pod) bool {
+	for _, cs := range pod.Status.ContainerStatuses {
+		if cs.Name == mainContainerName && cs.State.Terminated != nil {
+			code := cs.State.Terminated.ExitCode
+			return code == 143 || code == 137
+		}
+	}
+	return false
+}
+
+// interruptionErrorForPod is the interruption the pod's state shows, or nil.
+// commandStarted is the caller's: only the runtime path knows whether the
+// step's command had started in this pod.
+func interruptionErrorForPod(pod *corev1.Pod, deleted, commandStarted bool, cause error) runtime.InterruptionError {
 	reason, ok := interruptionReasonForPod(pod, deleted)
 	if !ok {
 		return nil
@@ -122,7 +162,12 @@ func interruptionErrorForPod(pod *corev1.Pod, deleted bool, cause error) runtime
 	if cause == nil {
 		cause = fmt.Errorf("pod interrupted: %s", reason)
 	}
-	return runtime.NewInterruptionError(reason, cause)
+	return runtime.NewInterruptionError(runtime.Interruption{
+		Reason:         reason,
+		Pod:            pod.Name,
+		Node:           pod.Spec.NodeName,
+		CommandStarted: commandStarted,
+	}, cause)
 }
 
 func preferContextCancellation(ctx context.Context, err error) error {
