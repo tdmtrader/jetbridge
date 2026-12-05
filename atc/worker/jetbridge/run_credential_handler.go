@@ -120,7 +120,15 @@ func (h *RunCredentialHandler) ServePoll(w http.ResponseWriter, r *http.Request)
 	}
 
 	// One buffer holds the answer, sized so no append moves it and leaves a
-	// copy behind, and it is zeroed once written.
+	// copy behind, and it is zeroed once written, as the rendezvous's copy
+	// above is. That is every copy this handler makes. It cannot reach the
+	// ones made beneath it: net/http's buffered writer for the connection,
+	// TLS records when the web terminates TLS, and the kernel's socket
+	// buffer hold the response until they are reused or freed. Nor is this
+	// the first copy the web made: the owner's upload was read through
+	// net/http's buffers into a slice io.ReadAll grew by copying, and only
+	// the last of those is the one the Run zeroes. The pod's side decodes
+	// this JSON and its base64 through buffers of its own.
 	head := fmt.Appendf(nil, `{"run_id":%d,"delivery":%q,"credential":"`, taken.runID, taken.delivery)
 	body := make([]byte, 0, len(head)+base64.StdEncoding.EncodedLen(len(taken.credential))+2)
 	defer clear(body[:cap(body)])
@@ -130,7 +138,11 @@ func (h *RunCredentialHandler) ServePoll(w http.ResponseWriter, r *http.Request)
 	clear(taken.credential)
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Content-Length", fmt.Sprint(len(body)))
-	_, _ = w.Write(body)
+	if _, err := w.Write(body); err != nil {
+		// The pod may have all, some or none of it, and may ask again.
+		h.Logger.Info("run-credential-answer-not-written", lager.Data{"pod": pod.Name, "run": taken.runID, "reason": err.Error()})
+		return
+	}
 	h.Logger.Info("run-credential-taken", lager.Data{"pod": pod.Name, "run": taken.runID})
 }
 
