@@ -227,6 +227,13 @@ type Container interface {
 	// SetProperty adds a new key/value pair to the Container's Properties.
 	SetProperty(name string, value string) error
 
+	// InterceptRefusal is why the runtime takes no intercept into this
+	// Container, an InterceptRefusedError, or nil when it takes one. It is
+	// the runtime's configuration speaking, so it is known without starting
+	// anything, and a caller serving an intercept asks it before it opens a
+	// session. Run on a Container found for an intercept refuses the same way.
+	InterceptRefusal() error
+
 	DBContainer() db.CreatedContainer
 }
 

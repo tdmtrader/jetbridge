@@ -19,6 +19,9 @@ type ProcessDefinition struct {
 type Container struct {
 	ProcessDefs []ProcessDefinition
 	Props       map[string]string
+	// InterceptRefused is what InterceptRefusal answers; nil takes an
+	// intercept.
+	InterceptRefused error
 
 	mtx       *sync.Mutex
 	processes []*Process
@@ -96,6 +99,10 @@ func (c *Container) SetProperty(name string, value string) error {
 	c.Props = maps.Clone(c.Props)
 	c.Props[name] = value
 	return nil
+}
+
+func (c *Container) InterceptRefusal() error {
+	return c.InterceptRefused
 }
 
 // DBContainer returns nil — runtimetest models runtime behavior only, and
