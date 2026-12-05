@@ -17,7 +17,7 @@ import (
 // then gates, then entries, then the queue.
 
 var landingGatesQuery = psql.Select("g.id", "g.compose_run_id", "g.ordinal", "g.template", "g.wait_seconds", "g.run_id",
-	"g.attempts", "g.no_verdicts", "g.verdict", "g.last_error",
+	"g.attempts", "g.no_verdicts", "g.interruptions", "g.verdict", "g.last_error",
 	"(g.run_id IS NOT NULL AND g.admitted_at + make_interval(secs => g.wait_seconds) < now())").
 	From("landing_gates g")
 
@@ -26,7 +26,7 @@ func scanLandingGate(row scannable) (LandingGateRow, error) {
 	var waitSeconds int
 	var run sql.NullInt64
 	err := row.Scan(&gate.ID, &gate.ComposeRunID, &gate.Ordinal, &gate.Template, &waitSeconds, &run,
-		&gate.Attempts, &gate.NoVerdicts, &gate.Verdict, &gate.LastError, &gate.Overdue)
+		&gate.Attempts, &gate.NoVerdicts, &gate.Interruptions, &gate.Verdict, &gate.LastError, &gate.Overdue)
 	if err != nil {
 		return LandingGateRow{}, err
 	}
@@ -117,8 +117,16 @@ func (f *landingQueueFactory) RetryGate(ctx context.Context, tx Tx, gate Landing
 		Set("run_id", nil).Set("no_verdicts", sq.Expr("no_verdicts + 1")).Set("last_error", reason))
 }
 
+// ReadmitGate records a Run that was interrupted -- lost with a node, and for
+// no other reason -- and makes the gate due another in its place. It counts
+// against the gate's interruptions and leaves its no-verdict retry as it is.
+func (f *landingQueueFactory) ReadmitGate(ctx context.Context, tx Tx, gate LandingGateRow, reason string) (bool, error) {
+	return f.settleGate(ctx, tx, gate, psql.Update("landing_gates").
+		Set("run_id", nil).Set("interruptions", sq.Expr("interruptions + 1")).Set("last_error", reason))
+}
+
 // HoldGate records a Run that gave no verdict when its gate has no retry
-// left, and pauses the queue naming it.
+// left, or may be given none, and pauses the queue naming it.
 func (f *landingQueueFactory) HoldGate(ctx context.Context, tx Tx, intent LandingIntent, gate LandingGateRow, reason string) (bool, error) {
 	held, err := f.settleGate(ctx, tx, gate, psql.Update("landing_gates").
 		Set("verdict", atc.LandingGateNoVerdict).Set("no_verdicts", sq.Expr("no_verdicts + 1")).Set("last_error", reason))
@@ -140,7 +148,7 @@ func (f *landingQueueFactory) settleGate(ctx context.Context, tx Tx, gate Landin
 }
 
 // Resume clears the queue's pause and makes every gate it was held on due a
-// fresh Run with its retry restored. False means the queue was not paused.
+// fresh Run with its retry and its interruption budget restored. False means the queue was not paused.
 func (f *landingQueueFactory) Resume(ctx context.Context, queueID int) (bool, error) {
 	tx, err := f.conn.BeginTx(ctx, nil)
 	if err != nil {
@@ -153,7 +161,7 @@ func (f *landingQueueFactory) Resume(ctx context.Context, queueID int) (bool, er
 		return false, err
 	}
 	_, err = psql.Update("landing_gates").
-		Set("verdict", atc.LandingGatePending).Set("run_id", nil).Set("no_verdicts", 0).Set("updated_at", sq.Expr("now()")).
+		Set("verdict", atc.LandingGatePending).Set("run_id", nil).Set("no_verdicts", 0).Set("interruptions", 0).Set("updated_at", sq.Expr("now()")).
 		Where(sq.And{
 			sq.Eq{"verdict": atc.LandingGateNoVerdict},
 			sq.Expr("compose_run_id IN (SELECT compose_run_id FROM landing_intents WHERE queue_id = ? AND state <> ?)", queueID, LandingIntentDone),
@@ -173,7 +181,7 @@ func (f *landingQueueFactory) Resume(ctx context.Context, queueID int) (bool, er
 // entryGates is the gates of each entry's latest candidate, by entry id, for
 // the queue's status.
 func (f *landingQueueFactory) entryGates(ctx context.Context, queueID int) (map[string][]atc.LandingGate, error) {
-	rows, err := psql.Select("e.entry_id", "g.template", "COALESCE(r.number, 0)", "g.verdict", "g.attempts", "g.last_error").
+	rows, err := psql.Select("e.entry_id", "g.template", "COALESCE(r.number, 0)", "g.verdict", "g.attempts", "g.interruptions", "g.last_error").
 		From("landing_gates g").
 		Join("landing_entries e ON e.compose_run_id = g.compose_run_id").
 		LeftJoin("pipeline_runs r ON r.id = g.run_id").
@@ -187,7 +195,7 @@ func (f *landingQueueFactory) entryGates(ctx context.Context, queueID int) (map[
 	for rows.Next() {
 		var entryID string
 		var gate atc.LandingGate
-		if err := rows.Scan(&entryID, &gate.Template, &gate.Run, &gate.Verdict, &gate.Attempts, &gate.LastError); err != nil {
+		if err := rows.Scan(&entryID, &gate.Template, &gate.Run, &gate.Verdict, &gate.Attempts, &gate.Interruptions, &gate.LastError); err != nil {
 			return nil, err
 		}
 		gates[entryID] = append(gates[entryID], gate)
