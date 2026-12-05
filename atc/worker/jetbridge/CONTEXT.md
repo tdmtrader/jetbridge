@@ -254,7 +254,9 @@ whether or not its command had started, at most twice; the build stays
 started. The repeat runs only once the earlier run is known dead: its pod is
 terminal or gone from the API, which Kubernetes decides and the web never
 does (a missing Node object is not proof). A pod that may still be running
-is never forced away and the step is then not repeated. The repeat's pod is
+is never forced away and the step is then not repeated. A step that is not
+repeated shows its last lost run dead the same way before it ends, so that
+no automatic rerun starts beside it. The repeat's pod is
 kept off every node that took an earlier run where another node can take it.
 Each repeat writes a step directory of its own, `steps/<handle>.repeat-<id>`,
 so the outputs a later step resolves are the finished run's and never what an
