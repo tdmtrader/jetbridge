@@ -755,6 +755,31 @@ var _ = Describe("BuildStarter", func() {
 			Expect((*persistedPlan.Do)[0].Task.ConfigPath).To(Equal("some/config/path.yml"))
 		})
 
+		It("leaves the plan of a job that does not say repeat_on_node_loss as it was planned", func() {
+			fixture := useSchedulerDB()
+			job := persistStarterJob(fixture, atc.Config{Jobs: atc.JobConfigs{starterTaskJob}}, "task-job")
+			pendingBuild := nextPendingBuild(job)
+
+			_, err := tryStart(realStarter(), db.SchedulerJob{Job: job}, db.InputConfigs{})
+			Expect(err).NotTo(HaveOccurred())
+
+			Expect(taskPlanOf(reloadStarterBuild(fixture, pendingBuild.ID())).NoRepeatOnNodeLoss).To(BeFalse())
+		})
+
+		It("carries a job's repeat_on_node_loss: false onto the steps of the plan", func() {
+			fixture := useSchedulerDB()
+			off := false
+			quietJob := starterTaskJob
+			quietJob.RepeatOnNodeLoss = &off
+			job := persistStarterJob(fixture, atc.Config{Jobs: atc.JobConfigs{quietJob}}, "task-job")
+			pendingBuild := nextPendingBuild(job)
+
+			_, err := tryStart(realStarter(), db.SchedulerJob{Job: job}, db.InputConfigs{})
+			Expect(err).NotTo(HaveOccurred())
+
+			Expect(taskPlanOf(reloadStarterBuild(fixture, pendingBuild.ID())).NoRepeatOnNodeLoss).To(BeTrue())
+		})
+
 		It("marks the build as errored when the plan cannot be created", func() {
 			fixture := useSchedulerDB()
 			job := persistStarterJob(fixture, starterUnplannableJob, "get-job")

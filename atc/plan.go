@@ -1,5 +1,10 @@
 package atc
 
+import (
+	"encoding/json"
+	"fmt"
+)
+
 type Plan struct {
 	ID       PlanID `json:"id"`
 	Attempts []int  `json:"attempts,omitempty"`
@@ -105,6 +110,42 @@ func (plan *Plan) Each(f func(*Plan)) {
 	if plan.Check != nil {
 		(&plan.Check.TypeImage).EachPlan(f)
 	}
+}
+
+// WithoutRepeatOnNodeLoss marks every task, get and put of the plan as one
+// that is not run again in place when an interruption takes its pod. It is
+// how a job's `repeat_on_node_loss: false` reaches the steps of its build
+// (JobConfig.RepeatsOnNodeLoss). The steps an across makes are marked in its
+// template.
+func (plan *Plan) WithoutRepeatOnNodeLoss() error {
+	var failed error
+	plan.Each(func(p *Plan) {
+		switch {
+		case p.Task != nil:
+			p.Task.NoRepeatOnNodeLoss = true
+		case p.Get != nil:
+			p.Get.NoRepeatOnNodeLoss = true
+		case p.Put != nil:
+			p.Put.NoRepeatOnNodeLoss = true
+		case p.Across != nil:
+			var substep Plan
+			if err := json.Unmarshal([]byte(p.Across.SubStepTemplate), &substep); err != nil {
+				failed = fmt.Errorf("across substep template: %w", err)
+				return
+			}
+			if err := substep.WithoutRepeatOnNodeLoss(); err != nil {
+				failed = err
+				return
+			}
+			template, err := json.Marshal(substep)
+			if err != nil {
+				failed = fmt.Errorf("across substep template: %w", err)
+				return
+			}
+			p.Across.SubStepTemplate = string(template)
+		}
+	})
+	return failed
 }
 
 type PlanID string
@@ -214,6 +255,11 @@ type GetPlan struct {
 	// The name of the step.
 	Name string `json:"name,omitempty"`
 
+	// NoRepeatOnNodeLoss is set for a step of a job that says
+	// `repeat_on_node_loss: false`: the step, and any step it runs inside
+	// itself, is not run again in place after an interruption.
+	NoRepeatOnNodeLoss bool `json:"no_repeat_on_node_loss,omitempty"`
+
 	// The resource config to fetch from.
 	Type   string `json:"type"`
 	Source Source `json:"source"`
@@ -247,6 +293,11 @@ type GetPlan struct {
 type PutPlan struct {
 	// The name of the step.
 	Name string `json:"name"`
+
+	// NoRepeatOnNodeLoss is set for a step of a job that says
+	// `repeat_on_node_loss: false`: the step, and any step it runs inside
+	// itself, is not run again in place after an interruption.
+	NoRepeatOnNodeLoss bool `json:"no_repeat_on_node_loss,omitempty"`
 
 	// The resource config to push to.
 	Type   string `json:"type"`
@@ -322,6 +373,11 @@ type TaskPlan struct {
 	TaskID    string     `json:"task_id,omitempty"`
 	RunResult *RunResult `json:"run_result,omitempty"`
 	RunInputs []RunInput `json:"run_inputs,omitempty"`
+
+	// NoRepeatOnNodeLoss is set for a step of a job that says
+	// `repeat_on_node_loss: false`: the step, and any step it runs inside
+	// itself, is not run again in place after an interruption.
+	NoRepeatOnNodeLoss bool `json:"no_repeat_on_node_loss,omitempty"`
 
 	// Run the task in 'privileged' mode. What this means depends on the
 	// platform, but typically you expose your workers to more risk by enabling

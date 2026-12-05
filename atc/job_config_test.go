@@ -1,6 +1,8 @@
 package atc_test
 
 import (
+	"encoding/json"
+
 	"github.com/concourse/concourse/atc"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -8,6 +10,105 @@ import (
 )
 
 var _ = Describe("JobConfig", func() {
+	Describe("RepeatsOnNodeLoss", func() {
+		It("is true when the job does not say", func() {
+			Expect(atc.JobConfig{}.RepeatsOnNodeLoss()).To(BeTrue())
+		})
+
+		It("is what the job says", func() {
+			no, yes := false, true
+			Expect(atc.JobConfig{RepeatOnNodeLoss: &no}.RepeatsOnNodeLoss()).To(BeFalse())
+			Expect(atc.JobConfig{RepeatOnNodeLoss: &yes}.RepeatsOnNodeLoss()).To(BeTrue())
+		})
+
+		It("is read from repeat_on_node_loss in a pipeline", func() {
+			var config atc.Config
+			Expect(atc.UnmarshalConfig([]byte(`
+jobs:
+- name: off
+  repeat_on_node_loss: false
+  plan: []
+- name: on
+  repeat_on_node_loss: true
+  plan: []
+- name: unsaid
+  plan: []
+`), &config)).To(Succeed())
+
+			Expect(config.Jobs[0].RepeatsOnNodeLoss()).To(BeFalse())
+			Expect(config.Jobs[1].RepeatsOnNodeLoss()).To(BeTrue())
+			Expect(config.Jobs[2].RepeatsOnNodeLoss()).To(BeTrue())
+			Expect(config.Jobs[2].RepeatOnNodeLoss).To(BeNil())
+		})
+
+		It("is refused when it is not a boolean", func() {
+			var config atc.Config
+			Expect(atc.UnmarshalConfig([]byte(`
+jobs:
+- name: off
+  repeat_on_node_loss: sometimes
+  plan: []
+`), &config)).ToNot(Succeed())
+		})
+	})
+
+	Describe("Plan.WithoutRepeatOnNodeLoss", func() {
+		It("marks every task, get and put of the plan, wherever it sits", func() {
+			task := atc.Plan{Task: &atc.TaskPlan{Name: "unit"}}
+			get := atc.Plan{Get: &atc.GetPlan{Name: "repo"}}
+			put := atc.Plan{Put: &atc.PutPlan{Name: "image"}}
+			hook := atc.Plan{Task: &atc.TaskPlan{Name: "notify"}}
+			attempts := atc.RetryPlan{
+				{Task: &atc.TaskPlan{Name: "flaky"}},
+				{Task: &atc.TaskPlan{Name: "flaky"}},
+			}
+			plan := atc.Plan{
+				OnFailure: &atc.OnFailurePlan{
+					Step: atc.Plan{Do: &atc.DoPlan{
+						get,
+						{InParallel: &atc.InParallelPlan{Steps: []atc.Plan{task, put}}},
+						{Timeout: &atc.TimeoutPlan{Step: atc.Plan{Retry: &attempts}}},
+					}},
+					Next: hook,
+				},
+			}
+
+			Expect(plan.WithoutRepeatOnNodeLoss()).To(Succeed())
+
+			steps := *plan.OnFailure.Step.Do
+			Expect(steps[0].Get.NoRepeatOnNodeLoss).To(BeTrue())
+			Expect(steps[1].InParallel.Steps[0].Task.NoRepeatOnNodeLoss).To(BeTrue())
+			Expect(steps[1].InParallel.Steps[1].Put.NoRepeatOnNodeLoss).To(BeTrue())
+			for _, attempt := range *steps[2].Timeout.Step.Retry {
+				Expect(attempt.Task.NoRepeatOnNodeLoss).To(BeTrue())
+			}
+			Expect(plan.OnFailure.Next.Task.NoRepeatOnNodeLoss).To(BeTrue())
+		})
+	})
+
+	Describe("Plan.WithoutRepeatOnNodeLoss over an across", func() {
+		It("marks the steps of the across's template, and leaves its vars to be interpolated", func() {
+			template, err := json.Marshal(atc.Plan{
+				ID:   "sub",
+				Task: &atc.TaskPlan{Name: "unit-((.:version))", Vars: atc.Params{"v": "((.:version))"}},
+			})
+			Expect(err).NotTo(HaveOccurred())
+			plan := atc.Plan{Across: &atc.AcrossPlan{
+				Vars:            []atc.AcrossVar{{Var: "version", Values: []any{"1", "2"}}},
+				SubStepTemplate: string(template),
+			}}
+
+			Expect(plan.WithoutRepeatOnNodeLoss()).To(Succeed())
+
+			var substep atc.Plan
+			Expect(json.Unmarshal([]byte(plan.Across.SubStepTemplate), &substep)).To(Succeed())
+			Expect(substep.ID).To(Equal(atc.PlanID("sub")))
+			Expect(substep.Task.NoRepeatOnNodeLoss).To(BeTrue())
+			Expect(substep.Task.Name).To(Equal("unit-((.:version))"))
+			Expect(substep.Task.Vars).To(Equal(atc.Params{"v": "((.:version))"}))
+		})
+	})
+
 	Describe("MaxInFlight", func() {
 		It("returns the raw MaxInFlight if set", func() {
 			jobConfig := atc.JobConfig{
