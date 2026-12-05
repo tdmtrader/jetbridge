@@ -114,8 +114,9 @@ func TestTheJobStepRuntimeRendersItsFlagsAndGrants(t *testing.T) {
 	}
 }
 
-// With the policies on, a step pod may reach the web's HTTP port for its
-// envelope and the web admits it, in either namespace arrangement.
+// With the policies on, a step pod may reach the web for its envelope and the
+// web admits it. Which port, in either namespace arrangement, is
+// TestBothNetworkPoliciesLetStepPodsToTheStepChannel's.
 func TestTheJobStepRuntimeOpensTheEnvelopePathInBothNetworkPolicies(t *testing.T) {
 	rendered := render(t, "kubernetes.stepRuntime=job", "networkPolicy.enabled=true",
 		"networkPolicy.taskEgressTo[0].ipBlock.cidr=10.0.0.0/8")
@@ -133,7 +134,7 @@ func TestTheJobStepRuntimeOpensTheEnvelopePathInBothNetworkPolicies(t *testing.T
 		}
 	}
 	if !admitsWorkers {
-		t.Error("the web policy does not admit step pods on the envelope port")
+		t.Error("the web policy does not admit step pods")
 	}
 	reachesWeb := false
 	for _, rule := range egress.Spec.Egress {

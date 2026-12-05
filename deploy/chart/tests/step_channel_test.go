@@ -296,10 +296,9 @@ func TestTheStepChannelServiceHoldsOnlyWebPodsStartedWithItsHost(t *testing.T) {
 
 // With the policies on, a step pod reaches the web on the step channel's
 // port, in either namespace arrangement, and only step pods are admitted to
-// it: the rule for the UI's and TSA's callers does not name it.
-//
-// While step Jobs built with a plain-HTTP step envelope URL may still run,
-// both policies let a step pod through to the HTTP port as well.
+// it: the rule for the UI's and TSA's callers does not name it. The step
+// channel is all of the web these two rules let a step pod to: neither names
+// the HTTP port.
 func TestBothNetworkPoliciesLetStepPodsToTheStepChannel(t *testing.T) {
 	for name, sets := range map[string][]string{
 		"one namespace":    nil,
@@ -360,10 +359,10 @@ func TestBothNetworkPoliciesLetStepPodsToTheStepChannel(t *testing.T) {
 	}
 }
 
-// stepPodWebPorts are the web's ports a step pod may reach under the job
-// step runtime, in order.
+// stepPodWebPorts are the web's ports the step pod rules name under the job
+// step runtime.
 func stepPodWebPorts() []int {
-	return []int{8080, stepChannelPort}
+	return []int{stepChannelPort}
 }
 
 // The chart lets an operator place the web's TLS and metrics listeners. Under
