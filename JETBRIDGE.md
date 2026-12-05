@@ -82,6 +82,11 @@ stderr separation, which standard Concourse gets from Garden's process API.
 This is what makes `fly intercept` work — the pause pod stays running after
 the command exits, and `fly intercept` execs a new shell into it.
 
+That is the `exec` step runtime, the default. Under
+`--kubernetes-step-runtime=job` a step's command is in its pod's spec and the
+web takes no intercept: `fly intercept` is refused before a session starts (see
+[fly intercept not working](#fly-intercept-not-working)).
+
 #### When the pause pod dies before the step starts
 
 A pause pod can be taken away between being created and being exec'd into: the
@@ -121,7 +126,8 @@ is best-effort — failures are logged and do not block the rest of the sweep.
 ## What Didn't Change
 
 - **fly CLI**: Works identically. `fly set-pipeline`, `fly builds`,
-  `fly intercept`, `fly execute` all work.
+  `fly intercept`, `fly execute` all work. The one exception is `fly intercept`
+  under `--kubernetes-step-runtime=job`, which the web refuses.
 - **Pipeline YAML**: Core syntax unchanged. New optional fields added (see below).
 - **Resource types**: Base resource types (git, time, registry-image, s3,
   etc.) are mapped to their standard Docker images.
@@ -533,6 +539,27 @@ server dropped the log follow connection.
 `fly intercept` works by exec-ing into the pause pod. If the reaper has
 already cleaned up the pod, intercept will fail. Increase the GC grace
 period (`--gc-hijack-grace-period`) or intercept while the build is still running.
+
+**Symptoms**: `fly intercept` fails with `409 Conflict: intercept refused for
+container "<handle>": this web runs steps under the job step runtime ...`.
+
+The web runs with `--kubernetes-step-runtime=job` (chart:
+`kubernetes.stepRuntime: job`). Under it the web takes no intercept, into any
+pod: a step Job's, a pause pod left from before a switch to `job`, or a Run's.
+The refusal is an HTTP 409 answered before a session starts, and it holds
+whichever container was chosen. Debug the step with `kubectl exec` under your
+own Kubernetes permissions instead, while its pod is still there; the refusal
+prints both commands with the namespace and the handle filled in:
+
+```bash
+kubectl -n <step namespace> get pods -l concourse.ci/handle=<handle>
+kubectl -n <step namespace> exec -it <pod> -c main -- sh
+```
+
+A step Job's pod ends when its command does, so there is a running container to
+exec into only while the step runs. A `fly` older than this release prints only
+`409 Conflict websocket: bad handshake`. `--intercept-idle-timeout` and the
+intercept grace period apply to the `exec` step runtime only.
 
 ### Pods not being cleaned up
 

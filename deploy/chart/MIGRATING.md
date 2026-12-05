@@ -431,7 +431,8 @@ Run's exact execution is failed the same way but not deleted. A step that had
 already finished when the web came back keeps its result, read with no
 admission, since nothing runs. A pod nothing comes back to keeps running until
 its build ends, and `fly intercept` into a pod made before the switch is still
-allowed. So after switching to `granted`, run `hack/step-pod-audit pods` and
+allowed (on the `exec` step runtime; `kubernetes.stepRuntime: job` refuses
+every intercept). So after switching to `granted`, run `hack/step-pod-audit pods` and
 delete the privileged pods it lists beyond a grant (or abort their builds)
 before reading the audit as the gate's. To back out, set `any` (or remove the
 value) and sync.

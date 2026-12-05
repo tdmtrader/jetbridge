@@ -97,7 +97,9 @@ is refused the same way but neither deleted nor replaced; a resumed exact
 step Job gets no step envelope, so its launcher gives up without running the
 command unless a later web admits it. A step that finished keeps its result
 with no admission: nothing runs. Under `any` nothing is re-admitted or looked
-up. `fly intercept` is not a step and is not re-admitted.
+up. `fly intercept` is not a step and is not re-admitted: on the `exec` step
+runtime it execs into a live pod as it stands, and on `job` it is refused
+whatever the pod (see **Step runtime**).
 _Avoid_: re-check (of a step pod's privilege)
 
 **Check eligibility**:
@@ -148,6 +150,10 @@ the command from its own spec under the launcher. One value per web
 executions included: under `job` an exact execution is a step Job
 ([ADR-0018](../../../docs/adr/0018-under-the-job-step-runtime-an-exact-execution-is-a-step-job.md)).
 A step belongs to the step runtime that started it (see **Runtime switch**).
+`fly intercept` is the `exec` step runtime's: a web on `job` refuses it for
+every container, before a session starts and whichever runtime made the pod,
+and the operator debugs with `kubectl exec` under their own Kubernetes
+permissions.
 _Avoid_: exec mode, job mode (as nouns), runtime flag
 
 **Runtime switch**:
@@ -241,7 +247,8 @@ _Avoid_: result file, stdout file
 The `exec` step runtime's step pod, for every step under that runtime and for
 none under `job`: started with a trap-and-sleep command so
 the web can exec the real command into it, and `fly intercept` can exec a
-shell later. A capture-selected
+shell later (only while the web is on `exec`: a web switched to `job` refuses
+an intercept into a pause pod it finds). A capture-selected
 task's pause pod is deleted gracefully once the node acknowledges its outcome,
 so the capture's seal sees it terminate; its result is then recovered from the
 node's ledger. Any other task of a Run, without sidecars, has its pause
