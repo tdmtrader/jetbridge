@@ -23,3 +23,12 @@ var PlansUnder = plansUnder
 func SetLostExecutions(build builds.Runnable, closer LostExecutionCloser) {
 	build.(*engineBuild).lostExecutions = closer
 }
+
+// SetLostExecutionsAbortInterval overrides how often a build that is asking
+// about its executions looks for an abort, and returns a func that restores
+// it.
+func SetLostExecutionsAbortInterval(d time.Duration) func() {
+	previous := lostExecutionsAbortInterval
+	lostExecutionsAbortInterval = d
+	return func() { lostExecutionsAbortInterval = previous }
+}

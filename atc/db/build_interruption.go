@@ -47,17 +47,6 @@ type InterruptedBuild struct {
 	// does not reach every step it reached before. Such a build is never
 	// rerun automatically either.
 	EarlierPodMayBeAlive string
-	// EndedOtherwise is the status the build ends with when something other
-	// than the interruption ended it too: errored for a reason of its own, or
-	// failed. Empty for a build the interruption alone ended, which ends
-	// errored.
-	//
-	// It is given only with CommandMayBeAlive or EarlierPodMayBeAlive: such a
-	// build is finished as any build of that status is -- it is not rerun,
-	// and it is not an interrupted build -- but it keeps the word that a lost
-	// run of it may be alive, for whatever would run something in its Run's
-	// place (atc.BuildInterruption.EndedOtherwise).
-	EndedOtherwise BuildStatus
 }
 
 // interruptedFinish is a finish by an interruption, carried into the
@@ -93,9 +82,6 @@ type interruptedFinish struct {
 //     dead, or whose pods could not be asked about;
 //   - for a job that says `repeat_on_node_loss: false`, or whose config
 //     cannot be read to tell;
-//   - for a build that something else ended too (EndedOtherwise), which
-//     ends with that status and keeps only the word that a lost run of it
-//     may be alive;
 //   - for a job that is paused or no longer in its pipeline, or whose
 //     pipeline is paused or archived: nothing reruns it later either;
 //   - once InterruptionReruns automatic reruns of the original exist.
@@ -127,11 +113,7 @@ func (b *build) FinishInterrupted(ended InterruptedBuild) (InterruptionRerun, er
 		}
 	}
 
-	status := BuildStatusErrored
-	if ended.EndedOtherwise != "" {
-		status = ended.EndedOtherwise
-	}
-	if err := b.finish(context.Background(), status, nil, lost); err != nil {
+	if err := b.finish(context.Background(), BuildStatusErrored, nil, lost); err != nil {
 		return InterruptionRerun{}, err
 	}
 	return lost.outcome, nil
@@ -142,9 +124,7 @@ func (b *build) FinishInterrupted(ended InterruptedBuild) (InterruptionRerun, er
 // log what it did. It takes the job's row, after the build's, and holds it
 // while it counts the reruns already made and adds one.
 func (b *build) rerunInterrupted(tx Tx, lost *interruptedFinish) error {
-	// A build something else ended too is not an interrupted build: it is
-	// not rerun, and is told nothing.
-	if b.jobID == 0 || lost.EndedOtherwise != "" {
+	if b.jobID == 0 {
 		return nil
 	}
 
@@ -282,7 +262,6 @@ func interruptedRuns(tx Tx, originalID int) (string, error) {
 		SELECT name, COALESCE(interruption->>'reason', ''), COALESCE(interruption->>'pod', ''), COALESCE(interruption->>'node', '')
 		FROM builds
 		WHERE (id = $1 OR rerun_of = $1 OR rerun_of_old = $1) AND interruption IS NOT NULL
-			AND interruption->>'ended_otherwise' IS NULL
 		ORDER BY id
 	`, originalID)
 	if err != nil {

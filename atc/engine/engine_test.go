@@ -90,15 +90,24 @@ func (b *pendingOutputBuild) finishes() []db.BuildStatus {
 type scriptedLostExecutions struct {
 	closed db.ClosedLostRunExecutions
 	err    error
+	// during runs while the build is being asked about, under the context
+	// the asking was given.
+	during func(context.Context)
 
 	mu     sync.Mutex
 	builds []int
 }
 
-func (s *scriptedLostExecutions) CloseLost(_ context.Context, buildID int) (db.ClosedLostRunExecutions, error) {
+func (s *scriptedLostExecutions) CloseLost(ctx context.Context, buildID int) (db.ClosedLostRunExecutions, error) {
+	if s.during != nil {
+		s.during(ctx)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.builds = append(s.builds, buildID)
+	if ctx.Err() != nil {
+		return db.ClosedLostRunExecutions{}, ctx.Err()
+	}
 	return s.closed, s.err
 }
 
@@ -753,10 +762,10 @@ var _ = Describe("Engine", func() {
 												waitGroup.Wait()
 												Expect(realBuild.Reload()).To(BeTrue())
 												Expect(realBuild.Status()).To(Equal(db.BuildStatusErrored))
-												Expect(realBuild.Interruption()).To(Equal(&atc.BuildInterruption{
-													Reason: "preempted", Pod: "task-abc", Node: "spot-1", CommandStarted: true,
-													LostRunMayBeAlive: true, EndedOtherwise: true,
-												}))
+												Expect(realBuild.Interruption()).To(BeNil())
+												var alive bool
+												Expect(fixture.Conn.QueryRow(`SELECT lost_run_may_be_alive FROM builds WHERE id = $1`, realBuild.ID()).Scan(&alive)).To(Succeed())
+												Expect(alive).To(BeTrue())
 											})
 										})
 									})
@@ -775,7 +784,6 @@ var _ = Describe("Engine", func() {
 											Expect(realBuild.Reload()).To(BeTrue())
 											Expect(realBuild.Interruption()).NotTo(BeNil())
 											Expect(realBuild.Interruption().LostRunMayBeAlive).To(BeTrue())
-											Expect(realBuild.Interruption().EndedOtherwise).To(BeFalse())
 										})
 									})
 
@@ -792,6 +800,59 @@ var _ = Describe("Engine", func() {
 											Expect(realBuild.Reload()).To(BeTrue())
 											Expect(realBuild.Interruption()).NotTo(BeNil())
 											Expect(realBuild.Interruption().LostRunMayBeAlive).To(BeTrue())
+										})
+									})
+
+									// Asking can take two minutes an execution. A
+									// person who aborts the build meanwhile gets an
+									// aborted build, not one ended by an interruption
+									// whose Run is then admitted again.
+									Context("when the build is aborted while the web is asking", func() {
+										abort := func() {
+											defer GinkgoRecover()
+											handle, _, err := fixture.BuildFactory.Build(realBuild.ID())
+											Expect(err).NotTo(HaveOccurred())
+											Expect(handle.MarkAsAborted()).To(Succeed())
+										}
+
+										Context("and the asking then closes the execution as lost", func() {
+											BeforeEach(func() {
+												closer.during = func(context.Context) { abort() }
+												pending.answers = []error{atc.ErrRunExecutionOpen}
+											})
+
+											It("finishes the build aborted, with no interruption recorded", func() {
+												waitGroup.Wait()
+												Expect(pending.finishes()).To(Equal([]db.BuildStatus{db.BuildStatusErrored, db.BuildStatusAborted}))
+												Expect(realBuild.Reload()).To(BeTrue())
+												Expect(realBuild.Status()).To(Equal(db.BuildStatusAborted))
+												Expect(realBuild.Interruption()).To(BeNil())
+											})
+										})
+
+										Context("and the asking is still waiting", func() {
+											var stopped chan struct{}
+
+											BeforeEach(func() {
+												restore := SetLostExecutionsAbortInterval(10 * time.Millisecond)
+												DeferCleanup(restore)
+												stopped = make(chan struct{})
+												closer.during = func(ctx context.Context) {
+													abort()
+													select {
+													case <-ctx.Done():
+														close(stopped)
+													case <-time.After(30 * time.Second):
+													}
+												}
+												closer.closed = db.ClosedLostRunExecutions{Open: 1}
+											})
+
+											It("stops the wait and takes the aborted finish", func() {
+												waitGroup.Wait()
+												Expect(stopped).To(BeClosed())
+												Expect(pending.finishes()).To(Equal([]db.BuildStatus{db.BuildStatusErrored, db.BuildStatusAborted}))
+											})
 										})
 									})
 
@@ -851,40 +912,98 @@ var _ = Describe("Engine", func() {
 								})
 							})
 
+							// A lost run that may be alive is the build's word
+							// whatever it ends as. It is written when a step
+							// says it, not with the status.
 							Context("when a step left a lost run that may be alive and the build ended for another reason", func() {
 								stuck := runtime.NewInterruptionError(
 									runtime.Interruption{Reason: runtime.InterruptionNodeLost, Pod: "task-abc", Node: "spot-1", CommandStarted: true},
 									runtime.ErrEarlierRunMayBeAlive)
+
+								saysMayBeAlive := func() bool {
+									GinkgoHelper()
+									var alive bool
+									Expect(fixture.Conn.QueryRow(`SELECT lost_run_may_be_alive FROM builds WHERE id = $1`, realBuild.ID()).Scan(&alive)).To(Succeed())
+									return alive
+								}
+								told := func(ok bool, err error) func(context.Context, exec.RunState) (bool, error) {
+									return func(ctx context.Context, _ exec.RunState) (bool, error) {
+										exec.NoteLostRunMayBeAlive(ctx)
+										return ok, err
+									}
+								}
 
 								Context("and it errored for a reason of its own beside it", func() {
 									BeforeEach(func() {
 										fakeStep.RunReturns(false, errors.Join(stuck, errors.New("nope")))
 									})
 
-									It("is errored like any other, and says a lost run of it may be alive", func() {
+									It("is errored like any other, not ended by the interruption, and says a lost run of it may be alive", func() {
 										waitGroup.Wait()
 										Expect(realBuild.Reload()).To(BeTrue())
 										Expect(realBuild.Status()).To(Equal(db.BuildStatusErrored))
-										Expect(realBuild.Interruption()).To(Equal(&atc.BuildInterruption{
-											Reason: "node_lost", Pod: "task-abc", Node: "spot-1", CommandStarted: true,
-											LostRunMayBeAlive: true, EndedOtherwise: true,
-										}))
+										Expect(realBuild.Interruption()).To(BeNil())
+										Expect(saysMayBeAlive()).To(BeTrue())
 									})
 								})
 
-								Context("and it failed, a step of it having been told of one and given no error", func() {
+								for _, ending := range []struct {
+									as     string
+									ok     bool
+									err    error
+									status db.BuildStatus
+								}{
+									{"failed", false, nil, db.BuildStatusFailed},
+									// A try around a waited run_pipeline step.
+									{"succeeded", true, nil, db.BuildStatusSucceeded},
+									{"errored for a reason of its own", false, errors.New("nope"), db.BuildStatusErrored},
+									{"was aborted", false, context.Canceled, db.BuildStatusAborted},
+								} {
+									Context("and it "+ending.as+", a step of it having been told of one and given no error of it", func() {
+										BeforeEach(func() {
+											fakeStep.RunStub = told(ending.ok, ending.err)
+										})
+
+										It("ends as it would have, and says a lost run of it may be alive", func() {
+											waitGroup.Wait()
+											Expect(realBuild.Reload()).To(BeTrue())
+											Expect(realBuild.Status()).To(Equal(ending.status))
+											Expect(realBuild.Interruption()).To(BeNil())
+											Expect(saysMayBeAlive()).To(BeTrue())
+										})
+									})
+								}
+
+								// What the engine keeps of it in memory ends with
+								// the web. A web that runs the build again reads
+								// the row: the run that replays may find nothing
+								// of what the one before it could not show dead.
+								Context("and a web before this one had written it, and this one's run of the build ends on an interruption alone", func() {
 									BeforeEach(func() {
-										fakeStep.RunStub = func(ctx context.Context, _ exec.RunState) (bool, error) {
-											exec.NoteLostRunMayBeAlive(ctx)
-											return false, nil
-										}
+										Expect(realBuild.NoteLostRunMayBeAlive()).To(Succeed())
+										fakeStep.RunReturns(false, runtime.NewInterruptionError(
+											runtime.Interruption{Reason: runtime.InterruptionNodeLost, Pod: "task-def", Node: "spot-2"},
+											errors.New("pod interrupted: node_lost")))
 									})
 
-									It("is failed, and says a lost run of it may be alive", func() {
+									It("is ended by the interruption as a build whose lost run may be alive, and is not rerun", func() {
 										waitGroup.Wait()
 										Expect(realBuild.Reload()).To(BeTrue())
-										Expect(realBuild.Status()).To(Equal(db.BuildStatusFailed))
-										Expect(realBuild.Interruption()).To(Equal(&atc.BuildInterruption{LostRunMayBeAlive: true, EndedOtherwise: true}))
+										Expect(realBuild.Status()).To(Equal(db.BuildStatusErrored))
+										Expect(realBuild.Interruption()).NotTo(BeNil())
+										Expect(realBuild.Interruption().LostRunMayBeAlive).To(BeTrue())
+										Expect(saysMayBeAlive()).To(BeTrue())
+									})
+								})
+
+								Context("and no step of it was told of one", func() {
+									BeforeEach(func() {
+										fakeStep.RunReturns(true, nil)
+									})
+
+									It("says nothing", func() {
+										waitGroup.Wait()
+										Expect(saysMayBeAlive()).To(BeFalse())
 									})
 								})
 							})
@@ -1409,13 +1528,23 @@ var _ = Describe("Engine", func() {
 												Expect(realBuild.Reload()).To(BeTrue())
 												Expect(realBuild.Status()).To(Equal(db.BuildStatusSucceeded))
 											})
+
+											It("says, of the build that succeeded beside the sibling's pod, that a lost run of it may be alive", func() {
+												waitGroup.Wait()
+												var alive bool
+												Expect(fixture.Conn.QueryRow(`SELECT lost_run_may_be_alive FROM builds WHERE id = $1`, realBuild.ID()).Scan(&alive)).To(Succeed())
+												Expect(alive).To(BeTrue())
+											})
 										})
 
 										Context("with every pod of that attempt known dead", func() {
-											It("goes on to the next attempt", func() {
+											It("goes on to the next attempt, and asks about the build's pods again as it ends", func() {
 												waitGroup.Wait()
 												Expect(attempt2.RunCallCount()).To(Equal(1))
-												Expect(stepPods.builds()).To(Equal([]int{realBuild.ID()}))
+												Expect(stepPods.builds()).To(Equal([]int{realBuild.ID(), realBuild.ID()}))
+												var alive bool
+												Expect(fixture.Conn.QueryRow(`SELECT lost_run_may_be_alive FROM builds WHERE id = $1`, realBuild.ID()).Scan(&alive)).To(Succeed())
+												Expect(alive).To(BeFalse())
 											})
 										})
 									})

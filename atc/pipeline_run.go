@@ -63,7 +63,8 @@ type RunInterruption struct {
 	LostRunMayBeAlive bool `json:"lost_run_may_be_alive,omitempty"`
 	// EndedOtherwise is true when something other than interruptions ended
 	// the Run too: a build of it errored for a reason of its own, failed or
-	// was aborted. Such a Run is not an interrupted Run, and nothing is
+	// was aborted, or the Run succeeded past a step that swallowed the
+	// loss. Such a Run is not an interrupted Run, and nothing is
 	// admitted in its place on account of an interruption. It keeps this
 	// record for one thing only: a lost run of it may be alive
 	// (LostRunMayBeAlive), which holds whatever ended the Run, and which
