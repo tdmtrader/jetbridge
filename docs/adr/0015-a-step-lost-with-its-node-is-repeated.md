@@ -42,14 +42,37 @@ interrupted.
   image) does not multiply the budget: the inner step's spent repeats end the
   outer one.
 - **Another node.** The repeat's pod is required, by node affinity, to keep
-  off every node that took an earlier run. The requirement is dropped only
-  when the artifact daemons' endpoints show that every ready daemon is on a
-  lost node, which is a cluster with nowhere else to run.
-- **One pod at a time.** Before the repeat runs, the earlier run's Job (`job`
-  step runtime) or pause pod (`exec` step runtime) is deleted and its pod is
-  seen gone or force-deleted. The repeat has the same handle, names and step
-  directory as the run it replaces; the lost run's step directory is deleted
-  from a lost node that still answers.
+  off every node that took an earlier run, when another node can take it. A
+  node can take it when it exists, is Ready and schedulable, carries the
+  required step node label if one is configured, and has a ready artifact
+  daemon. When only a lost node can (one node, back and ready) the repeat is
+  let back onto it. When no node can, the repeat is not started and the step
+  ends at once. Taints and capacity are not judged: a repeat's pod that is
+  never scheduled waits out the scheduling timeout and ends the same way.
+- **One command at a time.** The earlier run's Job (`job` step runtime) or
+  pause pod (`exec` step runtime) is deleted, without force, and the repeat
+  runs only once that run is known dead: its pod is terminal; or its pod has
+  left the API, which an unforced deletion does only when the kubelet
+  confirms the containers ended; or its Node object no longer exists. Only a
+  terminal pod or one whose node is gone is removed by force. A pod that has
+  not ended after its termination grace and fifteen seconds, on a node that
+  still exists, is left as it is and the step is not run again: it ends
+  errored and says the node may still be running the command.
+- **A repeat that was not started keeps the cause.** In each of those cases,
+  and when what the earlier run left cannot be removed, the step's error is
+  still the interruption (`runtime.InterruptionOf`), with why the repeat did
+  not run.
+- **Whose Job it is.** The repeat has the same handle, names and step
+  directory as the run it replaces. Each run of a repeat has an ID of its
+  own, carried on its Job or pod, and a repeat replaces any Job or pod that
+  does not carry its ID, whatever repeat number that one has: a web that
+  restarted counts from 1 again. A step that runs inside another (a task's
+  image check) has repeats of its own and never the outer step's. The lost
+  run's step directory is deleted from a lost node that still answers.
+- **A check.** A check runs its command again inside the step, holding the
+  check lock and past the interval gate it passed once, and tells the
+  resource's scope the check ended once, when the step ends. Run again from
+  the top it would find a check that had just ended and run nothing.
 - **An input lost with the node.** A repeat whose inputs cannot be fetched,
   because the only copy was on the lost node, is not repeated further. The
   step ends errored, says the input was lost with the node, and keeps the
@@ -69,9 +92,14 @@ interrupted.
 
 The removed retry inferred a lost pod from an error's text and could not tell
 a dead command from a slow one. An interruption is read from structured pod
-state only, and the repeat deletes the earlier pod and waits for it to be gone
-before anything runs. The loss of the pod is the proof the first command is
-dead; the repeat is a second command, never a second copy of a live one.
+state only. That state says the pod was being taken, not that its command has
+ended: a pause pod being deleted on a node that stopped answering is an
+interruption while the command may still run. So the repeat does not take the
+interruption as the proof. It deletes the earlier pod without force and runs
+only when the pod is terminal, has left the API, or has no node left to run
+on; it never forces away a pod whose node still exists, and when it cannot
+show the first command dead it does not run. The repeat is a second command,
+never a second copy of a live one.
 
 What the proof does not cover is what the first command did before it died. A
 put may have pushed; a task may have deployed. The owner ruled that the
@@ -91,6 +119,10 @@ outcome is asked of the ledger, not inferred.
   repeat happens inside the step, in the web process that is running it.
 - The repeat count is held in memory by the running step. A web that restarts
   mid-step resumes the step with a new budget.
+- A node that stops answering without being removed leaves its pod neither
+  terminal nor gone. The step waits out the grace and ends errored; nothing
+  is repeated until the Node object is deleted. On clouds that remove a
+  preempted node this is the short window before removal.
 - Each run has the step's own `timeout:`; three runs can take three times as
   long as one.
 - A lost node that is unreachable when the repeat is set up keeps the lost
