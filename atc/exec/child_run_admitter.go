@@ -62,6 +62,13 @@ type ChildRunRequest struct {
 	// its own. A step asks for one only after it has observed the run
 	// before it terminal, so one child of a call runs at a time.
 	Readmission int
+
+	// ReattachOnly asks for the run already admitted for this Readmission
+	// and admits none: the answer for a call that has none is a ChildRun
+	// that says Absent. It is how a step that would admit no further run
+	// in place of an interrupted one still finds the run a web before it
+	// admitted, which it is always attached to again.
+	ReattachOnly bool
 }
 
 // ChildRun is the admitted run, in the terms the step reports it in.
@@ -70,10 +77,14 @@ type ChildRunRequest struct {
 // from: the id is a primary key nothing outside the database is addressed by,
 // and the number is the ordinal a person sees in the web and passes to fly.
 // Replayed distinguishes a run this call admitted from one it found.
+//
+// Absent answers a ReattachOnly request for which no run was ever admitted:
+// there is no run, and none was admitted by the asking.
 type ChildRun struct {
 	RunID    int
 	Number   int
 	Replayed bool
+	Absent   bool
 }
 
 // ChildRunObservation is a step asking after the child run it admitted, as

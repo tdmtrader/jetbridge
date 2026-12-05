@@ -3,6 +3,8 @@ package exec
 import (
 	"context"
 	"errors"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -30,14 +32,29 @@ type LostRuns struct {
 	// within is the record this one is a part of: the build's, for the
 	// record of one attempt of a step (lostRunsOfAttempt).
 	within *LostRuns
+	// told is called the first time the record is told of such a run
+	// (OnMayBeAlive).
+	told func()
 }
 
 // note records a lost run left possibly alive, here and in every record this
 // one is a part of.
 func (l *LostRuns) note() {
 	for ; l != nil; l = l.within {
-		l.mayBeAlive.Store(true)
+		if l.mayBeAlive.CompareAndSwap(false, true) && l.told != nil {
+			l.told()
+		}
 	}
+}
+
+// OnMayBeAlive has tell called, once, when a step first says it leaves a lost
+// run that may be alive: on the step's goroutine, before the step returns.
+// It is how the build keeps the word whatever it ends as -- a build that
+// succeeds past a `try`, one that is aborted, one whose Run is cancelled and
+// finished by something other than the web running it. It is set before the
+// build's steps run.
+func (l *LostRuns) OnMayBeAlive(tell func()) {
+	l.told = tell
 }
 
 // lostRunsOfAttempt is ctx under which the steps of one attempt of
@@ -211,27 +228,59 @@ func (l *LostRuns) earlierPodMayBeAlive(ctx context.Context, under []atc.PlanID,
 }
 
 // childReadmissions counts, for the attempts of one `attempts:`, the Runs a
-// waited run_pipeline step admitted in place of interrupted ones, by the
-// template it runs. Each attempt is a call of its own with a count of its
-// own (ChildRunRequest.Readmission); this is what keeps the budget
+// waited run_pipeline step admitted in place of interrupted ones. Each
+// attempt is a call of its own with a count of its own
+// (ChildRunRequest.Readmission); this is what keeps the budget
 // (atc.InterruptedRunReadmissions) the step's and not each attempt's.
 //
+// The count is the step's and no other's: two run_pipeline steps under the
+// same `attempts:` are two steps, whatever template each runs. A step is told
+// from the others by where its plan is among its attempt's (site), which is
+// the same place in every attempt.
+//
 // It is rebuilt, not stored: a web that restarted runs the attempts again in
-// order, each re-attaches to the runs it had, and counts them here again.
+// order, each re-attaches to the runs it had, and counts them here again. The
+// attempts of one step run one after another, so the count a step reads does
+// not depend on the order its siblings are replayed in.
 type childReadmissions struct {
+	counts *childReadmissionCounts
+	// within names the `attempts:` this one is inside an attempt of, for
+	// the steps of an `attempts:` inside another: "" for the outermost.
+	within string
+	// places is where each plan of the attempt is among the attempt's
+	// plans.
+	places map[atc.PlanID]int
+}
+
+type childReadmissionCounts struct {
 	mu      sync.Mutex
 	counted map[string]int
 }
 
 type childReadmissionsKey struct{}
 
-// withChildReadmissions is ctx under which the attempts of one `attempts:`
-// share one count. Attempts inside attempts share the outermost.
-func withChildReadmissions(ctx context.Context) context.Context {
-	if _, ok := ctx.Value(childReadmissionsKey{}).(*childReadmissions); ok {
-		return ctx
+// countsOfAttempts is the counts the attempts of one `attempts:` share: the
+// outermost's, for one inside an attempt of another.
+func countsOfAttempts(ctx context.Context) *childReadmissionCounts {
+	if outer, ok := ctx.Value(childReadmissionsKey{}).(*childReadmissions); ok {
+		return outer.counts
 	}
-	return context.WithValue(ctx, childReadmissionsKey{}, &childReadmissions{counted: map[string]int{}})
+	return &childReadmissionCounts{counted: map[string]int{}}
+}
+
+// withChildReadmissions is ctx under which the steps of one attempt, whose
+// plans are plans, count in counts with the steps in the same places of the
+// other attempts. first is the plans of the first attempt, which names an
+// `attempts:` inside an attempt of another by where it is in that one.
+func withChildReadmissions(ctx context.Context, counts *childReadmissionCounts, first, plans []atc.PlanID) context.Context {
+	attempt := &childReadmissions{counts: counts, places: make(map[atc.PlanID]int, len(plans))}
+	for place, plan := range plans {
+		attempt.places[plan] = place
+	}
+	if outer, ok := ctx.Value(childReadmissionsKey{}).(*childReadmissions); ok && len(first) > 0 {
+		attempt.within = outer.site(first[0]) + "."
+	}
+	return context.WithValue(ctx, childReadmissionsKey{}, attempt)
 }
 
 // childReadmissionsOf is the count the step's attempts share, nil for a step
@@ -241,23 +290,43 @@ func childReadmissionsOf(ctx context.Context) *childReadmissions {
 	return shared
 }
 
-// spent is how many Runs of the template were admitted in place of
-// interrupted ones, in every attempt so far; own is the calling attempt's
-// count, which is all there is for a step not under `attempts:`.
-func (c *childReadmissions) spent(template string, own int) int {
+// site names the step of plan across the attempts: where the plan is among
+// its attempt's. A plan made while the build runs -- the steps an across
+// makes -- has the id of one of the attempt's plans before a "/", and is
+// named by that plan's place and what follows. A plan the attempt was not
+// told of is named by its id, and counts on its own.
+func (c *childReadmissions) site(plan atc.PlanID) string {
+	if place, ok := c.places[plan]; ok {
+		return c.within + strconv.Itoa(place)
+	}
+	id := string(plan)
+	for cut := strings.LastIndex(id, "/"); cut > 0; cut = strings.LastIndex(id[:cut], "/") {
+		if place, ok := c.places[atc.PlanID(id[:cut])]; ok {
+			return c.within + strconv.Itoa(place) + id[cut:]
+		}
+	}
+	return c.within + "plan " + id
+}
+
+// spent is how many Runs the step of plan admitted in place of interrupted
+// ones, in every attempt so far; own is the calling attempt's count, which is
+// all there is for a step not under `attempts:`.
+func (c *childReadmissions) spent(plan atc.PlanID, own int) int {
 	if c == nil {
 		return own
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.counted[template]
+	c.counts.mu.Lock()
+	defer c.counts.mu.Unlock()
+	return c.counts.counted[c.site(plan)]
 }
 
-func (c *childReadmissions) admitted(template string) {
+// admitted counts a Run the step of plan admitted, or found already admitted,
+// in place of an interrupted one.
+func (c *childReadmissions) admitted(plan atc.PlanID) {
 	if c == nil {
 		return
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.counted[template]++
+	c.counts.mu.Lock()
+	defer c.counts.mu.Unlock()
+	c.counts.counted[c.site(plan)]++
 }

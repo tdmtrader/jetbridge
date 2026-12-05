@@ -128,15 +128,20 @@ var _ = Describe("RunPipelineStep", func() {
 		planID = "58"
 
 		observeInterval time.Duration
+		stopWait        time.Duration
+		lostRuns        *exec.LostRuns
 	)
 
 	BeforeEach(func() {
 		observeInterval = exec.RunPipelineObserveInterval
 		exec.RunPipelineObserveInterval = time.Millisecond
+		stopWait = exec.RunPipelineStopWait
+		exec.RunPipelineStopWait = 50 * time.Millisecond
 
 		testLogger = lagertest.NewTestLogger("run-pipeline-action-test")
 		ctx, cancel = context.WithCancel(context.Background())
 		ctx = lagerctx.NewContext(ctx, testLogger)
+		ctx, lostRuns = exec.WithLostRuns(ctx)
 
 		fixture = useExecDB()
 		currentTeam, currentPipeline, currentJob, realBuild = createExecJobBuild(
@@ -181,6 +186,7 @@ var _ = Describe("RunPipelineStep", func() {
 	AfterEach(func() {
 		cancel()
 		exec.RunPipelineObserveInterval = observeInterval
+		exec.RunPipelineStopWait = stopWait
 	})
 
 	JustBeforeEach(func() {
@@ -361,8 +367,56 @@ var _ = Describe("RunPipelineStep", func() {
 
 				It("says so on stderr without the fault, and still returns the context's error", func() {
 					Expect(errors.Is(stepErr, context.Canceled)).To(BeTrue())
-					Expect(execBuildLog(fixture, realBuild, event.OriginSourceStderr)).To(Equal(
+					Expect(execBuildLog(fixture, realBuild, event.OriginSourceStderr)).To(HavePrefix(
 						"failed to cancel run #7\n"))
+				})
+			})
+
+			// The wait is cut short by more than an abort: a `timeout` over
+			// the step, a sibling that failed in a fail-fast in_parallel. The
+			// build goes on past the step, and so does whatever waits on its
+			// Run. The child it asked to stop is looked at until it ends, for
+			// what it says of a lost run that may be alive; one that is not
+			// seen to end is not known to have stopped, and nothing is run
+			// beside it either (ADR-0017).
+			Context("and the child, asked to stop, ends saying a lost run of it may be alive", func() {
+				BeforeEach(func() {
+					scriptedPort.statuses = []exec.ChildRunStatus{
+						childStatus(atc.RunStatusRunning), childStatus(atc.RunStatusRunning), childStatus(atc.RunStatusRunning),
+						{RunID: 42, Number: 7, Status: atc.RunStatusAborted, Interruption: &atc.RunInterruption{
+							EndedOtherwise: true, LostRunMayBeAlive: true, NotRepeated: "a lost run of a step of job unit could not be shown to have ended",
+						}},
+					}
+				})
+
+				It("tells the build so", func() {
+					Expect(errors.Is(stepErr, context.Canceled)).To(BeTrue())
+					Expect(lostRuns.MayBeAlive()).To(BeTrue())
+					Expect(execBuildLog(fixture, realBuild, event.OriginSourceStderr)).To(Equal(
+						"run #7 aborted, and a lost run of it may still be running its command: a lost run of a step of job unit could not be shown to have ended\n"))
+				})
+			})
+
+			Context("and the child, asked to stop, ends with no such word", func() {
+				BeforeEach(func() {
+					scriptedPort.statuses = []exec.ChildRunStatus{
+						childStatus(atc.RunStatusRunning), childStatus(atc.RunStatusRunning), childStatus(atc.RunStatusAborted),
+					}
+				})
+
+				It("tells the build of no lost run", func() {
+					Expect(errors.Is(stepErr, context.Canceled)).To(BeTrue())
+					Expect(lostRuns.MayBeAlive()).To(BeFalse())
+					Expect(execBuildLog(fixture, realBuild, event.OriginSourceStderr)).To(BeEmpty())
+				})
+			})
+
+			Context("and the child is not seen to end", func() {
+				It("tells the build that a run of it may be alive", func() {
+					Expect(errors.Is(stepErr, context.Canceled)).To(BeTrue())
+					Expect(lostRuns.MayBeAlive()).To(BeTrue())
+					Expect(execBuildLog(fixture, realBuild, event.OriginSourceStderr)).To(Equal(
+						"run #7 was not seen to end after it was asked to stop; nothing is run in its place while it may be running\n"))
 				})
 			})
 		})

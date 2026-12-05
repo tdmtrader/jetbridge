@@ -103,6 +103,34 @@ var _ = Describe("admitting a child run", func() {
 			Expect(countOf("SELECT count(*) FROM pipeline_runs")).To(Equal(1))
 		})
 
+		// A step that would admit nothing more still finds what the call
+		// already has, and the asking admits nothing.
+		It("is found, and not admitted, by a request for the existing Run only", func() {
+			_, err := service.Admit(ctx, req)
+			Expect(err).NotTo(HaveOccurred())
+
+			only := req
+			only.Readmission = 1
+			only.ExistingOnly = true
+			none, err := service.Admit(ctx, only)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(none).To(Equal(composition.Result{Absent: true}))
+			Expect(countOf("SELECT count(*) FROM pipeline_runs")).To(Equal(1))
+			Expect(countOf("SELECT count(*) FROM composition_iterations")).To(Equal(1))
+
+			again := req
+			again.Readmission = 1
+			second, err := service.Admit(ctx, again)
+			Expect(err).NotTo(HaveOccurred())
+
+			found, err := service.Admit(ctx, only)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(found.Absent).To(BeFalse())
+			Expect(found.Replayed).To(BeTrue())
+			Expect(found.RunID).To(Equal(second.RunID))
+			Expect(countOf("SELECT count(*) FROM pipeline_runs")).To(Equal(2))
+		})
+
 		It("is refused when its digest is not the call's", func() {
 			_, err := service.Admit(ctx, req)
 			Expect(err).NotTo(HaveOccurred())
