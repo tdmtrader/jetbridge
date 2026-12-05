@@ -84,6 +84,10 @@ Build ─ step ──▶ Composition call ──1:n──▶ Composition iterati
   already have (`Result.Superseded`). A plan run again from the top by a web
   that restarted re-attaches the earlier attempt and starts nothing beside
   the later attempt's run.
+  The service also answers, for a build, the last run of each call it made
+  (`Service.RunsOfBuild`). The engine asks it as a build finishes, to wait
+  for the child runs that were asked to stop whatever the plan reached this
+  time.
 
 ## Invariants the store enforces
 
