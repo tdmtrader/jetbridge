@@ -164,7 +164,7 @@ func (c *Container) prepareRepeat(ctx context.Context) error {
 		return nil
 	}
 	if c.containerSpec.ExecutionControl != nil {
-		return fmt.Errorf("%w: the outcome of one lost with its node stays unresolved", runtime.ErrNeverRepeated)
+		return fmt.Errorf("%w: its pod or step Job and whatever outcome it has are left as they are", runtime.ErrNeverRepeated)
 	}
 	if !validRepeatID(repeat.ID) {
 		return repeatNotStarted(fmt.Errorf("repeat %d has the ID %q, which cannot name a step directory of its own", repeat.Number, repeat.ID))

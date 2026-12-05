@@ -368,6 +368,53 @@ func TestARepeatAfterAWebRestartReplacesADeadJobOfTheSameNumber(t *testing.T) {
 	}
 }
 
+// An exact execution runs as a step Job on the job step runtime, and is no
+// more repeated there than on a pause pod: the refusal is of the execution,
+// not of where it runs, and it comes before anything of the lost run is
+// touched. The Job and its pod are the only witnesses of its command.
+func TestAnExactExecutionsStepJobIsNeverRepeatedAndIsLeftAsItIs(t *testing.T) {
+	ctx := context.Background()
+	clientset := fake.NewSimpleClientset(readyNode("node-1", nil), readyNode("node-2", nil))
+	container := jobRuntimeContainer(t, clientset, db.ContainerTypeTask, runtime.ContainerSpec{
+		Dir: "/d", Repeat: repeatOf(1, "node-1"), ExecutionControl: &runtime.ExecutionControl{},
+	})
+	if !container.jobRuntime() {
+		t.Fatal("the exact execution is not on the job step runtime")
+	}
+	job := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: container.podName, Namespace: "test-ns", UID: "lost-job"}}
+	if _, err := clientset.BatchV1().Jobs("test-ns").Create(ctx, job, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	pod := terminatedJobPod("lost-pod", 143)
+	pod.Namespace = "test-ns"
+	pod.Labels = map[string]string{jobNameLabelKey: container.podName}
+	pod.Status.Reason = "Terminated"
+	if _, err := clientset.CoreV1().Pods("test-ns").Create(ctx, pod, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	clientset.ClearActions()
+
+	err := container.prepareRepeat(ctx)
+	if !errors.Is(err, runtime.ErrNeverRepeated) {
+		t.Fatalf("prepareRepeat = %v, want runtime.ErrNeverRepeated", err)
+	}
+	if errors.Is(err, runtime.ErrRepeatNotStarted) {
+		t.Errorf("the refusal reads as a repeat that may be tried again: %v", err)
+	}
+	if actions := clientset.Actions(); len(actions) != 0 {
+		t.Errorf("the refusal touched the API: %v", actions)
+	}
+	if got := container.stepDirectory(); got != container.handle {
+		t.Errorf("the step directory is %q: an exact execution has no repeat's directory, and its answer is read from %q", got, container.handle)
+	}
+	if got, err := clientset.BatchV1().Jobs("test-ns").Get(ctx, container.podName, metav1.GetOptions{}); err != nil || got.UID != "lost-job" {
+		t.Errorf("the step Job is not as it was: %v, %v", got, err)
+	}
+	if _, err := clientset.CoreV1().Pods("test-ns").Get(ctx, "lost-pod", metav1.GetOptions{}); err != nil {
+		t.Errorf("the step Job's pod is gone: %v", err)
+	}
+}
+
 // The repeat runs only when the earlier run is known to be dead: its pod is
 // terminal, or its pod left the API, which Kubernetes or an operator decides
 // and the web never does. A pod that is only being deleted may be running its
