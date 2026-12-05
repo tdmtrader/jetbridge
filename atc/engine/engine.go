@@ -18,6 +18,7 @@ import (
 	"github.com/concourse/concourse/atc/event"
 	"github.com/concourse/concourse/atc/exec"
 	"github.com/concourse/concourse/atc/metric"
+	"github.com/concourse/concourse/atc/runs"
 	"github.com/concourse/concourse/atc/util"
 	"github.com/concourse/concourse/tracing"
 )
@@ -61,6 +62,7 @@ type Engine struct {
 	varSourcePool creds.VarSourcePool
 
 	lostExecutions LostExecutionCloser
+	childRuns      exec.BuildChildRuns
 }
 
 // LostExecutionCloser decides whether the exact executions a Run build ended
@@ -74,6 +76,15 @@ type LostExecutionCloser interface {
 // to the tracker, as before.
 func (engine Engine) WithLostExecutions(closer LostExecutionCloser) Engine {
 	engine.lostExecutions = closer
+	return engine
+}
+
+// WithChildRuns is the engine with children read, as a build finishes, for
+// the port's record of the child runs the build's run_pipeline steps
+// admitted (ADR-0017). Without one a build knows only of the children its
+// steps left with it in this run of its plan.
+func (engine Engine) WithChildRuns(children exec.BuildChildRuns) Engine {
+	engine.childRuns = children
 	return engine
 }
 
@@ -103,6 +114,7 @@ func (engine Engine) NewBuild(build db.Build) builds.Runnable {
 	)
 	if b, ok := runnable.(*engineBuild); ok {
 		b.lostExecutions = engine.lostExecutions
+		b.childRuns = engine.childRuns
 	}
 	return runnable
 }
@@ -153,6 +165,10 @@ type engineBuild struct {
 	// lostExecutions is asked when the build cannot finish over an execution
 	// with no closure; nil leaves such a build to the tracker.
 	lostExecutions LostExecutionCloser
+	// childRuns reads the port's record of the build's child runs as the
+	// build finishes; nil reads none, and the build then knows only of the
+	// children its steps left with it in this run of the plan.
+	childRuns exec.BuildChildRuns
 	// endedOnLostExecutions is true when the plan's error has nothing but
 	// interruptions and unresolved exact outcomes as its causes.
 	endedOnLostExecutions bool
@@ -162,6 +178,11 @@ type engineBuild struct {
 	// lostRunNoteRetried is true once a failed write of that word is being
 	// made again in the background.
 	lostRunNoteRetried atomic.Bool
+	// tracking is true while Run holds its place in the engine's wait
+	// group, under trackingMu: the only time the retry of a failed write
+	// may take a place of its own there.
+	trackingMu sync.Mutex
+	tracking   bool
 	// stoppedChildNotSeen names, once the build is finishing, a child run a
 	// step of it asked to stop that was not seen to end
 	// (hearStoppedChildRuns); empty when there is none.
@@ -171,6 +192,15 @@ type engineBuild struct {
 func (b *engineBuild) Run(ctx context.Context) {
 	b.waitGroup.Add(1)
 	defer b.waitGroup.Done()
+
+	b.trackingMu.Lock()
+	b.tracking = true
+	b.trackingMu.Unlock()
+	defer func() {
+		b.trackingMu.Lock()
+		b.tracking = false
+		b.trackingMu.Unlock()
+	}()
 
 	logger := lagerctx.FromContext(ctx).WithData(b.build.LagerData())
 
@@ -504,16 +534,23 @@ func (b *engineBuild) noteLostRunMayBeAlive(logger lager.Logger) bool {
 	}
 	if err := b.build.NoteLostRunMayBeAlive(); err != nil {
 		logger.Error("failed-to-note-lost-run-may-be-alive", err)
-		if b.lostRunNoteRetried.CompareAndSwap(false, true) {
-			// In the engine's wait group: a web that drains waits for the
-			// last write, made as it lets the build go, before it exits.
-			// The build's own Run holds the group open here.
+		// The retry takes a place in the engine's wait group, so that a web
+		// that drains waits for the last write, made as it lets the build
+		// go, before it exits. It may take one only while Run still holds
+		// its own: a place added after Run gave its up could be added while
+		// the draining web is already waiting on an empty group. Run lets a
+		// build go without waiting for its plan, so a step can say the word
+		// after that; the write that just failed was then the last, and
+		// nothing is started.
+		b.trackingMu.Lock()
+		if b.tracking && b.lostRunNoteRetried.CompareAndSwap(false, true) {
 			b.waitGroup.Add(1)
 			go func() {
 				defer b.waitGroup.Done()
 				b.retryLostRunNote(logger)
 			}()
 		}
+		b.trackingMu.Unlock()
 		return false
 	}
 	b.lostRunNoted.Store(true)
@@ -539,54 +576,136 @@ func (b *engineBuild) retryLostRunNote(logger lager.Logger) {
 }
 
 // hearStoppedChildRuns waits, before the build finishes, for the child runs
-// its waited run_pipeline steps asked to stop and left
-// (exec.LostRuns.StoppedChildRuns), and hears what each says of itself as it
-// ends: one that says a lost run of it may be alive makes the build say so.
+// its waited run_pipeline steps asked to stop, and hears what each says of
+// itself as it ends: one that says a lost run of it may be alive makes the
+// build say so.
+//
+// Which runs those are is read from two places. The steps of this run of
+// the plan leave theirs with the build (exec.LostRuns.StoppedChildRuns).
+// That ends with the web, and a plan run again does not always reach the
+// step that would leave it again: a step cancelled by a failed sibling
+// before it asked the port for anything leaves nothing. So the port's own
+// record of the build's calls is read too (childRuns): the last run of each
+// call, of which the ones asked to stop count here. A run nobody asked to
+// stop is not waited for: a call that does not wait leaves its child
+// running by design.
 //
 // A run that is stopping is not a lost run, and says nothing until it ends.
 // So the build waits rather than guesses, for stoppedChildWait in all. A run
-// that has not ended by then is left, and notSeen names the first such: the
-// build says nothing of a lost run on its account, and is not rerun
+// that has not ended by then is left, and notSeen names the first such; a
+// record that could not be read for that long is named the same way. The
+// build says nothing of a lost run on that account, and is not rerun
 // automatically either (db.InterruptedBuild.StoppedChildRun), because the
 // rerun's step is a new call that would admit another run beside it.
 //
 // heard is false when the web lets the build go first: the build is left
-// started, and the next web's run of the plan attaches to the child again.
+// started, and the next web reads the port's record again.
 func (b *engineBuild) hearStoppedChildRuns(logger lager.Logger) (notSeen string, heard bool) {
-	children := b.lostRuns.StoppedChildRuns()
-	if len(children) == 0 || b.build.Name() == db.CheckBuildName {
+	if b.build.Name() == db.CheckBuildName {
 		return "", true
 	}
+	left := b.lostRuns.StoppedChildRuns()
+	if len(left) == 0 && b.childRuns == nil {
+		return "", true
+	}
+
 	ctx := lagerctx.NewContext(context.Background(), logger)
 	deadline := time.Now().Add(stoppedChildWait)
-	for _, child := range children {
-		for {
+	ended := map[int]bool{}
+	hear := func(status exec.ChildRunStatus) {
+		ended[status.RunID] = true
+		if status.Interruption.MayBeAlive() {
+			logger.Info("stopped-child-run-says-a-lost-run-may-be-alive", lager.Data{"run": status.RunID})
+			b.lostRuns.NoteMayBeAlive()
+		}
+	}
+	for {
+		var (
+			pending []string
+			waiting = map[int]bool{}
+		)
+		wait := func(runID, number int) {
+			if !waiting[runID] {
+				waiting[runID] = true
+				pending = append(pending, fmt.Sprintf("run #%d, which a step of this build asked to stop, was not seen to end", number))
+			}
+		}
+		for _, child := range left {
+			if ended[child.RunID] {
+				continue
+			}
 			status, err := child.Observe(ctx)
 			if err == nil && status.Terminal() {
-				if status.Interruption.MayBeAlive() {
-					logger.Info("stopped-child-run-says-a-lost-run-may-be-alive", lager.Data{"run": child.RunID})
-					b.lostRuns.NoteMayBeAlive()
-				}
-				break
+				status.RunID = child.RunID
+				hear(status)
+				continue
 			}
 			if err != nil {
 				logger.Error("failed-to-observe-stopped-child-run", err, lager.Data{"run": child.RunID})
 			}
-			if time.Now().After(deadline) {
-				logger.Info("stopped-child-run-not-seen-to-end", lager.Data{"run": child.RunID, "waited": stoppedChildWait.String()})
-				if notSeen == "" {
-					notSeen = fmt.Sprintf("run #%d, which a step of this build asked to stop, was not seen to end", child.Number)
-				}
-				break
+			wait(child.RunID, child.Number)
+		}
+		if b.childRuns != nil {
+			children, err := b.childRuns.ChildRunsOfBuild(ctx, exec.BuildChildRunsRequest{
+				BuildID: b.build.ID(),
+				Principal: runs.Principal{Build: &runs.BuildPrincipal{
+					TeamName:     b.build.TeamName(),
+					PipelineName: b.build.PipelineName(),
+					JobName:      b.build.JobName(),
+					BuildName:    b.build.Name(),
+					BuildID:      b.build.ID(),
+				}},
+			})
+			if err != nil {
+				logger.Error("failed-to-read-the-builds-child-runs", err)
+				pending = append(pending, "the child runs of this build's steps could not be asked about ("+err.Error()+")")
 			}
-			select {
-			case <-b.release:
-				return "", false
-			case <-time.After(stoppedChildPoll):
+			for _, child := range children {
+				if !child.CancellationRequested || ended[child.RunID] {
+					continue
+				}
+				if child.Terminal() {
+					hear(child)
+					continue
+				}
+				wait(child.RunID, child.Number)
+			}
+		}
+		if len(pending) == 0 {
+			return "", true
+		}
+		if time.Now().After(deadline) {
+			logger.Info("stopped-child-runs-not-seen-to-end", lager.Data{"first": pending[0], "waited": stoppedChildWait.String()})
+			return pending[0], true
+		}
+		select {
+		case <-b.release:
+			return "", false
+		case <-time.After(stoppedChildPoll):
+		}
+	}
+}
+
+// waitToAskAgain waits earlierPodsAskRetry before the build's pods are asked
+// about again. It ends early when the web lets the build go, or when the
+// build is aborted, which it looks for as often as the question itself does.
+func (b *engineBuild) waitToAskAgain(logger lager.Logger) (released, aborted bool) {
+	again := time.NewTimer(earlierPodsAskRetry)
+	defer again.Stop()
+	abort := time.NewTicker(lostExecutionsAbortInterval)
+	defer abort.Stop()
+	for {
+		select {
+		case <-b.release:
+			return true, false
+		case <-again.C:
+			return false, false
+		case <-abort.C:
+			if b.abortRequested(logger) {
+				return false, true
 			}
 		}
 	}
-	return notSeen, true
 }
 
 // keepStepsWord makes sure, before the build is finished, that its row says
@@ -642,14 +761,21 @@ func (b *engineBuild) askPodsAsBuildEnds(logger lager.Logger, ended *db.Interrup
 		found, asked, err := b.askEarlierPods(logger)
 		switch asked {
 		case podsAnswered:
+			// The question can take minutes, and its own watch for an abort
+			// looks only every so often: an answer that came at once came
+			// before it looked. The flag is read again before the build is
+			// finished on the answer.
 			if found == "" {
-				return true, false
+				return true, b.abortRequested(logger)
 			}
 			logger.Info("ended-beside-an-earlier-pod", lager.Data{"pod": found})
 			if ended != nil {
 				ended.EarlierPodMayBeAlive = found + " of the build is not known to have ended"
 			}
-			return b.noteLostRunMayBeAlive(logger), false
+			if !b.noteLostRunMayBeAlive(logger) {
+				return false, false
+			}
+			return true, b.abortRequested(logger)
 		case podsAskAborted:
 			return true, true
 		case podsAskReleased:
@@ -659,6 +785,12 @@ func (b *engineBuild) askPodsAsBuildEnds(logger lager.Logger, ended *db.Interrup
 			}
 		}
 
+		// A list that fails at once fails before the question's watch has
+		// looked for an abort, so the flag is read here, and while the build
+		// waits to ask again.
+		if b.abortRequested(logger) {
+			return true, true
+		}
 		if !ofRun || asked == podsAskReleased || errors.Is(err, exec.ErrNoRuntimeToAsk) || time.Now().After(deadline) {
 			logger.Error("finished-without-an-answer-about-earlier-pods", err)
 			if ended != nil {
@@ -666,11 +798,11 @@ func (b *engineBuild) askPodsAsBuildEnds(logger lager.Logger, ended *db.Interrup
 			}
 			return true, false
 		}
-		select {
-		case <-b.release:
+		if released, aborted := b.waitToAskAgain(logger); released {
 			logger.Info("released-while-asking-about-earlier-pods")
 			return false, false
-		case <-time.After(earlierPodsAskRetry):
+		} else if aborted {
+			return true, true
 		}
 	}
 }

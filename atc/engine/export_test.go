@@ -4,6 +4,7 @@ import (
 	"time"
 
 	"github.com/concourse/concourse/atc/builds"
+	"github.com/concourse/concourse/atc/exec"
 )
 
 // SetRunOutputPendingInterval shortens the wait between finishes of a Run
@@ -57,4 +58,10 @@ func SetLostRunNoteRetry(d time.Duration) func() {
 	previous := lostRunNoteRetry
 	lostRunNoteRetry = d
 	return func() { lostRunNoteRetry = previous }
+}
+
+// SetChildRuns gives a build made by NewBuild what an Engine gives its
+// builds to read their recorded child runs through (Engine.WithChildRuns).
+func SetChildRuns(build builds.Runnable, children exec.BuildChildRuns) {
+	build.(*engineBuild).childRuns = children
 }
