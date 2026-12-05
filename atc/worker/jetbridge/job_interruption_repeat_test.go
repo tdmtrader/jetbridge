@@ -5,6 +5,7 @@ package jetbridge
 // off the lost nodes, and the step's result is the new run's.
 
 import (
+	"archive/tar"
 	"bytes"
 	"context"
 	"errors"
@@ -65,6 +66,96 @@ func excludedNodes(t *testing.T, spec corev1.PodSpec) []string {
 }
 
 func TestAStepJobLostWithItsNodeIsRunAgainAsANewJobOffThatNode(t *testing.T) {
+	stepJobIsRunAgainOffTheLostNode(t)
+}
+
+// A put is run again in place like a task: the runtime treats no step kind
+// differently, only an exact execution. Its answer is read from the node the
+// repeat ran on, not from the lost one.
+func TestAPutJobLostWithItsNodeIsRunAgainAndAnswersFromTheNewNode(t *testing.T) {
+	ctx := context.Background()
+	var asked []string
+	node2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		asked = append(asked, r.URL.Path)
+		answer := []byte(`{"version":{"ref":"v2"}}`)
+		archive := tar.NewWriter(w)
+		_ = archive.WriteHeader(&tar.Header{Name: answerFile, Typeflag: tar.TypeReg, Mode: 0o644, Size: int64(len(answer))})
+		_, _ = archive.Write(answer)
+		_ = archive.Close()
+	}))
+	defer node2.Close()
+	// Node 1 is gone: nothing answers at its address.
+	transport := routingTransport{routes: map[string]string{"10.0.0.2:7780": node2.URL}}
+	backend := repeatBackend(t, transport, map[string]string{"node-2": "10.0.0.2"})
+	backend.nodeIPResolver = fakeNodeIPResolver(testNode("node-1", "10.0.0.1"), testNode("node-2", "10.0.0.2"))
+	backend.config = jobRuntimeConfig()
+
+	clientset := fake.NewSimpleClientset()
+	jobsMade := 0
+	jobControllerDouble(clientset, func(job *batchv1.Job) *corev1.Pod {
+		jobsMade++
+		if jobsMade == 1 {
+			pod := terminatedJobPod(job.Name+"-first", 143)
+			pod.Status.Reason = "Shutdown"
+			return pod
+		}
+		pod := terminatedJobPod(job.Name+"-again", 0)
+		pod.Spec.NodeName = "node-2"
+		return pod
+	})
+	spec := runtime.ContainerSpec{}
+	command := runtime.ProcessSpec{ID: "resource", Path: "/opt/resource/out", Args: []string{"/tmp/build/put"}}
+
+	first := jobRuntimeContainer(t, clientset, db.ContainerTypePut, spec)
+	first.storageBackend = backend
+	process, err := runtime.AttachOrRun(ctx, first, command, runtime.ProcessIO{Stdout: &bytes.Buffer{}, Stderr: &bytes.Buffer{}})
+	if err != nil {
+		t.Fatalf("first run: %v", err)
+	}
+	result, err := process.Wait(ctx)
+	wantInterruption(t, result, err, runtime.Interruption{
+		Reason: runtime.InterruptionNodeLost, Pod: first.podName + "-first", Node: "node-1", CommandStarted: true,
+	})
+
+	spec.Repeat = repeatOf(1, "node-1")
+	again := jobRuntimeContainer(t, clientset, db.ContainerTypePut, spec)
+	again.storageBackend = backend
+	if err := again.prepareRepeat(ctx); err != nil {
+		t.Fatalf("prepareRepeat: %v", err)
+	}
+	stdout := &bytes.Buffer{}
+	process, err = runtime.AttachOrRun(ctx, again, command, runtime.ProcessIO{Stdout: stdout, Stderr: &bytes.Buffer{}})
+	if err != nil {
+		t.Fatalf("the repeat: %v", err)
+	}
+	result, err = process.Wait(ctx)
+	if err != nil || result.ExitStatus != 0 {
+		t.Fatalf("the repeat = (exit %d, %v), want the second run's exit 0", result.ExitStatus, err)
+	}
+	if jobsMade != 2 {
+		t.Fatalf("%d Jobs were made, want 2: the repeat is a new Job", jobsMade)
+	}
+	if got := stdout.String(); got != `{"version":{"ref":"v2"}}` {
+		t.Errorf("the put answered %q, want the answer the repeat wrote on node-2", got)
+	}
+	if want := "/artifacts/" + stepAnswerKey(again.handle); len(asked) != 1 || asked[0] != want {
+		t.Errorf("the answer was read from %v on node-2, want [%s]", asked, want)
+	}
+	job, err := clientset.BatchV1().Jobs("test-ns").Get(ctx, again.podName, metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("reading the repeat's Job: %v", err)
+	}
+	if got := excludedNodes(t, job.Spec.Template.Spec); len(got) != 1 || got[0] != "node-1" {
+		t.Errorf("the repeat's pod is kept off %v, want [node-1]", got)
+	}
+}
+
+func stepJobIsRunAgainOffTheLostNode(t *testing.T) {
+	t.Helper()
 	ctx := context.Background()
 	clientset := fake.NewSimpleClientset()
 	jobsMade := 0
