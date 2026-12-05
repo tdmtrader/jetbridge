@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -713,6 +714,78 @@ func TestEnvelope4xxIsFatal(t *testing.T) {
 	}
 	if calls.Load() != 1 {
 		t.Fatalf("calls = %d, want 1", calls.Load())
+	}
+}
+
+// rotatingEnvelopeServer answers its first request with status, having first
+// replaced the token file with "rotated" as the kubelet does, and serves the
+// envelope to any later request. It records the token of each request.
+func rotatingEnvelopeServer(t *testing.T, tokenFile string, status int, rotate bool) (*httptest.Server, *[]string) {
+	t.Helper()
+	var mu sync.Mutex
+	var tokens []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		tokens = append(tokens, strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
+		first := len(tokens) == 1
+		mu.Unlock()
+		if first {
+			if rotate {
+				next := tokenFile + ".next"
+				if err := os.WriteFile(next, []byte("rotated\n"), 0o600); err != nil {
+					t.Error(err)
+				}
+				if err := os.Rename(next, tokenFile); err != nil {
+					t.Error(err)
+				}
+			}
+			http.Error(w, "not this time", status)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(envelope{Stdin: base64.StdEncoding.EncodeToString([]byte("from the envelope\n"))})
+	}))
+	t.Cleanup(srv.Close)
+	return srv, &tokens
+}
+
+// The kubelet rotates the token file, and a fetch may go on for as long as a
+// token lives. Every attempt presents the token as the file holds it then.
+func TestEveryEnvelopeAttemptPresentsTheTokenAsItIsNow(t *testing.T) {
+	token := writeToken(t, "first")
+	srv, tokens := rotatingEnvelopeServer(t, token, http.StatusServiceUnavailable, true)
+	code, stdout, stderr, _ := runLauncher(t, "--envelope-url", srv.URL, "--token-file", token, "--", "cat")
+	if code != 0 || stdout != "from the envelope\n" {
+		t.Fatalf("exit = %d stdout = %q stderr = %q", code, stdout, stderr)
+	}
+	if len(*tokens) != 2 || (*tokens)[0] != "first" || (*tokens)[1] != "rotated" {
+		t.Fatalf("presented %q; the retry must present the rotated token", *tokens)
+	}
+}
+
+// A 401 for a token that was rotated under the request is tried again with
+// the new one. A 401 for the token the file still holds is final.
+func TestEnvelope401IsRetriedOnlyWithARotatedToken(t *testing.T) {
+	token := writeToken(t, "first")
+	srv, tokens := rotatingEnvelopeServer(t, token, http.StatusUnauthorized, true)
+	code, stdout, stderr, _ := runLauncher(t, "--envelope-url", srv.URL, "--token-file", token, "--", "cat")
+	if code != 0 || stdout != "from the envelope\n" {
+		t.Fatalf("exit = %d stdout = %q stderr = %q", code, stdout, stderr)
+	}
+	if len(*tokens) != 2 || (*tokens)[1] != "rotated" {
+		t.Fatalf("presented %q", *tokens)
+	}
+
+	token = writeToken(t, "first")
+	srv, tokens = rotatingEnvelopeServer(t, token, http.StatusUnauthorized, false)
+	code, stdout, stderr, _ = runLauncher(t, "--envelope-url", srv.URL, "--token-file", token, "--", "sh", "-c", "echo ran")
+	if code != 125 || stdout != "" {
+		t.Fatalf("exit = %d, want 125; stdout = %q stderr = %q", code, stdout, stderr)
+	}
+	if !strings.Contains(stderr, "401") || !strings.Contains(stderr, "not this time") {
+		t.Fatalf("stderr = %q", stderr)
+	}
+	if len(*tokens) != 1 {
+		t.Fatalf("presented %q; a refused token that was not rotated is final", *tokens)
 	}
 }
 
