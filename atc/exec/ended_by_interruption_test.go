@@ -68,6 +68,43 @@ var _ = Describe("EndedByInterruption", func() {
 		Expect(interruption).To(Equal(spot1))
 	})
 
+	// A repeat refused because the earlier run could not be shown dead: the
+	// build ended by the interruption, and must not be run beside it.
+	Describe("InterruptedRunMayBeAlive", func() {
+		refused := func(why error) error {
+			runs := 0
+			step := &scriptedStep{RunStub: func(context.Context, RunState) (bool, error) {
+				runs++
+				if runs == 1 {
+					return false, lost(spot1)
+				}
+				return false, fmt.Errorf("find or create container: %w", why)
+			}}
+			delegates := buildStepDelegateFactory(func(RunState) BuildStepDelegate { return unannouncedRepeats{} })
+			_, err := RepeatInterrupted(step, "put", delegates).Run(context.Background(), nil)
+			return err
+		}
+
+		It("is so for a step whose repeat was refused beside a pod that had not ended", func() {
+			err := refused(fmt.Errorf("%w: %w: pod put-abc of the earlier run has not ended",
+				runtime.ErrRepeatNotStarted, runtime.ErrEarlierRunMayBeAlive))
+			_, ended := EndedByInterruption(err)
+			Expect(ended).To(BeTrue())
+			Expect(InterruptedRunMayBeAlive(err)).To(BeTrue())
+
+			var beside error
+			beside = multierror.Append(beside, lost(spot2))
+			beside = multierror.Append(beside, err)
+			Expect(InterruptedRunMayBeAlive(beside)).To(BeTrue())
+		})
+
+		It("is not so for a repeat no node could take, spent repeats or a bare interruption", func() {
+			Expect(InterruptedRunMayBeAlive(refused(fmt.Errorf("%w: no node can take it", runtime.ErrRepeatNotStarted)))).To(BeFalse())
+			Expect(InterruptedRunMayBeAlive(spent())).To(BeFalse())
+			Expect(InterruptedRunMayBeAlive(lost(spot1))).To(BeFalse())
+		})
+	})
+
 	It("is not so when another step errored for another reason", func() {
 		var mixed error
 		mixed = multierror.Append(mixed, lost(spot1))

@@ -303,3 +303,11 @@ func onlyInterruptions(err error) bool {
 	}
 	return true
 }
+
+// InterruptedRunMayBeAlive reports whether err, the error a build's plan
+// ended with, has in it a step whose lost run could not be shown to be dead
+// (runtime.ErrEarlierRunMayBeAlive). The step was not run again beside it,
+// and the build must not be either.
+func InterruptedRunMayBeAlive(err error) bool {
+	return errors.Is(err, runtime.ErrEarlierRunMayBeAlive)
+}
