@@ -130,6 +130,16 @@ func (s *Server) HijackContainer(team db.Team) http.Handler {
 
 		hLog.Debug("found-container")
 
+		// The runtime's configuration may take no intercept at all. That is
+		// known before any session, so it is answered as an HTTP refusal the
+		// client can print, after the caller was shown to be allowed the
+		// container and before the connection becomes a websocket.
+		if refusal := container.InterceptRefusal(); refusal != nil {
+			hLog.Info("intercept-refused-by-runtime", lager.Data{"reason": refusal.Error()})
+			http.Error(w, refusal.Error(), http.StatusConflict)
+			return
+		}
+
 		conn, err := upgrader.Upgrade(w, r, nil)
 		if err != nil {
 			hLog.Error("unable-to-upgrade-connection-for-websockets", err)
