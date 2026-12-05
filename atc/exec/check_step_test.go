@@ -741,6 +741,16 @@ var _ = Describe("CheckStep", func() {
 						}))
 					})
 
+					Context("when the check is run again after an interruption", func() {
+						BeforeEach(func() {
+							ctx = runtime.WithRepeat(ctx, runtime.Repeat{Number: 1, LostNodes: []string{"spot-1"}})
+						})
+
+						It("tells the runtime which repeat this is and which nodes were lost", func() {
+							Expect(chosenContainer.Spec.Repeat).To(Equal(&runtime.Repeat{Number: 1, LostNodes: []string{"spot-1"}}))
+						})
+					})
+
 					It("does not set the workdir", func() {
 						Expect(chosenContainer.Spec.Dir).To(Equal(""))
 					})

@@ -318,6 +318,18 @@ var _ = Describe("PutStep", func() {
 		})
 	})
 
+	// A put has side effects and is never run again in place. A repeat a
+	// context carries is not handed to its container.
+	Context("when the context says a step is being run again after an interruption", func() {
+		BeforeEach(func() {
+			ctx = runtime.WithRepeat(ctx, runtime.Repeat{Number: 1, LostNodes: []string{"spot-1"}})
+		})
+
+		It("does not make the put's container a repeat", func() {
+			Expect(chosenContainer.Spec.Repeat).To(BeNil())
+		})
+	})
+
 	Context("inputs", func() {
 		Context("when inputs are specified with 'all' keyword", func() {
 			BeforeEach(func() {

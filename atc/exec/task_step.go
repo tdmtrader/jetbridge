@@ -287,6 +287,11 @@ func (step *TaskStep) run(ctx context.Context, state RunState, delegate TaskDele
 
 	tracing.Inject(ctx, &containerSpec)
 
+	// A task run again after an interruption says so to the runtime, which
+	// replaces what the lost run left and keeps the new pod off the lost
+	// nodes (RepeatInterruptedStep).
+	containerSpec.Repeat = runtime.RepeatFrom(ctx)
+
 	owner := db.NewBuildStepContainerOwner(step.metadata.BuildID, step.planID, step.metadata.TeamID)
 
 	err = delegate.BeforeSelectWorker(logger)

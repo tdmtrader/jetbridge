@@ -314,6 +314,20 @@ var _ = Describe("TaskStep", func() {
 			))
 		})
 
+		Context("when the task is run again after an interruption", func() {
+			BeforeEach(func() {
+				ctx = runtime.WithRepeat(ctx, runtime.Repeat{Number: 1, LostNodes: []string{"spot-1"}})
+			})
+
+			It("tells the runtime which repeat this is and which nodes were lost", func() {
+				Expect(chosenContainer.Spec.Repeat).To(Equal(&runtime.Repeat{Number: 1, LostNodes: []string{"spot-1"}}))
+			})
+		})
+
+		It("is not a repeat on its first run", func() {
+			Expect(chosenContainer.Spec.Repeat).To(BeNil())
+		})
+
 		It("carries the task's params apart from the step's own env", func() {
 			Expect(chosenContainer.Spec.Params).To(Equal([]runtime.Param{{Name: "SECURE", Value: "secret-task-param"}}))
 			Expect(chosenContainer.Spec.Env).ToNot(ContainElement(ContainSubstring("secret-task-param")))
