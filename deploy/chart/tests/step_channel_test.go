@@ -1,6 +1,10 @@
 package tests
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -97,7 +101,9 @@ func TestTheStepChannelHasAClusterIPServiceOfItsOwnUnderJobOnly(t *testing.T) {
 			if got, web := step.Labels["app.kubernetes.io/component"], main.Labels["app.kubernetes.io/component"]; got != "web-step" || web != "web" {
 				t.Errorf("the step channel Service is labelled component %q and the web's %q, want web-step and web", got, web)
 			}
-			if len(step.Spec.Selector) == 0 || len(step.Spec.Selector) != len(main.Spec.Selector) {
+			// It selects the web's pods, narrowed to those started with this
+			// step channel host (TestTheStepChannelServiceHoldsOnlyWebPodsStartedWithItsHost).
+			if len(main.Spec.Selector) == 0 || len(step.Spec.Selector) != len(main.Spec.Selector)+1 || step.Spec.Selector[stepChannelHostLabel] == "" {
 				t.Fatalf("the step channel Service selects %v, the web's selects %v", step.Spec.Selector, main.Spec.Selector)
 			}
 			for key, value := range main.Spec.Selector {
@@ -142,6 +148,149 @@ func TestTheStepChannelHasAClusterIPServiceOfItsOwnUnderJobOnly(t *testing.T) {
 	}
 	if strings.Contains(exec, "8444") || strings.Contains(exec, "name: step\n") {
 		t.Error("the exec step runtime renders the step channel's port somewhere")
+	}
+}
+
+// A step pod is sent to the step channel: the step envelope URL the web is
+// given is https, at the step channel Service's own name in the web's
+// namespace, on its port. That holds wherever steps run, and whatever the
+// web's own TLS and its main Service's port are: the web's certificate for
+// the step channel carries exactly this host, so any other would be refused
+// by every step pod.
+func TestStepPodsAreSentToTheStepChannelServiceOverHTTPS(t *testing.T) {
+	for name, sets := range map[string][]string{
+		"one namespace":      nil,
+		"a step namespace":   {"kubernetes.namespace=tasks"},
+		"web TLS":            {"web.tls.enabled=true", "web.tls.bindPort=8443"},
+		"another HTTP port":  {"service.httpPort=80"},
+		"a LoadBalancer web": {"service.type=LoadBalancer"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			rendered := renderInNamespace(t, "cicd", append([]string{"kubernetes.stepRuntime=job"}, sets...)...)
+			step := services(t, rendered)["jb-concourse-jetbridge-web-step"]
+			if step == nil || len(step.Spec.Ports) != 1 {
+				t.Fatal("the render lacks the step channel Service, or its one port")
+			}
+			var urls []string
+			for _, container := range strictWebDeployment(t, rendered).Spec.Template.Spec.Containers {
+				for _, arg := range container.Args {
+					if value, ok := strings.CutPrefix(arg, "--kubernetes-step-envelope-url="); ok {
+						urls = append(urls, value)
+					}
+				}
+			}
+			if len(urls) != 1 {
+				t.Fatalf("the web is given %d step envelope URLs: %v", len(urls), urls)
+			}
+			parsed, err := url.Parse(urls[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantHost := fmt.Sprintf("%s.%s.svc:%d", step.Name, step.Namespace, step.Spec.Ports[0].Port)
+			if parsed.Scheme != "https" || parsed.Host != wantHost || parsed.Path != "/runtime/v1/step-envelope" {
+				t.Errorf("step pods are sent to %s, want https://%s/runtime/v1/step-envelope", urls[0], wantHost)
+			}
+		})
+	}
+}
+
+// stepChannelHostLabel is the web pod label that says which step channel host
+// the pod was started with.
+const stepChannelHostLabel = "concourse.ci/step-channel-host"
+
+// A web's step channel certificate names the host of the step envelope URL
+// that web was started with. While the web Deployment rolls from one URL to
+// another, pods of both are running; a step pod sent to the new host must
+// not be handed to a pod that would present a certificate for the old one.
+// So each web pod carries a label that is a function of its URL's host, and
+// the step channel Service selects on it: the Service holds only the pods
+// started with its own name as their host.
+//
+// The label is the pod template's and the Service's alone. The Deployment's
+// selector is immutable and does not carry it; neither does the web's main
+// Service, behind which pods of both URLs go on serving.
+func TestTheStepChannelServiceHoldsOnlyWebPodsStartedWithItsHost(t *testing.T) {
+	seen := map[string]string{}
+	for name, sets := range map[string][]string{
+		"one namespace":             nil,
+		"a step namespace":          {"kubernetes.namespace=tasks"},
+		"another release namespace": nil,
+		"another name":              {"fullnameOverride=ci"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			namespace := "cicd"
+			if name == "another release namespace" {
+				namespace = "other"
+			}
+			rendered := renderInNamespace(t, namespace, append([]string{"kubernetes.stepRuntime=job"}, sets...)...)
+			var step, main *corev1.Service
+			for serviceName, service := range services(t, rendered) {
+				switch {
+				case strings.HasSuffix(serviceName, "-web-step"):
+					step = service
+				case strings.HasSuffix(serviceName, "-web"):
+					main = service
+				}
+			}
+			if step == nil || main == nil {
+				t.Fatal("the render lacks the step channel Service or the web's")
+			}
+			deployment := strictWebDeployment(t, rendered)
+
+			var host string
+			for _, arg := range webArgs(t, rendered) {
+				if value, ok := strings.CutPrefix(arg, "--kubernetes-step-envelope-url="); ok {
+					parsed, err := url.Parse(value)
+					if err != nil {
+						t.Fatal(err)
+					}
+					host = parsed.Hostname()
+				}
+			}
+			if host == "" {
+				t.Fatal("the web is given no step envelope URL")
+			}
+			sum := sha256.Sum256([]byte(host))
+			want := hex.EncodeToString(sum[:])[:16]
+
+			if got := deployment.Spec.Template.Labels[stepChannelHostLabel]; got != want {
+				t.Errorf("the web's pods are labelled %q, want %q: the first 16 hex digits of the SHA-256 of %s", got, want, host)
+			}
+			if got := step.Spec.Selector[stepChannelHostLabel]; got != want {
+				t.Errorf("the step channel Service selects %q, want its pods' %q", got, want)
+			}
+			if _, ok := deployment.Spec.Selector.MatchLabels[stepChannelHostLabel]; ok || len(deployment.Spec.Selector.MatchExpressions) != 0 {
+				t.Error("the Deployment's selector, which is immutable, carries the step channel host")
+			}
+			for key, value := range deployment.Spec.Selector.MatchLabels {
+				if deployment.Spec.Template.Labels[key] != value {
+					t.Errorf("the Deployment selects %s=%s, which its pods do not carry", key, value)
+				}
+			}
+			if _, ok := main.Spec.Selector[stepChannelHostLabel]; ok {
+				t.Error("the web's main Service selects on the step channel host")
+			}
+			for _, policy := range networkPolicies(t, renderInNamespace(t, namespace, append([]string{
+				"kubernetes.stepRuntime=job", "networkPolicy.enabled=true", "networkPolicy.taskEgressTo[0].ipBlock.cidr=10.0.0.0/8"}, sets...)...)) {
+				if _, ok := policy.Spec.PodSelector.MatchLabels[stepChannelHostLabel]; ok {
+					t.Errorf("NetworkPolicy %s selects on the step channel host", policy.Name)
+				}
+			}
+			seen[name] = want
+		})
+	}
+	// Another host is another label: the two namespace arrangements share
+	// one host, and a renamed release or another release namespace does not.
+	if seen["one namespace"] != seen["a step namespace"] {
+		t.Errorf("the step namespace changed the label: %v", seen)
+	}
+	if seen["one namespace"] == seen["another release namespace"] || seen["one namespace"] == seen["another name"] {
+		t.Errorf("another host has the same label: %v", seen)
+	}
+
+	// Under exec there is no step channel, and no label.
+	if exec := renderInNamespace(t, "cicd"); strings.Contains(exec, stepChannelHostLabel) {
+		t.Error("the exec step runtime renders the step channel host label")
 	}
 }
 

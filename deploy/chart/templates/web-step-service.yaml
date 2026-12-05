@@ -7,7 +7,10 @@
 #
 # Its own component label is web-step, not web: the web's ServiceMonitor
 # selects Services labelled web, and this one has no metrics port to scrape.
-# The pods it selects are the web's.
+# The pods it selects are the web's that were started with this Service as
+# their step channel host (concourse.stepChannelHostLabel): a web pod still
+# running with another step envelope URL presents a certificate for that
+# URL's host, and is not put behind this name.
 apiVersion: v1
 kind: Service
 metadata:
@@ -20,6 +23,7 @@ spec:
   type: ClusterIP
   selector:
     {{- include "concourse.selectorLabels" . | nindent 4 }}
+    {{- include "concourse.stepChannelHostLabel" . | nindent 4 }}
   ports:
     - name: step
       port: {{ include "concourse.stepChannelPort" . }}

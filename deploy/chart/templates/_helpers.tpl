@@ -116,6 +116,29 @@ and so the one name the web's step channel certificate carries.
 {{- end }}
 
 {{/*
+The host of the step envelope URL: the step channel's Service, by its
+in-cluster name. A web's step channel certificate names the host of the URL
+that web was started with, and no other.
+*/}}
+{{- define "concourse.stepChannelHost" -}}
+{{- printf "%s.%s.svc" (include "concourse.stepChannelServiceName" .) .Release.Namespace }}
+{{- end }}
+
+{{/*
+A label on the web's pods, under the job step runtime, that says which step
+channel host a pod was started with: a hash of that host. The step channel's
+Service selects on it, so the Service holds only web pods whose certificate
+names the host step pods are now sent to. While the web Deployment rolls
+from one host to another (the first switch to the step channel, a renamed
+release), a step pod sent to the new host is never handed to a web pod that
+would present a certificate for the old one. It is a pod template label and
+no part of the Deployment's selector, which is immutable.
+*/}}
+{{- define "concourse.stepChannelHostLabel" -}}
+concourse.ci/step-channel-host: {{ include "concourse.stepChannelHost" . | sha256sum | trunc 16 | quote }}
+{{- end }}
+
+{{/*
 Artifact-daemon headless service name.
 Uses artifactDaemon.serviceName verbatim when set, otherwise defaults to
 <fullname>-artifact-daemon.
