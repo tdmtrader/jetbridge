@@ -19,6 +19,7 @@ import (
 	"github.com/concourse/concourse/atc/creds/idtoken"
 	"github.com/concourse/concourse/atc/db"
 	"github.com/concourse/concourse/atc/db/lock"
+	"github.com/concourse/concourse/atc/exec"
 	"github.com/concourse/concourse/atc/gc"
 	"github.com/concourse/concourse/atc/imageresolver"
 	"github.com/concourse/concourse/atc/lidar"
@@ -103,6 +104,11 @@ func (cmd *RunCommand) backendComponents(
 		imgResolver,
 		childRunAdmitter,
 	)
+	// A build that finishes reads the port's record of the child runs its
+	// run_pipeline steps admitted, for those asked to stop (ADR-0017).
+	if children, ok := childRunAdmitter.(exec.BuildChildRuns); ok {
+		engine = engine.WithChildRuns(children)
+	}
 	if cmd.runCancellationSource != nil {
 		if source, ok := cmd.runCancellationSource.(runs.LostExecutionSource); ok {
 			// A Run build that ended over an exact execution with no closure
