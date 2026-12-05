@@ -60,6 +60,17 @@ type BuildInterruption struct {
 	// It is always written, true or false. A record without it was written
 	// by a web that did not say, and is read as one that may be alive.
 	LostRunMayBeAlive bool `json:"lost_run_may_be_alive"`
+	// EarlierPodsUnanswered is true when the build was run before and its
+	// pods could not be asked about as it ended. That is no answer, and is
+	// not LostRunMayBeAlive: a job's build is not rerun automatically on it,
+	// and nothing else follows from it.
+	EarlierPodsUnanswered bool `json:"earlier_pods_unanswered,omitempty"`
+	// StoppedChildRunNotSeenToEnd is true when a waited run_pipeline step
+	// of the build asked its child run to stop and the build did not see
+	// that run end before it finished. A job's build is not rerun
+	// automatically on it: the rerun's step would admit another run beside
+	// that one. It is not LostRunMayBeAlive either.
+	StoppedChildRunNotSeenToEnd bool `json:"stopped_child_run_not_seen_to_end,omitempty"`
 	// RepeatOff is true when the build's job says `repeat_on_node_loss:
 	// false`, or its config could not be read to tell: the job is gone, or
 	// its config does not parse.

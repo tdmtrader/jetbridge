@@ -242,6 +242,20 @@ var _ = Describe("an exact execution closed as lost", func() {
 		Expect(build.EndedRunExecutionPlans()).To(Equal(map[atc.PlanID]bool{"task-step": true}))
 	})
 
+	// A build with an open execution does not end yet, and is asked nothing
+	// about its pods until it does.
+	It("says the build has an open execution until every one is closed", func() {
+		Expect(build.HasOpenRunExecution()).To(BeFalse())
+
+		admission := admit(true)
+		Expect(build.HasOpenRunExecution()).To(BeTrue())
+
+		Expect(inTx(func(tx db.Tx) error {
+			return factory.RecordRunExecutionWitness(ctx, tx, build.ID(), admission.PlanID, witness(admission, executioncontrol.AcknowledgementFinish, 2))
+		})).To(Succeed())
+		Expect(build.HasOpenRunExecution()).To(BeFalse())
+	})
+
 	It("does not name, as ended, the plan of an execution closed as lost", func() {
 		admit(true)
 		lose(db.LostRunExecution{Interruption: spot, PodKnownDead: false, Ledger: "did not answer"})

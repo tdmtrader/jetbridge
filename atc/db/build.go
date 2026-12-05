@@ -211,6 +211,10 @@ type Build interface {
 	// commands are known to have ended. One closed as lost is not among
 	// them.
 	EndedRunExecutionPlans() (map[atc.PlanID]bool, error)
+	// HasOpenRunExecution reports whether an exact execution of the build
+	// has no closure yet: such a build does not finish (ErrRunExecutionOpen)
+	// until something closes it.
+	HasOpenRunExecution() (bool, error)
 	// OfPipelineRun reports whether the build is a build of a pipeline
 	// run: one whose terminal publication reads what the build says.
 	OfPipelineRun() bool
@@ -838,7 +842,14 @@ func (b *build) finish(ctx context.Context, status BuildStatus, cancellation *ru
 		// be alive, and a job that turned repeats off. A job's build reads
 		// them here for its own rerun; a Run's build keeps them for its Run
 		// (runInterruption).
+		//
+		// A lost run may be alive on an answer only. Pods that could not be
+		// asked about, and a child run that was not seen to stop, are
+		// recorded as what they are: they keep a job's build from its rerun
+		// and say nothing of a lost run.
 		lost.Interruption.LostRunMayBeAlive = lost.CommandMayBeAlive || lost.EarlierPodMayBeAlive != ""
+		lost.Interruption.EarlierPodsUnanswered = lost.EarlierPodsUnanswered != ""
+		lost.Interruption.StoppedChildRunNotSeenToEnd = lost.StoppedChildRun != ""
 		lost.Interruption.RepeatOff = lost.optedOut || lost.unreadable != nil || lost.jobGone
 		recorded, err := json.Marshal(lost.Interruption)
 		if err != nil {
@@ -1195,6 +1206,15 @@ func (b *build) NoteLostRunMayBeAlive() error {
 }
 
 func (b *build) OfPipelineRun() bool { return b.pipelineRunID != 0 }
+
+func (b *build) HasOpenRunExecution() (bool, error) {
+	if b.pipelineRunID == 0 {
+		return false, nil
+	}
+	var closed bool
+	err := b.conn.QueryRow(`SELECT run_execution_closed($1)`, b.id).Scan(&closed)
+	return !closed, err
+}
 
 func (b *build) EndedRunExecutionPlans() (map[atc.PlanID]bool, error) {
 	rows, err := b.conn.Query(`SELECT e.plan_id FROM pipeline_run_executions e

@@ -585,6 +585,9 @@ func (b *inMemoryCheckBuild) EndedRunExecutionPlans() (map[atc.PlanID]bool, erro
 	return nil, nil
 }
 
+// HasOpenRunExecution is false: a check has no exact execution.
+func (b *inMemoryCheckBuild) HasOpenRunExecution() (bool, error) { return false, nil }
+
 // OfPipelineRun is false: a check is of no run.
 func (b *inMemoryCheckBuild) OfPipelineRun() bool { return false }
 
