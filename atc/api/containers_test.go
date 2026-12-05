@@ -1105,6 +1105,39 @@ var _ = Describe("Containers API", func() {
 									Expect(response.StatusCode).To(Equal(http.StatusForbidden))
 								})
 							})
+
+							Context("and the container is another team's", func() {
+								BeforeEach(func() {
+									useFixture(createContainersAPIBuildStepContainer(
+										deps, outsideTeam, "refused-outside-worker", "refused-outside-plan", fullMetadata, true,
+									))
+								})
+
+								It("returns 404 Not Found, not the refusal that names where the pod is", func() {
+									Expect(response.StatusCode).To(Equal(http.StatusNotFound))
+									body, err := io.ReadAll(response.Body)
+									Expect(err).NotTo(HaveOccurred())
+									Expect(body).To(BeEmpty())
+								})
+							})
+						})
+
+						// Only an InterceptRefusedError is written for the caller.
+						// Anything else the runtime answers is its failure.
+						Context("when the runtime cannot say whether it takes the intercept", func() {
+							BeforeEach(func() {
+								expectBadHandshake = true
+								container.InterceptRefused = errors.New("internal detail of pod step-namespace/secret-pod")
+							})
+
+							It("returns 500 with none of the error's text, and starts nothing", func() {
+								Expect(response.StatusCode).To(Equal(http.StatusInternalServerError))
+								body, err := io.ReadAll(response.Body)
+								Expect(err).NotTo(HaveOccurred())
+								Expect(body).To(BeEmpty())
+
+								Expect(container.RunningProcesses()).To(BeEmpty())
+							})
 						})
 
 						Context("when the request payload is invalid", func() {
