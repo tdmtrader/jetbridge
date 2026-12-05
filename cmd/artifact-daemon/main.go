@@ -45,6 +45,7 @@ func main() {
 	mirrorReplicas := flag.Int("mirror-replicas", 2, "Replication factor for outbound mirror: 0=disabled, N=local + (N-1) peers, -1=all peers")
 	mirrorConcurrency := flag.Int("mirror-concurrency", 4, "Max concurrent in-flight mirror jobs")
 	mirrorTimeout := flag.Duration("mirror-timeout", 5*time.Minute, "Per-peer per-job mirror PUT timeout")
+	gcePreemptionNotice := flag.String("gce-preemption-notice", "auto", "Whether to watch the Compute Engine metadata server for notice that this machine is being preempted or terminated for host maintenance: auto watches where a metadata server answers as Google's and serves instance/preempted, and nothing where none does; off never asks. On notice the daemon takes its node's ready label off, writes the notice on its Node and mirrors what is unmirrored. A termination taint on the daemon's own Node is notice whatever this is set to. Needs --node-name.")
 
 	// The output plane: exact execution control, and with --output-bucket the
 	// durable-capture extension -- the one tree path, an input publication in
@@ -303,6 +304,42 @@ func main() {
 		}
 	}
 
+	// Notice that this node is being taken (preemption_notice.go). The
+	// watches end with the process; what a notice starts is bounded by its
+	// window, and the mirror's Stop waits for an evacuation still sending.
+	if labeler != nil {
+		var evacuator Evacuator
+		if mirror != nil {
+			evacuator = mirror
+		}
+		notice := &NoticeHandler{Logger: logger.Session("preemption-notice"), Labeler: labeler, Mirror: evacuator, Window: defaultNoticeWindow}
+		go func() {
+			taints := &NodeTaintNotice{Client: k8sClient, Node: *nodeName}
+			if source, noticed := taints.AwaitNotice(context.Background(), logger.Session("node-taint-notice")); noticed {
+				notice.Notice(source)
+			}
+		}()
+		switch *gcePreemptionNotice {
+		case "off":
+		case "auto":
+			go func() {
+				gceLogger := logger.Session("gce-preemption-notice")
+				metadata := NewGCEMetadata()
+				if !detectGCEMetadata(context.Background(), metadata) {
+					gceLogger.Info("not-watching", lager.Data{"reason": "no metadata server answers as Google's with instance/preempted"})
+					return
+				}
+				gceLogger.Info("watching", lager.Data{"metadata": metadata.BaseURL})
+				if source, noticed := metadata.AwaitNotice(context.Background(), gceLogger); noticed {
+					notice.Notice(source)
+				}
+			}()
+		default:
+			logger.Error("invalid-gce-preemption-notice", fmt.Errorf("--gce-preemption-notice is %q, want auto or off", *gcePreemptionNotice))
+			os.Exit(1)
+		}
+	}
+
 	go func() {
 		sweeper.Run(sweepDone)
 	}()
@@ -441,7 +478,15 @@ func main() {
 	// peer that resolves the artifact from this node or a peer.
 	if mirror != nil {
 		stopped := make(chan struct{})
-		go func() { mirror.Stop(); close(stopped) }()
+		go func() {
+			// What failed before is tried once more, and what is queued is
+			// sent at once rather than in turn: a daemon told to stop may be
+			// on a node that is shutting down.
+			result := mirror.Evacuate(ctx)
+			logger.Info("mirror-evacuated", lager.Data{"mirrored": result.Mirrored, "failed": result.Failed, "in-flight": result.InFlight})
+			mirror.Stop()
+			close(stopped)
+		}()
 		select {
 		case <-stopped:
 		case <-ctx.Done():
@@ -577,6 +622,23 @@ func cleanupDaemonServices(ctx context.Context, labeler *NodeLabeler, shutdown, 
 // API at all. A node name means labeling (and, through the same client,
 // peers); --peer-discovery means peers alone, for a namespace-scoped
 // ServiceAccount that may not patch nodes.
+// detectGCEMetadata asks for the metadata server a few times: a pod's network
+// can come up a moment after its process. A daemon off Compute Engine gives up
+// within seconds and asks no more.
+func detectGCEMetadata(ctx context.Context, metadata *GCEMetadata) bool {
+	for attempt := 0; attempt < 3; attempt++ {
+		if metadata.Detect(ctx) {
+			return true
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(2 * time.Second):
+		}
+	}
+	return false
+}
+
 func daemonClientNeeded(nodeName string, peerDiscovery bool) bool {
 	return nodeName != "" || peerDiscovery
 }
