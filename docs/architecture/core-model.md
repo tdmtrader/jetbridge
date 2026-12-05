@@ -119,6 +119,10 @@ Completion, under the run lock, whenever a run build finishes:
    deciding builds all record an interruption, with no aborted build among
    the deciding ones, also writes its interruption in the same statement: it
    is an interrupted run (ADR-0017). It is errored all the same.
+   A run of any terminal status one of whose builds, or one of whose lost
+   exact executions, left a lost run that may be alive writes that too, in
+   the same record, marked as ended otherwise when it is not an interrupted
+   run. So does one with a build whose record does not say either way.
 
 A run is never continued, its steps are never repeated in place and its
 builds are never rerun automatically. An interrupted run is recovered by a
@@ -126,6 +130,11 @@ re-admission: whoever admitted it and waits on it (a landing queue's gate, a
 waited `run_pipeline` step) admits another run in its place, at most twice,
 unless the run says a lost run of one of its steps may still be running its
 command or a job of its template says `repeat_on_node_loss: false`.
+
+A lost run that may be alive holds whatever ended the run. A gate, the
+queue's compose and land, a waited `run_pipeline` step and `attempts:` over
+one all read it before they admit anything in the run's place, and admit
+nothing: the queue pauses, and the step fails and tells its build.
 
 A run build cannot end while an execution of it has no closure. One that
 ended errored over such an execution asks, at its finish, whether the
@@ -135,7 +144,9 @@ lost and never run again, the build ends by that interruption, and the run is
 interrupted. One whose pod was being taken and was not shown dead in two
 minutes is closed as lost too, and its run says a lost run may be alive. An
 outcome the node delivers afterwards is refused: the closure is immutable
-(ADR-0017).
+(ADR-0017). When every execution the build ended over turns out to have an
+outcome on its node, nothing is lost and the build is not finished: the
+tracker runs its plan again and the step takes the real outcome.
 
 The landing queue applies the same rule to its other Runs with one
 difference. An interrupted compose Run is composed again, at most twice for

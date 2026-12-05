@@ -52,18 +52,61 @@ whoever admitted it and waits on it admits another Run in its place: a
 - **Nothing is run beside a command that may still be alive.** The build's
   record now says, for any build ended by an interruption, whether a lost
   run of one of its steps was not shown dead (`lost_run_may_be_alive`: the
-  engine's `CommandMayBeAlive` or `EarlierRunNotAsked`). A job's build used
+  engine's `CommandMayBeAlive` or `EarlierPodMayBeAlive`). A job's build used
   to be told that only in its log line; a Run's build was told nothing. A
   Run with such a build says `lost_run_may_be_alive` and is never
   re-admitted. A gate holds on it at once: the queue pauses naming it,
   without the no-verdict retry, because that retry would be a Run beside
   the command too. A person who knows the node is dead resumes the queue.
   A `run_pipeline` step admits nothing and fails.
+- **That word does not depend on what ended the build or the Run.** A
+  lost run that may be alive is a fact about a build and about its Run
+  whichever status they end with, and everything that would admit a Run in
+  the Run's place reads it first: a gate, the queue's compose and land, a
+  waited `run_pipeline` step, and `attempts:` over one. So:
+  - A build that something else ended too (it errored for a reason of its
+    own, or failed) while a step of it left a lost run possibly alive, or
+    while an exact execution of it was closed as lost with its pod not shown
+    dead, ends with the status it has and keeps a record all the same:
+    `interruption` with `lost_run_may_be_alive: true` and
+    `ended_otherwise: true`
+    (`db.InterruptedBuild.EndedOtherwise`). It is not a build ended by an
+    interruption: it is not rerun, it is not counted in a rerun chain, and
+    its Run is not an interrupted Run on its account.
+  - A Run says `lost_run_may_be_alive` when *any* build of it says so, when
+    any exact execution of it has a lost closure with `pod_known_dead:
+    false`, or when a build's record does not say either way (below). That
+    is read from every build and every closure of the Run at its terminal
+    publication, not from the builds that decided its status and not from
+    what one web's finish happened to see. A Run that also ended for another
+    reason (errored on its own, failed, aborted) keeps
+    `pipeline_runs.interruption` with `ended_otherwise: true` for that one
+    word; `atc.RunInterruption.Interrupted()` is false for it and
+    `MayBeAlive()` true.
+  - Every waiter holds on it before it reads the status as anything else: a
+    gate pauses the queue instead of taking the no-verdict retry (also for a
+    gate Run that was aborted); compose pauses the queue instead of ejecting
+    and composing the next entry; land pauses instead of the land Run a
+    failed land is given at once; a `run_pipeline` step admits nothing,
+    fails, and tells its build (`exec.NoteLostRunMayBeAlive`), which stops
+    `attempts:` from making its next attempt (a call of its own, with a
+    child Run of its own) and makes the parent build say the word in turn. A
+    gate Run that *failed* still ejects its entry: a red verdict admits
+    nothing in the Run's place.
+  - **A record that does not say.** `lost_run_may_be_alive` is always
+    written, true or false. A build's record without it was written by a web
+    built before this decision (ADR-0016 as it first reached `core`), which
+    recorded the interruption and not whether the lost run had ended. A Run with such a build is read as one whose lost run may be
+    alive, and says that its record did not say. This is what lets the web
+    roll: a multi-job Run one of whose builds an older web finished during
+    the roll pauses its queue instead of being re-admitted on a `false`
+    nobody wrote.
 - **The opt-out is the one there already is.** `repeat_on_node_loss: false`
   on a job (ADR-0015, owner ruling 1) now also means, for a job of a
   template, that a Run interrupted in that job is not re-admitted: the
   build's record says `repeat_off`, read from the job's config when the
-  build ends (an unreadable config counts as off), and the Run says so in
+  build ends (an unreadable config counts as off, and so does a job that is
+  no longer in its pipeline), and the Run says so in
   `not_repeated`. And on the job that holds a waited `run_pipeline` step it
   means that step re-admits nothing (`RunPipelinePlan.NoRepeatOnNodeLoss`,
   set with the task's, get's and put's). No field was added to a landing
@@ -95,7 +138,12 @@ whoever admitted it and waits on it admits another Run in its place: a
   last Run's id is the step's result, which later `inputs:` bind. With the
   budget spent the step fails, as it does for any child that did not
   succeed. A step that does not wait observes nothing and re-admits
-  nothing.
+  nothing. Under `attempts:` each attempt is a call of its own, counted
+  from zero at the port, but the budget is the step's: the Runs admitted in
+  place of interrupted ones are counted across the attempts, by template,
+  in the build's memory, and rebuilt by a web that restarts as it runs the
+  attempts again in order. An attempt made after the budget is spent gets
+  its one child and none in place of an interrupted one.
 - **A Run nobody waits on** (admitted through the API or `fly`, or by a
   `run_pipeline` without `wait`) is not re-admitted. It carries its
   interruption for whoever reads it.
@@ -137,8 +185,12 @@ execution of the build:
     pod left that the node had not yet been told (the same recovery a
     cancellation uses);
   - the node answers and holds no outcome: lost;
-  - the node no longer exists (its Node object is gone or the name belongs to
-    another node): lost. The ledger went with it;
+  - Kubernetes shows that the node no longer exists (its Node object is gone
+    or the name belongs to another node): lost. The ledger went with it.
+    Only Kubernetes shows that. The node plane's own not-found and its
+    refusal of an identity are also what a node that is there answers about
+    other things, and a lost closure taken on one would refuse the outcome
+    that node holds, so they count as a ledger that did not answer;
   - the node exists and its ledger does not answer: it is asked again, every
     second, for two minutes (`runs.LostExecutionGrace`, the grace a repeat
     gives a lost run's pod), and is then lost;
@@ -154,7 +206,32 @@ A build whose plan ended on nothing but unresolved exact outcomes and
 interruptions (`exec.EndedOnLostExecutions`) is then finished by the
 interruption of the first execution closed as lost. One that also errored
 for a reason of its own has its executions closed and is errored like any
-other: its Run is not interrupted.
+other: its Run is not interrupted. If one of those closures has
+`pod_known_dead: false` the build still says that a lost run of it may be
+alive (above), and so does its Run.
+
+Whether a lost run may be alive is decided from **every lost closure the
+build has**, read back from the Run's rows, and from what the plan's error and
+the build's own record said, not from the closures one asking happened to
+write. A web that closed one execution with its pod not shown dead and
+restarted while it waited on a second is followed by a web that closes only
+the second; that web reads the first closure too, and the step it ran again
+over the first one says so in its error.
+
+**When every open execution turns out to have an outcome.** A step can end on
+an unresolved outcome that exists: its budget for the ledger ran out, or a
+journal read failed, under a pod that ended normally (on the job runtime a
+finished command leaves a terminal pod). The asking then finds the pod dead,
+finds the outcome on the node and retains it; nothing is lost and nothing is
+open. The build is **not** finished: its step never took that outcome, and
+its error says only that the outcome was unresolved, whatever the exit code
+was. The build is left `started`, and the tracker runs its plan again, as it
+did before this decision; the step attaches to its closed execution and takes
+the real outcome. Finishing there would have ended a land Run `errored` over a
+push that succeeded, and the land Run admitted in its place would have read
+the trunk as moved and composed a landed entry again. When some executions
+are lost and others turned out to have an outcome, the build ends by the
+loss; the outcomes are retained in the Run.
 
 **The outcome may exist and not be recorded yet.** An exact execution's
 outcome is recorded by the web at the node's ledger, from what the command's
@@ -219,6 +296,35 @@ capture deadline passes, not two minutes after the loss.
   land Run at once. (That ordinary path has the same blind spot for a land
   Run that pushed and then errored some other way; this decision does not
   change it.)
+- **Either, ended for another reason beside a lost run that may be alive,**
+  pauses the queue too, whatever its status: nothing is composed in a
+  compose Run's place, and a land Run is not given the land Run a failed land
+  gets at once.
+
+## What this decision does not close
+
+- **An overdue gate Run.** A gate Run still `running` when its `wait` runs
+  out is asked to stop and its gate is given the no-verdict retry in the same
+  transaction. A request to stop is not a stop: the new gate Run is admitted
+  while the commands of the old one may still be running, on a node that
+  answers or on one that does not. This predates the decision and is
+  unchanged. It is not closed here because the only safe form is to wait
+  for the old Run to be terminal before the retry, and a Run whose
+  cancellation cannot reach its node never becomes terminal: the gate would
+  stall with the queue neither advancing nor paused. Where a gate's work
+  must not overlap itself, its template has to make it safe to.
+- **A build an older web finished beside a lost run that may be alive, for
+  another reason.** A web built before this decision wrote no record for
+  such a build, and nothing
+  distinguishes it from any errored build. Its Run is retried as before.
+- **The cancellation worker and a lost closure.** A closed execution is
+  done for the cancellation worker, a lost one included: it stops nothing
+  more. For a closure with `pod_known_dead: false` that leaves the command
+  to Kubernetes: its pod was being deleted or evicted when it was closed,
+  and the kubelet ends it when its node returns. A cancellation that raced
+  the closure and brings a finish is refused by the closure, retried, and
+  then finds the execution closed.
+
 
 ## Consequences
 
@@ -229,7 +335,10 @@ capture deadline passes, not two minutes after the loss.
   rewritten; an older web ignores the columns, so the web may roll. A gate
   Run that an older web settles during the roll is settled the old way, and
   an older web that meets a `lost` closure reads it as a closure, which is
-  all it asks of one.
+  all it asks of one. A build an older web finished by an interruption has
+  no `lost_run_may_be_alive` in its record, and a Run finalised by a new web
+  over such a build is held, not re-admitted (above): a queue can pause
+  during the roll on a Run whose lost run had in fact ended.
 - A Run build that ends over an open execution now holds its finish for up
   to two minutes per open execution while a pod is being taken or a ledger
   does not answer. Before, it returned at once and the tracker ran the plan
@@ -248,8 +357,17 @@ capture deadline passes, not two minutes after the loss.
 - A gate Run that left a lost run possibly alive now pauses the queue on
   the first such Run. Before, it was an errored Run and got a retry beside
   that command.
-- A build's API JSON gains `lost_run_may_be_alive` and `repeat_off` inside
-  `interruption`; a Run's gains `interruption`; a landing gate's gains
+- A build that errored for a reason of its own, or failed, beside a lost
+  run that may be alive now carries `interruption` in its API JSON, with
+  `ended_otherwise: true`. A reader that took any `interruption` to mean
+  "ended by an interruption" has to read that field; so does a reader of a
+  Run's.
+- A queue now pauses on a compose, gate or land Run that failed, errored on
+  its own or was aborted beside a lost run that may be alive. Before, the
+  entry was ejected, retried or landed again at once.
+- A build's API JSON gains `lost_run_may_be_alive` (always present),
+  `repeat_off` and `ended_otherwise` inside `interruption`; a Run's gains
+  `interruption`; a landing gate's gains
   `interruptions`. No `fly` table and no page of the web UI shows them: an
   interrupted Run reads `errored` there, and a gate says what happened in
   its `last_error`.
