@@ -63,7 +63,13 @@ func PodFailureDefinitions() []brine.StepDefinition {
 				if in.Err == nil {
 					return fmt.Errorf("expected the step to fail, it succeeded")
 				}
-				if !strings.HasPrefix(in.Message, "pod deleted externally:") {
+				// The deletion is an interruption, stated first in its own
+				// plain sentence; the watch's observation follows it.
+				lost, ok := runtime.InterruptionOf(in.Err)
+				if !ok || lost.Reason != runtime.InterruptionPodDeleted {
+					return fmt.Errorf("expected a pod_deleted runtime.InterruptionError, got %T: %v", in.Err, in.Err)
+				}
+				if !strings.Contains(in.Message, "pod deleted externally:") {
 					return fmt.Errorf("expected the failure to say the pod was deleted, got %q", in.Message)
 				}
 				return nil

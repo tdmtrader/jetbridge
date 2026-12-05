@@ -83,7 +83,8 @@ Feature: Direct compatibility process completion
   # eviction without node-wide pressure. Preserve the actual interruption
   # classification and the original diagnostic assertion.
   # The older RF-05 spec says "pod failed: Evicted"; current behavior is
-  # "pod interrupted: evicted", a distinct build classification, not just wording.
+  # an interruption: "the step's pod ... was lost: it was evicted from node ...
+  # (pod interrupted: evicted)", a typed cause the build records, not just wording.
   @RF-05 @RF-09
   Scenario: An evicted step reports the eviction, not a generic failure
     Given a task using Kubernetes

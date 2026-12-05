@@ -268,9 +268,11 @@ func closingStepDefinitions() []brine.StepDefinition {
 			"pods on the cluster",
 			func(in TaskOutcome) ([]string, error) { return in.Pods, nil }),
 
-		// Keeps its own body: it asserts a TYPE as well as a reason, and the
-		// message on the wrong type explains the classification rule — a plain
-		// error fails the build where an InterruptionError retries it.
+		// Keeps its own body: it asserts a TYPE as well as a reason. Nothing
+		// retries a step on either error, and both end the build errored. The
+		// type is what records why: a runtime.InterruptionError carries the
+		// reason, the pod, the node and whether the command had started into
+		// the build's error event, and a plain error carries none of it.
 		Assert[StepOutcome](
 			"the step was interrupted rather than failed, because it was {string}",
 			func(in StepOutcome, args Args) error {
@@ -282,7 +284,7 @@ func closingStepDefinitions() []brine.StepDefinition {
 				var interruption runtime.InterruptionError
 				if !errors.As(in.Err, &interruption) {
 					return fmt.Errorf(
-						"expected a retryable runtime.InterruptionError, got %T: %v — a plain error fails the build instead of retrying it",
+						"expected a runtime.InterruptionError, got %T: %v — a plain error errors the build without recording that its pod was lost, or why",
 						in.Err, in.Err)
 				}
 				if string(interruption.InterruptionReason()) != want {
