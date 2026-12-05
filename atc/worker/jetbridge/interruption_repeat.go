@@ -379,6 +379,11 @@ func (c *Container) discardInterruptedRun(ctx context.Context, logger lager.Logg
 			deletedJobs[job.UID] = true
 		}
 	}
+	// On the exec step runtime a Job is one the job step runtime left
+	// before the web was switched, and it may have no pod yet.
+	if err := c.removeStepJobsOfTheOtherRuntime(ctx); err != nil {
+		return nil, err
+	}
 	// Every pod that carries the step's handle is an earlier run's: the
 	// Job's pod, a pod whose Job went before it did, a pause pod, and a pod
 	// the other step runtime made before the web was switched (stepPods).

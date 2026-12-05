@@ -60,6 +60,39 @@ import (
 // stepPods lists every pod that carries this step's handle: the pause pod of
 // the exec step runtime, the pod of a step Job, and a Job's pod whose Job is
 // gone.
+// removeStepJobsOfTheOtherRuntime deletes every step Job that carries the
+// step's handle, for a web on the exec step runtime, which makes none: a Job
+// there is one a web left under the job step runtime before it was switched.
+// Such a Job may have no pod yet and still make one, so the step's pods say
+// nothing of it. It is deleted by its UID before the pods are listed; with
+// the Job gone nothing makes another pod, and the list that follows is the
+// whole of what the earlier runs left.
+//
+// A list or a deletion that is refused is an error: that the web may not
+// look does not show there is no Job.
+func (c *Container) removeStepJobsOfTheOtherRuntime(ctx context.Context) error {
+	if c.jobRuntime() {
+		return nil
+	}
+	handle := c.handle
+	if len(handle) > 63 {
+		handle = handle[:63]
+	}
+	jobs, err := c.clientset.BatchV1().Jobs(c.config.Namespace).List(ctx, metav1.ListOptions{
+		LabelSelector: handleLabelKey + "=" + handle,
+	})
+	if err != nil {
+		return fmt.Errorf("listing the step jobs an earlier run left: %w", err)
+	}
+	for i := range jobs.Items {
+		job := &jobs.Items[i]
+		if err := deleteStepJob(ctx, c.clientset, c.config.Namespace, job.Name, job.UID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (c *Container) stepPods(ctx context.Context) ([]corev1.Pod, error) {
 	handle := c.handle
 	if len(handle) > 63 {
@@ -134,6 +167,9 @@ func newRunID() string {
 func (c *Container) earlierRunLeft(ctx context.Context, made types.UID) error {
 	if !c.mayHaveRunBefore() || !c.repeatedInPlace() || c.containerSpec.Repeat != nil {
 		return nil
+	}
+	if err := c.removeStepJobsOfTheOtherRuntime(ctx); err != nil {
+		return wrapIfTransient(err)
 	}
 	pods, err := c.stepPods(ctx)
 	if err != nil {

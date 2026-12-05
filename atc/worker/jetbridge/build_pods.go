@@ -8,7 +8,6 @@ import (
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 )
@@ -89,13 +88,11 @@ func (p *BuildPods) notKnownDead(ctx context.Context, buildID int, asked func(ha
 	// lists, is still named here.
 	jobs, err := p.clientset.BatchV1().Jobs(p.cfg.Namespace).List(ctx, ofBuild)
 	if err != nil {
-		// Under exec the web makes no step Job, and a Role from a chart
-		// older than this web may not grant the list (stepJobsForbidden).
-		// What a web left under job is still found by its pod.
-		if p.cfg.StepRuntime == StepRuntimeJob || !apierrors.IsForbidden(err) {
-			return "", fmt.Errorf("listing the step jobs of build %d: %w", buildID, err)
-		}
-		jobs = &batchv1.JobList{}
+		// A refused list is no answer on either step runtime. The web makes
+		// no step Job under exec, but one a web left under job, before the
+		// switch, may have no pod yet and still make one: that the list is
+		// refused does not show there is none.
+		return "", fmt.Errorf("listing the step jobs of build %d: %w", buildID, err)
 	}
 	pods, err := p.clientset.CoreV1().Pods(p.cfg.Namespace).List(ctx, ofBuild)
 	if err != nil {

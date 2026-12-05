@@ -7,6 +7,7 @@ import (
 	"code.cloudfoundry.org/lager/v3/lagertest"
 	"context"
 	"errors"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"strings"
 	"testing"
 
@@ -540,4 +541,67 @@ func TestARepeatDisposesOfAPodTheJobMadeAfterTheStepsPodsWereListed(t *testing.T
 	for _, pod := range pods.Items {
 		t.Errorf("pod %s of the earlier run is left: the repeat would be made beside it", pod.Name)
 	}
+}
+
+// A web switched from the job step runtime to exec makes no step Job, and a
+// Job the web before it left may have no pod yet and still make one. The
+// step's pods say nothing of that Job, so it is looked for by the step's
+// handle and removed before anything is made; and a web that may not look is
+// told nothing, which is not the word that there is none.
+func TestAStepJobTheJobRuntimeLeftWithNoPodIsRemovedOnTheExecRuntime(t *testing.T) {
+	ctx := context.Background()
+	leftJob := func(container *Container) *batchv1.Job {
+		return &batchv1.Job{ObjectMeta: metav1.ObjectMeta{
+			Name: "the-job", Namespace: "test-ns", UID: "uid-of-the-job",
+			Labels: map[string]string{handleLabelKey: container.handle, runtimeLabelKey: StepRuntimeJob},
+		}}
+	}
+
+	t.Run("before a first run of the resumed step", func(t *testing.T) {
+		clientset := fake.NewSimpleClientset()
+		container := resumedExecContainer(clientset, &destroyingExecutor{}, db.ContainerTypeTask)
+		if err := clientset.Tracker().Add(leftJob(container)); err != nil {
+			t.Fatal(err)
+		}
+		if err := container.earlierRunLeft(ctx, ""); err != nil {
+			t.Fatalf("earlierRunLeft: %v", err)
+		}
+		if jobs := stepJobs(t, clientset); len(jobs) != 0 {
+			t.Errorf("Job %q is left: it can make a pod beside the step's pause pod", jobs[0].Name)
+		}
+	})
+
+	t.Run("in a repeat's setup", func(t *testing.T) {
+		clientset := fake.NewSimpleClientset()
+		container := resumedExecContainer(clientset, &destroyingExecutor{}, db.ContainerTypeTask)
+		if err := clientset.Tracker().Add(leftJob(container)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := container.discardInterruptedRun(ctx, lagertest.NewTestLogger("test"), false); err != nil {
+			t.Fatalf("discardInterruptedRun: %v", err)
+		}
+		if jobs := stepJobs(t, clientset); len(jobs) != 0 {
+			t.Errorf("Job %q is left: it can make a pod beside the repeat", jobs[0].Name)
+		}
+	})
+
+	t.Run("a Role that does not grant the list of Jobs is no answer", func(t *testing.T) {
+		clientset := fake.NewSimpleClientset()
+		container := resumedExecContainer(clientset, &destroyingExecutor{}, db.ContainerTypeTask)
+		clientset.PrependReactor("list", "jobs", func(k8stesting.Action) (bool, k8sruntime.Object, error) {
+			return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "jobs"}, "", errors.New("RBAC: access denied"))
+		})
+		if err := container.earlierRunLeft(ctx, ""); !apierrors.IsForbidden(err) {
+			t.Errorf("earlierRunLeft = %v, want the refusal", err)
+		}
+		if _, err := container.discardInterruptedRun(ctx, lagertest.NewTestLogger("test"), false); !apierrors.IsForbidden(err) {
+			t.Errorf("discardInterruptedRun = %v, want the refusal", err)
+		}
+		if _, err := container.Run(ctx, taskCommand, quietIO()); err == nil {
+			t.Error("Run made a pause pod with the step's earlier Jobs unasked")
+		}
+		if changes := podChanges(clientset); len(changes) != 0 {
+			t.Errorf("pod changes = %v, want nothing made", changes)
+		}
+	})
 }

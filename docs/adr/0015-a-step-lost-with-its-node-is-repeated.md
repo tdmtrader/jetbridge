@@ -127,7 +127,10 @@ interrupted.
   make one. The question waits up to two minutes for what it finds to end,
   so a sibling that was just cancelled, whose pod is ending, costs nothing.
   A list that fails (the API, or a Role that does not grant it) is no
-  answer, and nothing is run on it: no rerun, no further attempt. It changes
+  answer, and nothing is run on it: no rerun, no further attempt. That holds
+  on the `exec` step runtime as well, which makes no step Job: a Job a web
+  left under `job` before it was switched may have no pod yet, and a refused
+  list of Jobs does not show there is none. It changes
   nothing else about how the build ends, and a build that is aborted while
   the question waits ends by its cancellation. A build with no container
   when its tracking began is asked nothing and lists nothing.
