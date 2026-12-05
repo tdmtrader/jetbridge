@@ -243,6 +243,35 @@ var _ = Describe("an exact execution closed as lost", func() {
 		Expect(published.Interruption().LostRunMayBeAlive).To(BeTrue())
 	})
 
+	It("makes its Run say a lost run may be alive when the build then ended errored like any other", func() {
+		admit(true)
+		lose(db.LostRunExecution{Interruption: spot, PodKnownDead: false, Ledger: "did not answer"})
+		Expect(build.Finish(db.BuildStatusErrored)).To(Succeed())
+		_, err := dbConn.Exec(`UPDATE jobs SET last_scheduled=schedule_requested WHERE pipeline_id=(SELECT id FROM pipelines WHERE pipeline_run_id=$1)`, run.ID())
+		Expect(err).NotTo(HaveOccurred())
+		_, err = dbtest.FinalizeRun(ctx, dbConn, factory, run.ID())
+		Expect(err).NotTo(HaveOccurred())
+		published, _, err := factory.GetRunByID(run.ID())
+		Expect(err).NotTo(HaveOccurred())
+		Expect(published.Status()).To(Equal(atc.RunStatusErrored))
+		Expect(published.Interruption()).NotTo(BeNil())
+		Expect(published.Interruption().LostRunMayBeAlive).To(BeTrue())
+		Expect(published.Interruption().Interrupted()).To(BeFalse())
+	})
+
+	It("reads back every lost closure of the build, whichever web recorded it", func() {
+		admit(true)
+		alive := db.LostRunExecution{Interruption: spot, PodKnownDead: false, Ledger: "did not answer"}
+		lose(alive)
+		var all []db.LostRunExecution
+		Expect(inTx(func(tx db.Tx) error {
+			var err error
+			all, err = factory.LostRunExecutions(ctx, tx, build.ID())
+			return err
+		})).To(Succeed())
+		Expect(all).To(Equal([]db.LostRunExecution{alive}))
+	})
+
 	It("refuses a lost closure that does not say what was lost or what the ledger said", func() {
 		admit(true)
 		err := inTx(func(tx db.Tx) error {
