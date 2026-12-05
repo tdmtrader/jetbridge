@@ -34,12 +34,38 @@ func WithRepeat(ctx context.Context, repeat Repeat) context.Context {
 }
 
 // WithoutRepeat is ctx with no repeat: what a step that runs inside another
-// is given, so that the outer step's repeat is not taken for its own.
+// is given, so that the outer step's repeat is not taken for its own, and
+// the outer step is not told that its repeat started by a run of the inner
+// one (WithRepeatStarted).
 func WithoutRepeat(ctx context.Context) context.Context {
-	if RepeatFrom(ctx) == nil {
-		return ctx
+	if RepeatFrom(ctx) != nil {
+		ctx = context.WithValue(ctx, repeatKey{}, (*Repeat)(nil))
 	}
-	return context.WithValue(ctx, repeatKey{}, (*Repeat)(nil))
+	if started, _ := ctx.Value(repeatStartedKey{}).(func()); started != nil {
+		ctx = context.WithValue(ctx, repeatStartedKey{}, (func())(nil))
+	}
+	return ctx
+}
+
+type repeatStartedKey struct{}
+
+// WithRepeatStarted is ctx under which a runtime that sets a repeat up tells
+// the step so, by calling started (RepeatStarted). Until then the step has
+// only asked for the repeat: the runtime may yet refuse it
+// (ErrRepeatNotStarted, ErrNeverRepeated), and a step that ends before it
+// reaches the runtime never ran again at all.
+func WithRepeatStarted(ctx context.Context, started func()) context.Context {
+	return context.WithValue(ctx, repeatStartedKey{}, started)
+}
+
+// RepeatStarted is called by a runtime once it has set a repeat up: every
+// earlier run is known dead, what it left is gone, and there is a node the
+// repeat's pod can go to. What the runtime makes next is the repeat's own.
+// It does nothing under a ctx that carries no repeat to tell of.
+func RepeatStarted(ctx context.Context) {
+	if started, _ := ctx.Value(repeatStartedKey{}).(func()); started != nil {
+		started()
+	}
 }
 
 // RepeatFrom is the repeat ctx runs a step under, or nil for a step's first

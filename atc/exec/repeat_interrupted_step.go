@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"code.cloudfoundry.org/lager/v3"
@@ -51,17 +52,26 @@ func RepeatInterrupted(step Step, kind string, delegateFactory BuildStepDelegate
 
 func (step RepeatInterruptedStep) Run(ctx context.Context, state RunState) (bool, error) {
 	return repeatInterruptedRuns(ctx, step.kind,
-		func(logger lager.Logger, interruption runtime.Interruption, repeat int) {
-			step.delegateFactory.BuildStepDelegate(state).RepeatingInterrupted(logger, interruption, repeat, InterruptionRepeats)
-		},
+		func() repeatAnnouncer { return step.delegateFactory.BuildStepDelegate(state) },
 		func(ctx context.Context) (bool, error) { return step.Step.Run(ctx, state) },
 	)
 }
 
+// repeatAnnouncer is where a step that lost its pod says so: the step's log
+// (BuildStepDelegate).
+type repeatAnnouncer interface {
+	PreparingRepeat(logger lager.Logger, interruption runtime.Interruption, repeat, budget int)
+	RepeatingInterrupted(logger lager.Logger, repeat, budget int)
+}
+
 // repeatInterruptedRuns calls run, and calls it again each time it ends with
-// an interruption, up to InterruptionRepeats times. announce is told of each
-// repeat before it runs. It is the whole of RepeatInterruptedStep, and what a
-// check step uses around its own command (CheckStep.run).
+// an interruption, up to InterruptionRepeats times. The announcer is told of
+// each loss as a repeat is asked for, and of each repeat once the runtime has
+// set it up (runtime.RepeatStarted): a repeat is counted then, and not when
+// it is asked for. One the runtime refuses, or that ends before it reaches
+// the runtime, is neither announced as running nor counted. It is the whole
+// of RepeatInterruptedStep, and what a check step uses around its own command
+// (CheckStep.run).
 //
 // The count starts at the run the runtime says was lost
 // (runtime.LostRunRepeat), which after a web restart is not 0.
@@ -73,7 +83,7 @@ func (step RepeatInterruptedStep) Run(ctx context.Context, state RunState) (bool
 func repeatInterruptedRuns(
 	ctx context.Context,
 	kind string,
-	announce func(logger lager.Logger, interruption runtime.Interruption, repeat int),
+	announcer func() repeatAnnouncer,
 	run func(context.Context) (bool, error),
 ) (ok bool, err error) {
 	// unsettled is the error of each interrupted run that nothing here has
@@ -132,8 +142,20 @@ func repeatInterruptedRuns(
 	}
 	for repeat := 0; ; repeat++ {
 		runCtx := ctx
+		// started is whether the runtime set this repeat up. Until it does
+		// the step has only asked: the log says no more than that a repeat
+		// is being prepared, and no repeat is counted.
+		var started atomic.Bool
 		if repeat > 0 {
 			runCtx = runtime.WithRepeat(ctx, runtime.Repeat{Number: repeat, ID: newRepeatID(), LostNodes: knownNodes(lost)})
+			number, reason := repeat, string(last.InterruptionReason())
+			runCtx = runtime.WithRepeatStarted(runCtx, func() {
+				if started.Swap(true) {
+					return
+				}
+				metric.StepInterruptionRepeated(reason, kind)
+				announcer().RepeatingInterrupted(logger, number, InterruptionRepeats)
+			})
 		}
 		// A repeat that reached the runtime had every earlier run disposed
 		// of there. None of them is asked about again: the repeat's pod now
@@ -176,11 +198,16 @@ func repeatInterruptedRuns(
 			return ok, err
 		}
 		if repeat > 0 && errors.Is(err, runtime.ErrInputLost) {
+			// Once the log says the step is running again, what could not
+			// run is that repeat.
+			subject := "the step could not be run again"
+			if started.Load() {
+				subject = "the repeat could not run"
+			}
 			return ok, &InterruptedStepError{
 				interruption: last,
-				outcome: "the step could not be run again because an input it reads was lost with " +
-					nodeList(lost[len(lost)-1:]),
-				cause: besideLost(err),
+				outcome:      subject + " because an input it reads was lost with " + nodeList(lost[len(lost)-1:]),
+				cause:        besideLost(err),
 			}
 		}
 		if repeat > 0 && errors.Is(err, runtime.ErrNeverRepeated) {
@@ -189,7 +216,13 @@ func repeatInterruptedRuns(
 		// The repeat was not started: the earlier run could not be shown to
 		// be dead, or no node can take the repeat. The cause says which.
 		if repeat > 0 && errors.Is(err, runtime.ErrRepeatNotStarted) {
-			return ok, &InterruptedStepError{interruption: last, outcome: "the step was not run again", cause: besideLost(err)}
+			outcome := "the step was not run again"
+			if started.Load() {
+				// The log already says the step is running again. Its pod
+				// was made and never ran: no node took it.
+				outcome = "the repeat was set up and did not run"
+			}
+			return ok, &InterruptedStepError{interruption: last, outcome: outcome, cause: besideLost(err)}
 		}
 		var interruption runtime.InterruptionError
 		if !errors.As(err, &interruption) {
@@ -239,8 +272,7 @@ func repeatInterruptedRuns(
 		logger.Info("repeating-interrupted-step", lager.Data{
 			"kind": kind, "repeat": repeat + 1, "interruption": interruption.Interruption(),
 		})
-		metric.StepInterruptionRepeated(string(interruption.InterruptionReason()), kind)
-		announce(logger, interruption.Interruption(), repeat+1)
+		announcer().PreparingRepeat(logger, interruption.Interruption(), repeat+1, InterruptionRepeats)
 	}
 }
 

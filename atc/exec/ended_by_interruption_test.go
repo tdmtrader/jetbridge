@@ -126,4 +126,5 @@ var _ = Describe("EndedByInterruption", func() {
 // unannouncedRepeats is a delegate of a step whose repeats nobody reads.
 type unannouncedRepeats struct{ BuildStepDelegate }
 
-func (unannouncedRepeats) RepeatingInterrupted(lager.Logger, runtime.Interruption, int, int) {}
+func (unannouncedRepeats) PreparingRepeat(lager.Logger, runtime.Interruption, int, int) {}
+func (unannouncedRepeats) RepeatingInterrupted(lager.Logger, int, int)                  {}

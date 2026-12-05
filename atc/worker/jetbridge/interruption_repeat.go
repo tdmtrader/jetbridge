@@ -195,6 +195,9 @@ func (c *Container) prepareRepeat(ctx context.Context) error {
 		return repeatNotStarted(err)
 	}
 	c.excludedNodes = keepOff
+	// The repeat is set up: what is made next is its own. Until here the
+	// step had only asked for it.
+	runtime.RepeatStarted(ctx)
 	return nil
 }
 

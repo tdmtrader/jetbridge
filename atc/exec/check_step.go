@@ -233,9 +233,7 @@ func (step *CheckStep) run(ctx context.Context, state RunState, delegate CheckDe
 			// "just ended" and not run at all.
 			var processResult runtime.ProcessResult
 			_, runErr = repeatInterruptedRuns(ctx, string(db.ContainerTypeCheck),
-				func(logger lager.Logger, interruption runtime.Interruption, repeat int) {
-					delegate.RepeatingInterrupted(logger, interruption, repeat, InterruptionRepeats)
-				},
+				func() repeatAnnouncer { return delegate },
 				func(ctx context.Context) (bool, error) {
 					var err error
 					versions, processResult, err = step.runCheck(ctx, logger, delegate, imageSpec, resourceConfig, source, fromVersion)

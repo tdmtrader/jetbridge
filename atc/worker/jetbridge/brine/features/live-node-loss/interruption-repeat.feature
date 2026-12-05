@@ -21,7 +21,9 @@ Feature: A step whose pod is lost is run again in place
     When the task's pod is "<lost>" while its command runs
     Then the build ends "succeeded"
     And the step's log says "was lost: it was deleted on node"
-    And the step's log says "its command had started; running the step again on another node (repeat 1 of 2)"
+    And the step's log says "its command had started; preparing to run the step again (repeat 1 of 2)"
+    And the step's log says "running the step again on another node (repeat 1 of 2)"
+    And the step's log says 1 times that the step is running again
     And the command was started 2 times
     And the step had 2 pods, one after the other and each repeat's carrying its number
     And the command finished 1 times
@@ -77,6 +79,8 @@ Feature: A step whose pod is lost is run again in place
     Given a job's build whose task runs on Kubernetes beside a sidecar that does not end when its pod is deleted
     When the task's pod is deleted while its command runs and does not end
     Then the build ends "errored"
+    And the step's log says "its command had started; preparing to run the step again (repeat 1 of 2)"
+    And the step's log says 0 times that the step is running again
     And the build's errors say "the step was not run again"
     And the build's errors say "has not ended and has not left the API after 2m0s"
     And the build's errors say "the node may still be running the command, so the pod is left as it is and nothing is run beside it"

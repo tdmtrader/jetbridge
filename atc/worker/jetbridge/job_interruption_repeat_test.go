@@ -866,8 +866,13 @@ func TestARepeatsSetupSaysItDisposedOfTheEarlierRuns(t *testing.T) {
 		spec.Repeat = repeatOf(1, "node-1")
 		again := jobRuntimeContainer(t, clientset, db.ContainerTypeTask, spec)
 		repeatCtx, disposal := runtime.WithLostRunsDisposal(ctx)
+		started := 0
+		repeatCtx = runtime.WithRepeatStarted(repeatCtx, func() { started++ })
 		if err := again.prepareRepeat(repeatCtx); err != nil {
 			t.Fatalf("prepareRepeat: %v", err)
+		}
+		if started != 1 {
+			t.Fatalf("the repeat's setup told the step %d times that the repeat started, want once", started)
 		}
 		if !disposal.Disposed() {
 			t.Fatal("the repeat's setup did not say it disposed of the earlier run")
@@ -903,6 +908,7 @@ func TestARepeatsSetupSaysItDisposedOfTheEarlierRuns(t *testing.T) {
 			t.Fatal(err)
 		}
 		repeatCtx, disposal := runtime.WithLostRunsDisposal(ctx)
+		repeatCtx = runtime.WithRepeatStarted(repeatCtx, func() { t.Error("a refused repeat told the step it started") })
 		if err := container.prepareRepeat(repeatCtx); !errors.Is(err, runtime.ErrEarlierRunMayBeAlive) {
 			t.Fatalf("prepareRepeat = %v, want a refusal", err)
 		}
@@ -915,6 +921,7 @@ func TestARepeatsSetupSaysItDisposedOfTheEarlierRuns(t *testing.T) {
 		clientset := fake.NewSimpleClientset()
 		container := jobRuntimeContainer(t, clientset, db.ContainerTypeTask, runtime.ContainerSpec{Dir: "/d"})
 		firstCtx, disposal := runtime.WithLostRunsDisposal(ctx)
+		firstCtx = runtime.WithRepeatStarted(firstCtx, func() { t.Error("a first run told a step its repeat started") })
 		if err := container.prepareRepeat(firstCtx); err != nil {
 			t.Fatal(err)
 		}

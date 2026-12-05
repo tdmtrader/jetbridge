@@ -1466,7 +1466,8 @@ func (unannouncedRepeats) BuildStepDelegate(exec.RunState) exec.BuildStepDelegat
 
 type unannouncedRepeat struct{ exec.BuildStepDelegate }
 
-func (unannouncedRepeat) RepeatingInterrupted(lager.Logger, runtime.Interruption, int, int) {}
+func (unannouncedRepeat) PreparingRepeat(lager.Logger, runtime.Interruption, int, int) {}
+func (unannouncedRepeat) RepeatingInterrupted(lager.Logger, int, int)                  {}
 
 // lossThatStaysAlive is an interrupted run's error whose run is never shown
 // dead.

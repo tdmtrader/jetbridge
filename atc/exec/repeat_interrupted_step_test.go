@@ -59,6 +59,11 @@ var _ = Describe("RepeatInterruptedStep", func() {
 		inner.RunStub = func(ctx context.Context, _ RunState) (bool, error) {
 			repeats = append(repeats, runtime.RepeatFrom(ctx))
 			result := results[len(repeats)-1]
+			// As the runtime does once it has set a repeat up, and not for
+			// one it refuses.
+			if runtime.RepeatFrom(ctx) != nil && !result.refusedAtSetUp() {
+				runtime.RepeatStarted(ctx)
+			}
 			if result.then != nil {
 				result.then()
 			}
@@ -169,9 +174,10 @@ var _ = Describe("RepeatInterruptedStep", func() {
 			Expect(repeats[1].ID).ToNot(BeEmpty())
 		})
 
-		It("says so in the build log in one line, and logs no error", func() {
+		It("says in the build log what was lost and, once the repeat is set up, that the step is running again, and logs no error", func() {
 			Expect(execBuildLog(fixture, build, event.OriginSourceStderr)).To(Equal(
 				"the step's pod task-spot-1 was lost: it was preempted on node spot-1; its command had started; " +
+					"preparing to run the step again (repeat 1 of 2)\n" +
 					"running the step again on another node (repeat 1 of 2)\n"))
 			Expect(execBuildErrorMessages(fixture, build)).To(BeEmpty())
 		})
@@ -286,11 +292,13 @@ var _ = Describe("RepeatInterruptedStep", func() {
 			Expect(recorded).To(Equal([]*event.Interruption{{Reason: "preempted", Pod: "task-spot-3", Node: "spot-3"}}))
 		})
 
-		It("logs one line for each repeat", func() {
+		It("logs each loss and each repeat", func() {
 			Expect(execBuildLog(fixture, build, event.OriginSourceStderr)).To(Equal(
 				"the step's pod task-spot-1 was lost: it was preempted on node spot-1; its command had started; " +
+					"preparing to run the step again (repeat 1 of 2)\n" +
 					"running the step again on another node (repeat 1 of 2)\n" +
 					"the step's pod task-spot-2 was lost: node spot-2 was lost; its command had started; " +
+					"preparing to run the step again (repeat 2 of 2)\n" +
 					"running the step again on another node (repeat 2 of 2)\n"))
 		})
 	})
@@ -416,9 +424,32 @@ var _ = Describe("RepeatInterruptedStep", func() {
 			Expect(inner.RunCallCount()).To(Equal(2))
 		})
 
-		It("counts the one repeat started and the step as one whose input was lost", func() {
-			Expect(counted.since(stepRepeatsFamily, nil)).To(BeNumerically("==", 1))
+		// The input could not be streamed before the runtime was asked for
+		// the repeat: nothing was set up.
+		It("counts no repeat started, and the step as one whose input was lost", func() {
+			Expect(counted.since(stepRepeatsFamily, nil)).To(BeZero())
 			Expect(counted.since(stepOutcomesFamily, outcome("input_lost"))).To(BeNumerically("==", 1))
+		})
+
+		// The repeat's pod was made on another node, and could not fetch
+		// the input there.
+		Context("on the repeat's own pod, after the runtime had set the repeat up", func() {
+			BeforeEach(func() {
+				results[1] = scriptedResult{afterSetUp: true, err: fmt.Errorf(
+					"%w: the step's inputs could not be fetched on node spot-2: init failed", runtime.ErrInputLost)}
+			})
+
+			It("counts the repeat started, and says the repeat could not run, not that the step could not be run again", func() {
+				Expect(counted.since(stepRepeatsFamily, nil)).To(BeNumerically("==", 1))
+				Expect(counted.since(stepOutcomesFamily, outcome("input_lost"))).To(BeNumerically("==", 1))
+				Expect(execBuildLog(fixture, build, event.OriginSourceStderr)).To(HaveSuffix(
+					"running the step again on another node (repeat 1 of 2)\n"))
+				Expect(execBuildErrorMessages(fixture, build)).To(Equal([]string{
+					"the step's pod task-spot-1 was lost: node spot-1 was lost; its command had started; " +
+						"the repeat could not run because an input it reads was lost with node spot-1 " +
+						"(an input is no longer readable: the step's inputs could not be fetched on node spot-2: init failed)",
+				}))
+			})
 		})
 
 		It("ends errored with the interruption still its typed cause", func() {
@@ -488,6 +519,41 @@ var _ = Describe("RepeatInterruptedStep", func() {
 		It("counts the step as one whose repeat was not started", func() {
 			Expect(counted.since(stepOutcomesFamily, outcome("not_started"))).To(BeNumerically("==", 1))
 			Expect(counted.since(stepOutcomesFamily, nil)).To(BeNumerically("==", 1))
+		})
+
+		It("says in the build log what was lost and that a repeat was being prepared, and never that the step is running again", func() {
+			Expect(execBuildLog(fixture, build, event.OriginSourceStderr)).To(Equal(
+				"the step's pod task-spot-1 was lost: node spot-1 was lost; its command had started; " +
+					"preparing to run the step again (repeat 1 of 2)\n"))
+		})
+
+		It("counts no repeat started", func() {
+			Expect(counted.since(stepInterruptionsFamily, nil)).To(BeNumerically("==", 1))
+			Expect(counted.since(stepRepeatsFamily, nil)).To(BeZero())
+		})
+
+		// The runtime set the repeat up and made its pod, and no node took
+		// the pod: the repeat was started and never ran.
+		Context("after the runtime had set it up, because its pod was never scheduled", func() {
+			BeforeEach(func() {
+				results[1] = scriptedResult{afterSetUp: true, err: fmt.Errorf("run task: %w",
+					runtime.NoNodeForRepeat(fmt.Errorf("%w: its pod, kept off spot-1, was not scheduled: pod scheduling timeout", runtime.ErrRepeatNotStarted)))}
+			})
+
+			It("says the repeat was set up and did not run, not that the step was not run again", func() {
+				Expect(execBuildLog(fixture, build, event.OriginSourceStderr)).To(Equal(
+					"the step's pod task-spot-1 was lost: node spot-1 was lost; its command had started; " +
+						"preparing to run the step again (repeat 1 of 2)\n" +
+						"running the step again on another node (repeat 1 of 2)\n"))
+				Expect(runErr).To(MatchError(ContainSubstring(
+					"the repeat was set up and did not run (run task: the step could not be run again: its pod, kept off spot-1, was not scheduled: pod scheduling timeout)")))
+				Expect(runErr).NotTo(MatchError(ContainSubstring("the step was not run again")))
+			})
+
+			It("counts the repeat started, and the step as one no node took", func() {
+				Expect(counted.since(stepRepeatsFamily, nil)).To(BeNumerically("==", 1))
+				Expect(counted.since(stepOutcomesFamily, outcome("no_node"))).To(BeNumerically("==", 1))
+			})
 		})
 
 		Context("because the earlier run could not be shown dead", func() {
@@ -574,7 +640,11 @@ var _ = Describe("RepeatInterruptedStep", func() {
 	Context("when a step inside this one already spent its repeats", func() {
 		BeforeEach(func() {
 			spent := new(scriptedStep)
-			spent.RunReturns(false, lostOn("spot-1", runtime.InterruptionPreempted, true))
+			spent.RunStub = func(ctx context.Context, _ RunState) (bool, error) {
+				// Each repeat was set up by the runtime, and lost in turn.
+				runtime.RepeatStarted(ctx)
+				return false, lostOn("spot-1", runtime.InterruptionPreempted, true)
+			}
 			image := RepeatInterrupted(spent, "get", delegateFactory)
 			results = []scriptedResult{{}}
 			inner.RunStub = func(ctx context.Context, state RunState) (bool, error) {
@@ -938,6 +1008,19 @@ type scriptedResult struct {
 	ok   bool
 	err  error
 	then func()
+	// afterSetUp is for an err that says the repeat did not run and came
+	// after the runtime had set it up: its pod was never scheduled, or
+	// could not fetch an input.
+	afterSetUp bool
+}
+
+// refusedAtSetUp is whether the runtime refused to set the repeat up.
+func (result scriptedResult) refusedAtSetUp() bool {
+	if result.afterSetUp {
+		return false
+	}
+	return errors.Is(result.err, runtime.ErrRepeatNotStarted) || errors.Is(result.err, runtime.ErrNeverRepeated) ||
+		errors.Is(result.err, runtime.ErrInputLost)
 }
 
 // confirmableLoss is an interruption as a runtime that can show the lost run

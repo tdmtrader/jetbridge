@@ -101,7 +101,8 @@ On the step that was lost (stderr of the step):
 
 | Line | Meaning |
 |---|---|
-| `the step's pod <pod> was lost: it was preempted on node <node>; its command had started; running the step again on another node (repeat 1 of 2)` | The step was interrupted and is being repeated. One line per repeat. Nothing to do. The middle clause varies with the reason: `it was evicted from node …`, `node … was lost`, `it was deleted on node …`. |
+| `the step's pod <pod> was lost: it was preempted on node <node>; its command had started; preparing to run the step again (repeat 1 of 2)` | The step was interrupted and a repeat was asked for. Nothing has run again yet: the web is waiting for the lost pod to be known dead (up to two minutes) and looking for a node. The middle clause varies with the reason: `it was evicted from node …`, `node … was lost`, `it was deleted on node …`. |
+| `running the step again on another node (repeat 1 of 2)` | The repeat is set up: the earlier run is known dead and a node can take the repeat's pod. Nothing to do. If this line does not follow the one above, either the step's error says why the step was not run again, or the repeat needed no pod (a get answered from a cache) and the step went on. |
 | `… (node <node> had notice of its preemption: …)` | The node carried a preemption notice (the daemon's annotation or the termination taint), which is why the reason is `preempted`. |
 
 As the step's error, when it is not repeated:
@@ -111,8 +112,9 @@ As the step's error, when it is not repeated:
 | `the step was run 3 times and lost its pod each time (nodes a, b, c); it is not run again` | The step's repeats are spent. The build is rerun if it is due one. |
 | `the pod lost was that of the step's repeat 2 of 2, counted on from the repeat the pod of an earlier run carries; this web saw the step's pod lost once (node a); it is not run again` | The same, after a web restart: the count came from the label on the lost pod. |
 | `the step was not run again (… has not ended and has not left the API after 2m0s: the node may still be running the command, so the pod is left as it is and nothing is run beside it)` | The earlier run could not be shown dead. No repeat, and no automatic rerun. Find out whether the node is dead; rerun by hand if it is. |
-| `the step was not run again (… no node is ready and schedulable with a ready artifact daemon, so its pod would never be scheduled)` or `(… its pod, kept off <nodes>, was not scheduled: …)` | No node took the repeat. The build is rerun if it is due one. |
-| `the step could not be run again because an input it reads was lost with node <node>` | The only copy of an input was on the lost node. The build is rerun. |
+| `the step was not run again (… no node is ready and schedulable with a ready artifact daemon, so its pod would never be scheduled)` | No node could take the repeat. The build is rerun if it is due one. |
+| `the repeat was set up and did not run (… its pod, kept off <nodes>, was not scheduled: …)` | The repeat's pod was made (the log says `running the step again`) and no node took it before the scheduling timeout. The build is rerun if it is due one. |
+| `the step could not be run again because an input it reads was lost with node <node>`, or `the repeat could not run because …` when the repeat's pod had been made | The only copy of an input was on the lost node. The build is rerun. |
 | `the step is not run again` | The runtime refused (an exact execution), or the step was cancelled or its job turned repeats off and its lost run could not be shown dead. |
 
 On the lost step, written as the build ends (a job's build only):
@@ -149,12 +151,18 @@ pod, a node, a build or a job. The web's counters are also OTel instruments
 
 | Metric | Labels | Counts |
 |---|---|---|
-| `concourse_steps_interruptions_total` | `reason` (`pod_deleted`, `evicted`, `node_lost`, `preempted`), `command_started` (`true`, `false`) | Runs of a step that ended by an interruption. |
-| `concourse_steps_interruption_repeats_total` | `reason`, `type` (`task`, `get`, `put`, `check`) | Repeats started. |
+| `concourse_steps_interruptions_total` | `reason` (`pod_deleted`, `evicted`, `node_lost`, `preempted`, and `other` for a reason that is none of them), `command_started` (`true`, `false`) | Runs of a step that ended by an interruption. |
+| `concourse_steps_interruption_repeats_total` | `reason`, `type` (`task`, `get`, `put`, `check`) | Repeats the runtime set up: the earlier run known dead and a node found. A repeat that was asked for and refused is not one; it shows among the outcomes. |
 | `concourse_steps_interruption_outcomes_total` | `outcome` | How a step that lost a run ended, once per step: `recovered` (a repeat ran to its end, whatever the command's result), `budget_spent`, `earlier_run_may_be_alive`, `no_node`, `not_started` (the repeat could not be set up for another reason), `input_lost`, `never_repeated`, `repeats_off`, `cancelled`, `timed_out`, `errored` (a repeat ended on an error of its own). |
 | `concourse_builds_interruption_reruns_total` | `reason` | Automatic reruns created. |
 | `concourse_builds_interruption_reruns_refused_total` | `why` | Builds ended by an interruption and not rerun: `opted_out`, `budget_spent`, `lost_run_may_be_alive`, `earlier_pods`, `config_unreadable`, `job_removed`, `job_paused`, `pipeline_paused`, `pipeline_archived`, `no_job` (a one-off build or a check), `run_build`, `aborted`. |
 | `concourse_builds_earlier_pods_questions_total` | `before` (`rerun`, `attempt`), `answer` (`known_dead`, `not_known_dead`, `could_not_ask`) | Times a build picked up after a web restart was asked about its pods before its rerun or before the next attempt of `attempts:`. |
+
+Every series of these six is there from the web's start, at zero: 10, 20, 11,
+5, 12 and 6 of them. A `rate()` over a reason or an outcome that has not
+happened reads 0, and an alert on one is not "no data" on a cluster that has
+lost no node. The OTel instruments carry the same members at zero from the
+moment they are created.
 
 Not counted: an interruption of a task, get or put in a Run's build (those
 steps are not wrapped by what repeats a step; a Run's check is counted, as
