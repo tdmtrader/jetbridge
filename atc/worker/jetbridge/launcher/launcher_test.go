@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -786,6 +787,34 @@ func TestEnvelope401IsRetriedOnlyWithARotatedToken(t *testing.T) {
 	}
 	if len(*tokens) != 1 {
 		t.Fatalf("presented %q; a refused token that was not rotated is final", *tokens)
+	}
+}
+
+// A retry opens a new connection, so the Service balances it afresh across
+// the web's replicas: the one that answered 503 does not hold this pod's
+// envelope, and a kept connection would return every retry to it.
+func TestEveryEnvelopeAttemptOpensItsOwnConnection(t *testing.T) {
+	var connections, calls atomic.Int32
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) <= 3 {
+			http.Error(w, "not this replica", http.StatusServiceUnavailable)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(envelope{Stdin: base64.StdEncoding.EncodeToString([]byte("from the envelope\n"))})
+	}))
+	srv.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			connections.Add(1)
+		}
+	}
+	srv.Start()
+	t.Cleanup(srv.Close)
+	code, stdout, stderr, _ := runLauncher(t, "--envelope-url", srv.URL, "--token-file", writeToken(t, "tok"), "--", "cat")
+	if code != 0 || stdout != "from the envelope\n" {
+		t.Fatalf("exit = %d stdout = %q stderr = %q", code, stdout, stderr)
+	}
+	if calls.Load() != 4 || connections.Load() != 4 {
+		t.Fatalf("%d attempts over %d connections; want each on its own", calls.Load(), connections.Load())
 	}
 }
 

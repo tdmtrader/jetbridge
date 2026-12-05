@@ -502,6 +502,10 @@ func fetchEnvelopeOnce(ctx context.Context, client *http.Client, url, token stri
 
 func newHTTPClient(caFile string) (*http.Client, error) {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
+	// One connection per attempt. The web that answers 503 is one replica
+	// that does not have this pod's envelope yet; a kept connection would
+	// take every retry back to it, however many others do.
+	transport.DisableKeepAlives = true
 	if caFile != "" {
 		pem, err := os.ReadFile(caFile)
 		if err != nil {
