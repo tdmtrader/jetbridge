@@ -251,3 +251,55 @@ func InterruptionMessage(err error) (runtime.Interruption, string, bool) {
 	}
 	return runtime.Interruption{}, "", false
 }
+
+// EndedByInterruption reports whether err, the error a build's plan ended
+// with, has interruptions as its only causes, and gives the one the build's
+// error says (InterruptionMessage).
+// That is the build that is rerun for the interruption: nothing else went
+// wrong in it that a second run would meet again.
+//
+// An error with several causes (steps of an in_parallel, a step and its
+// ensure or on_error hook) is such an error only when every one of them is
+// an interruption. One step lost with its node beside another that errored
+// for a reason of its own is not: the rerun would end on that reason, and it
+// is what the build's reader has to see. A step that failed is not an error
+// and decides nothing here; the rerun finds its failure again and ends
+// failed, which is the truer status.
+func EndedByInterruption(err error) (runtime.Interruption, bool) {
+	if err == nil || !onlyInterruptions(err) {
+		return runtime.Interruption{}, false
+	}
+	interruption, _, ok := InterruptionMessage(err)
+	return interruption, ok
+}
+
+// onlyInterruptions walks err's tree of causes. A step that an interruption
+// ended is a leaf: what it wraps is detail of that interruption.
+func onlyInterruptions(err error) bool {
+	switch err.(type) {
+	case *InterruptedStepError, runtime.InterruptionError:
+		return true
+	}
+
+	var causes []error
+	switch wrapper := err.(type) {
+	// multierror.Error unwraps to a chain; its list is what it holds.
+	case interface{ WrappedErrors() []error }:
+		causes = wrapper.WrappedErrors()
+	case interface{ Unwrap() []error }:
+		causes = wrapper.Unwrap()
+	case interface{ Unwrap() error }:
+		if cause := wrapper.Unwrap(); cause != nil {
+			causes = []error{cause}
+		}
+	}
+	if len(causes) == 0 {
+		return false
+	}
+	for _, cause := range causes {
+		if cause == nil || !onlyInterruptions(cause) {
+			return false
+		}
+	}
+	return true
+}
