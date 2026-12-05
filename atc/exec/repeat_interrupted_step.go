@@ -112,7 +112,10 @@ func repeatInterruptedRuns(
 		}
 		// An abort or a timeout that came with the loss is reported as
 		// itself, and nothing is run for a build that is going away.
-		if ctx.Err() != nil || isStepTimeout(err) {
+		if ctx.Err() != nil {
+			return ok, lostRunNotAskedAbout(err)
+		}
+		if isStepTimeout(err) {
 			return ok, err
 		}
 		// A step this one ran inside itself already spent its repeats.
@@ -204,7 +207,10 @@ func (step WithoutInterruptionRepeatsStep) Run(ctx context.Context, state RunSta
 // timeout: neither is rerun, and neither waits on a pod. A step that an
 // interruption already ended (InterruptedStepError) has asked.
 func lostRunShownDead(ctx context.Context, err error) error {
-	if err == nil || ctx.Err() != nil || isStepTimeout(err) {
+	if ctx.Err() != nil {
+		return lostRunNotAskedAbout(err)
+	}
+	if err == nil || isStepTimeout(err) {
 		return err
 	}
 	var ended *InterruptedStepError
@@ -219,6 +225,28 @@ func lostRunShownDead(ctx context.Context, err error) error {
 		return &InterruptedStepError{interruption: interruption, outcome: "the step is not run again", cause: alive}
 	}
 	return err
+}
+
+// lostRunNotAskedAbout is err, the error of a step that was cancelled, with
+// the run an interruption took from it marked as one that may still be alive.
+// A cancelled step waits on no pod, so nothing showed that run dead.
+//
+// A build that is being aborted is not rerun whatever its error says. But a
+// step is also cancelled by a failed sibling of a fail-fast in_parallel, in a
+// build that goes on to end by that sibling's interruption and would be
+// rerun; the mark is what stops that. It carries no cancellation in its
+// chain, so what drops a cancelled step's error keeps it.
+func lostRunNotAskedAbout(err error) error {
+	var interruption runtime.InterruptionError
+	if err == nil || errors.Is(err, runtime.ErrEarlierRunMayBeAlive) || !errors.As(err, &interruption) {
+		return err
+	}
+	return &InterruptedStepError{
+		interruption: runtime.NewInterruptionError(interruption.Interruption(), nil),
+		outcome:      "the step is not run again",
+		cause: fmt.Errorf("%w: the step was cancelled before the run the interruption took was shown dead",
+			runtime.ErrEarlierRunMayBeAlive),
+	}
 }
 
 // ContextWithoutInterruptionRepeats is ctx under which no step is run again
