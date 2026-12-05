@@ -23,7 +23,11 @@
 //
 //   - fetch the step envelope (when --envelope-url is set), authenticating
 //     with the pod's projected token and retrying connection errors and 5xx
-//     responses until --envelope-timeout;
+//     responses until --envelope-timeout. Over https it speaks TLS 1.3 and
+//     verifies the web against --ca-file, the step channel trust anchor the
+//     pod was created with; a certificate that anchor does not accept ends
+//     the fetch at once, by name, since the anchor will not change. A
+//     redirect is never followed;
 //   - start the command in its own process group, feeding it the envelope's
 //     stdin, optionally capturing its stdout to --stdout-file;
 //   - forward SIGTERM and SIGINT to that process group, escalating to
