@@ -58,8 +58,10 @@ const (
 //     directory is sealed: the harness declares it, through the daemon's
 //     standalone --pod-terminations-dir, once its producer has exited;
 //   - the transport that carries a credential into the producing Pod
-//     (runs.CredentialTransport): the bytes are received and the worker's
-//     readiness is acknowledged, or the delivery is refused on demand.
+//     (runs.CredentialTransport): the producer is looked at before the
+//     Run's claim is spent and found ready, or not ready on demand; then the
+//     bytes are received and the worker's readiness is acknowledged, or the
+//     delivery is refused on demand.
 //
 // Everything the web node decides about those answers -- authorization,
 // claims, readiness, seals, publication -- is production code.
@@ -78,11 +80,14 @@ type node struct {
 	endpoint      string
 	resultScratch string
 
-	mu        sync.Mutex
-	delivered map[int][]byte
-	attempts  map[int]int
+	mu         sync.Mutex
+	delivered  map[int][]byte
+	attempts   map[int]int
+	preflights map[int]int
 	// refused reports whether the delivery into a Run's producer fails.
 	refused func(runID int) bool
+	// unready reports whether a Run's producer is not ready for a delivery.
+	unready func(runID int) bool
 	// watching, when set, is called inside each delivery with the credential
 	// exactly as the transport was handed it.
 	watching func(runID int, credential []byte)
@@ -100,7 +105,8 @@ func startNode(conn db.DbConn) (n *node, err error) {
 	// The daemon's storage root holds its control ledger and its steps/; the
 	// scratch, TLS and result directories stay outside it.
 	n = &node{uid: executioncontrol.NodeUID(uuid.NewString()), dir: dir, steps: filepath.Join(dir, "storage", "steps"),
-		delivered: map[int][]byte{}, attempts: map[int]int{}, refused: func(int) bool { return false }}
+		delivered: map[int][]byte{}, attempts: map[int]int{}, preflights: map[int]int{},
+		refused: func(int) bool { return false }, unready: func(int) bool { return false }}
 	defer func() {
 		if err != nil {
 			n.stop()
@@ -229,17 +235,48 @@ func (n *node) terminate(pod executioncontrol.PodUID) error {
 	return os.WriteFile(filepath.Join(n.terminations, string(pod)), nil, 0o600)
 }
 
-// DeliverCredential stands for the credential transport into the producing
-// Pod (runs.CredentialTransport): the worker receives the credential and
-// acknowledges readiness for its Run. For a team given to RefuseDelivery the
-// delivery fails after the credential was sent. What is kept is a copy: the
-// credential itself is the Run's, which clears it.
-func (n *node) DeliverCredential(_ context.Context, node string, start executioncontrol.Acknowledgement, runID int, _ time.Duration, credential []byte) error {
+// errProducerUnready is the producing Pod not being ready for a delivery.
+var errProducerUnready = errors.New("the producing Pod is not ready for a credential")
+
+// producer is the transport's own look at where a credential would go: the
+// producing Pod of runID's start, on this node, ready for it.
+func (n *node) producer(node string, start executioncontrol.Acknowledgement, runID int) error {
 	if node != nodeName || start.NodeUID != n.uid || start.Kind != executioncontrol.AcknowledgementStart {
 		return errors.New("no such producing Pod on this node")
 	}
 	if runID < 1 {
 		return fmt.Errorf("unexpected Run %d", runID)
+	}
+	if n.unready(runID) {
+		return errProducerUnready
+	}
+	return nil
+}
+
+// PreflightCredential stands for the transport looking at the producing Pod
+// before the Run's claim is spent (runs.CredentialTransport). It receives no
+// credential and changes nothing; it is counted. For a team given to
+// ProducerUnready it fails.
+func (n *node) PreflightCredential(_ context.Context, node string, start executioncontrol.Acknowledgement, runID int, _ time.Duration) error {
+	n.mu.Lock()
+	n.preflights[runID]++
+	n.mu.Unlock()
+	return n.producer(node, start, runID)
+}
+
+// DeliverCredential stands for the credential transport into the producing
+// Pod (runs.CredentialTransport): the worker receives the credential and
+// acknowledges readiness for its Run. It looks at the producer again, as a
+// transport does, and a producer that is not ready is given nothing. For a
+// team given to RefuseDelivery the delivery fails after the credential was
+// sent. What is kept is a copy: the credential itself is the Run's, which
+// clears it.
+func (n *node) DeliverCredential(_ context.Context, node string, start executioncontrol.Acknowledgement, runID int, _ time.Duration, credential []byte) error {
+	if err := n.producer(node, start, runID); err != nil {
+		n.mu.Lock()
+		n.attempts[runID]++
+		n.mu.Unlock()
+		return err
 	}
 	refused := n.refused(runID)
 	n.mu.Lock()
