@@ -62,6 +62,7 @@ import (
 	"github.com/concourse/concourse/atc/runtime"
 	"github.com/concourse/concourse/hangar/executioncontrol"
 	"github.com/concourse/concourse/hangar/output"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -117,6 +118,9 @@ func (c *Container) runExactAsJob(ctx context.Context, processID string, spec ru
 		if err := c.readmitStepJob(ctx, existing, allowance); err != nil {
 			return nil, err
 		}
+		if err := c.ownsExactStepJob(existing); err != nil {
+			return nil, err
+		}
 		// A web that died between creating the Job and unsuspending it left
 		// it suspended with no pod. Unsuspending is idempotent, and the gate
 		// still decides whether its pod starts anything.
@@ -155,15 +159,10 @@ func (c *Container) runExactAsJob(ctx context.Context, processID string, spec ru
 // its own, registered before the Job exists so its pod never asks for nothing.
 func (p *jobProcess) startExactJob(ctx context.Context) error {
 	c := p.container
-	job, allowance, err := c.buildStepJob(p.spec, true)
+	job, allowance, err := c.buildExactStepJob(p.spec)
 	if err != nil {
 		return err
 	}
-	// Labelled with its execution, so the reaper keeps it while its build
-	// runs even once it has lost its pod (reaper.go: reapPodlessStepJobs).
-	execution := string(c.containerSpec.ExecutionControl.Identity.ExecutionID)
-	job.Labels = withLabel(job.Labels, exactExecutionLabelKey, execution)
-	job.Spec.Template.Labels = withLabel(job.Spec.Template.Labels, exactExecutionLabelKey, execution)
 	e := newExactJobExecution(c, p.id, p.spec, p.processIO, "")
 	c.envelopes.RegisterWithStartGate(c.podName, StepEnvelope{Stdin: p.stdin}, e.startGate())
 	// The envelope is the start gate's, not createStepJob's to publish: a Job
@@ -186,6 +185,46 @@ func (p *jobProcess) startExactJob(ctx context.Context) error {
 	e.jobUID = uid
 	e.mu.Unlock()
 	p.exact, p.jobUID = e, uid
+	return nil
+}
+
+// buildExactStepJob is buildStepJob for an exact execution: the Job and its
+// pod are labelled with the execution they run. The reaper keeps such a Job
+// while its build runs even once it has lost its pod (reaper.go:
+// reapPodlessStepJobs), and a later Run resumes it only for that execution
+// (ownsExactStepJob).
+func (c *Container) buildExactStepJob(spec runtime.ProcessSpec) (*batchv1.Job, privilegeAllowance, error) {
+	job, allowance, err := c.buildStepJob(spec, true)
+	if err != nil {
+		return nil, allowance, err
+	}
+	execution := string(c.containerSpec.ExecutionControl.Identity.ExecutionID)
+	job.Labels = withLabel(job.Labels, exactExecutionLabelKey, execution)
+	job.Spec.Template.Labels = withLabel(job.Spec.Template.Labels, exactExecutionLabelKey, execution)
+	return job, allowance, nil
+}
+
+// ownsExactStepJob refuses a step Job that is already there and was not made
+// for this container's execution.
+//
+// A container's handle and its execution are both one build's one plan (the
+// container's owner; atc/runs: the execution starter), for a check as for a
+// task, get or put, so a Job of the step's name is this execution's own: a
+// second Run on a check's container is the same check, answered from the
+// ledger, never another check for which the non-exact job runtime would
+// replace the finished Job (createStepJob). That is what makes "resumed,
+// never replaced" hold for a reused handle, and this is where it is checked
+// rather than assumed. Resuming another execution's Job would serve this
+// execution's envelope to a pod built for something else, or record that
+// pod's exit as this execution's outcome. Nothing is deleted or replaced:
+// the Job may have started its command, and it is not this execution's to
+// stop.
+func (c *Container) ownsExactStepJob(job *batchv1.Job) error {
+	execution := string(c.containerSpec.ExecutionControl.Identity.ExecutionID)
+	if made := job.Labels[exactExecutionLabelKey]; made != execution || execution == "" {
+		return fmt.Errorf("step job %q is already there and was not made for exact execution %q (it names %q): it is neither resumed, replaced nor deleted",
+			job.Name, execution, made)
+	}
 	return nil
 }
 

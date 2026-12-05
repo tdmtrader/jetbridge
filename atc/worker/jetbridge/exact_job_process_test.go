@@ -1375,8 +1375,41 @@ var _ = Describe("An exact execution on the job step runtime", func() {
 			Expect(jobUID()).To(Equal(before), "the Job was replaced rather than resumed")
 		})
 
+		// A Job of the step's name is resumed only for the execution it was
+		// made for. One made for another execution, or for none (the
+		// non-exact job runtime's), is left exactly as it is: resuming it
+		// would hand this execution's envelope to a pod built for something
+		// else, or take that pod's exit for this execution's outcome.
+		DescribeTable("refuses a Job of the step's name that was not made for this execution, and leaves it as it is",
+			func(relabel func(labels map[string]string)) {
+				job, _, err := container.buildExactStepJob(runtime.ProcessSpec{Path: "/bin/sh", Args: []string{"-c", "exit 3"}})
+				Expect(err).ToNot(HaveOccurred())
+				relabel(job.Labels)
+				made, err := clientset.BatchV1().Jobs("test-ns").Create(ctx, job, metav1.CreateOptions{})
+				Expect(err).ToNot(HaveOccurred())
+				deletes := countDeletes(clientset)
+
+				container = newWeb()
+				_, err = container.Run(ctx, runtime.ProcessSpec{Path: "/bin/sh", Args: []string{"-c", "exit 3"}}, runtime.ProcessIO{Stdin: strings.NewReader("")})
+				Expect(err).To(MatchError(ContainSubstring("was not made for exact execution")))
+
+				left, err := clientset.BatchV1().Jobs("test-ns").Get(ctx, jobName, metav1.GetOptions{})
+				Expect(err).ToNot(HaveOccurred(), "the other execution's Job is gone")
+				Expect(left.UID).To(Equal(made.UID), "the other execution's Job was replaced")
+				Expect(left.Spec.Suspend).To(Equal(made.Spec.Suspend), "the other execution's Job was unsuspended")
+				Expect(deletes.Load()).To(BeZero())
+				Expect(fetch("tok-main")).ToNot(Equal(http.StatusOK), "this execution's envelope was served to the other Job's pod")
+				Expect(recorded()).To(BeEmpty())
+				Expect(classify().Classification).To(Equal(executioncontrol.ClassificationNeverStarted))
+			},
+			Entry("another execution's", func(labels map[string]string) {
+				labels[exactExecutionLabelKey] = "99999999-9999-4999-8999-999999999999"
+			}),
+			Entry("no exact execution's", func(labels map[string]string) { delete(labels, exactExecutionLabelKey) }),
+		)
+
 		It("unsuspends a Job a web before it made and died before unsuspending", func() {
-			job, _, err := container.buildStepJob(runtime.ProcessSpec{Path: "/bin/sh", Args: []string{"-c", "exit 3"}}, true)
+			job, _, err := container.buildExactStepJob(runtime.ProcessSpec{Path: "/bin/sh", Args: []string{"-c", "exit 3"}})
 			Expect(err).ToNot(HaveOccurred())
 			_, err = clientset.BatchV1().Jobs("test-ns").Create(ctx, job, metav1.CreateOptions{})
 			Expect(err).ToNot(HaveOccurred())
@@ -1396,7 +1429,7 @@ var _ = Describe("An exact execution on the job step runtime", func() {
 		It("makes the params Secret of a Job a web before it made and died before unsuspending, owned by that Job", func() {
 			webParams = []runtime.Param{{Name: "TOKEN", Value: "s3cr3t-$(X)"}}
 			container = newWeb()
-			job, _, err := container.buildStepJob(runtime.ProcessSpec{Path: "/bin/sh", Args: []string{"-c", "exit 3"}}, true)
+			job, _, err := container.buildExactStepJob(runtime.ProcessSpec{Path: "/bin/sh", Args: []string{"-c", "exit 3"}})
 			Expect(err).ToNot(HaveOccurred())
 			made, err := clientset.BatchV1().Jobs("test-ns").Create(ctx, job, metav1.CreateOptions{})
 			Expect(err).ToNot(HaveOccurred())
