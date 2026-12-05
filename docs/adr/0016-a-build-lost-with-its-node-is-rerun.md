@@ -37,7 +37,12 @@ original had, made exactly as a rerun a person asks for.
   build (`build.finish`). A restart cannot fall between "the build ended" and
   "its rerun exists": both commit or neither does, and a build left `started`
   is picked up by the next web's tracker, whose step finds the lost pod
-  again. The transaction takes the build's row before it decides. A second
+  again. The transaction takes the build's row before it decides, with the
+  lock its own UPDATE of the row takes (`FOR NO KEY UPDATE`), and then the
+  job's row: the order every finish has. A stronger lock on the build's row
+  would block the foreign key check of a transaction that holds the job's
+  row and points at this build (`jobs.next_build_id`, a rerun's `rerun_of`)
+  and deadlock with it. A second
   finish of the same build (a second web, a repeated call) waits for the
   row, finds the build completed, and records and reruns nothing; a web
   holding a stale copy of the build then fails on the build's event
@@ -46,7 +51,9 @@ original had, made exactly as a rerun a person asks for.
   index: no two reruns can name one interrupted build.
 - **The budget.** Two automatic reruns of one original build
   (`db.InterruptionReruns`), counted as the reruns of that original with
-  `interrupted_build_id` set. A rerun of a rerun is a rerun of the original,
+  `interrupted_build_id` set, while holding the job's row, so two builds of
+  one original that end together are counted one after the other. A rerun
+  of a rerun is a rerun of the original,
   so the chain `5`, `5.1`, `5.2` is the whole of it: with the step's own two
   repeats, a step's command can run nine times, and more under `attempts:`.
   A rerun a person makes counts against nothing and resets nothing; if it is
@@ -76,10 +83,25 @@ original had, made exactly as a rerun a person asks for.
     later either: unpausing starts no rerun. A person who wants it reruns
     it.
   - A build that also errored for another reason (above).
+  - A build with a step whose lost run may still be running its command.
+    ADR-0015 refuses a repeat when the earlier run's pod has not ended, or
+    what it left could not be removed
+    (`runtime.ErrEarlierRunMayBeAlive`): the node may still be running the
+    command and nothing is run beside it. A rerun of the build would be
+    exactly that second command, so none is made, and the build's line says
+    so. A person who knows the node is dead reruns it.
+  - A build whose job's config cannot be read when it ends. The build is
+    still finished errored, with the reason in its line; left `started` it
+    would be tracked and lost again for as long as the config stayed
+    unreadable.
 - **What the build shows.** The original stays in history as `errored`. Its
-  step's error says what was lost, as before. One more `error` event, at the
-  build's own origin and written before its status event, says what was
-  done: `this build was lost with node <node> (<reason>); rerun 5.1 was
+  step's error says what was lost, as before. One more `error` event,
+  written before the build's status event, says what was done. It is an
+  error of the lost step: the origin of the build's latest error event that
+  carries an interruption, or the plan's root when no step said so. The web
+  UI draws nothing for a plan's root that is an `in_parallel` or a hook, so
+  a line at the root would show only in `fly watch`; and the UI now shows a
+  step's second error under its first instead of in its place. The line: `this build was lost with node <node> (<reason>); rerun 5.1 was
   started automatically with the same inputs (automatic rerun 1 of 2)`, or
   `...; it is not rerun automatically: <why>`. When the budget is spent the
   last rerun's line names each run of the chain and the node it was lost
@@ -122,12 +144,18 @@ the list below its rerun.
   the default; `repeat_on_node_loss: false` is the way out.
 - A rerun is a new build with the same inputs, not a continuation: steps
   that had finished run again.
-- The web UI is unchanged. It shows the new line as the build's error, and
-  shows neither `interruption` nor `automatic_rerun` as fields of their own.
-  `fly builds` shows them only with `--json`.
-- An `error` event at the build's own origin replaces the step's error text
-  in the web UI when the build's plan is that one step; the line therefore
-  repeats what the build was lost with.
+- The web UI shows the line under the lost step's own error (a step's later
+  error is appended to its earlier one; a web UI bundle older than this
+  change shows the line in place of the step's error, which is why the line
+  repeats what the build was lost with). It shows neither `interruption`
+  nor `automatic_rerun` as fields of their own. `fly builds` shows them only
+  with `--json`.
+- **Not closed: a step whose repeats are spent.** ADR-0015 shows the earlier
+  run dead when it sets up the next repeat. Nothing sets up a repeat after
+  the last interrupted run, so that run's pod is not shown dead before the
+  build ends and its rerun is created; the rerun's step can start while that
+  pod is still inside its termination grace. Closing it needs the runtime to dispose of the last lost run before the
+  step returns, which belongs with ADR-0015's mechanism.
 - A node that stops answering while its pod still reads Running is still not
   an interruption (ADR-0015); nothing here is reached until Kubernetes
   deletes or fails the pod.
