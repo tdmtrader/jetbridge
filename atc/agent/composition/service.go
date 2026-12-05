@@ -33,6 +33,11 @@ type Request struct {
 	// Readmission is 0 for the call's first Run and n for the nth Run
 	// admitted in place of one that was interrupted. Part of the key.
 	Readmission int
+
+	// ExistingOnly asks for the Run already admitted for this identity and
+	// admits none: a call that has none is answered with a Result that
+	// says Absent.
+	ExistingOnly bool
 }
 
 // Result is what the caller gets back: the child run, and whether this call
@@ -47,6 +52,10 @@ type Result struct {
 	Number int
 
 	Replayed bool
+
+	// Absent answers an ExistingOnly request for which no Run was ever
+	// admitted. Nothing else of the Result is set.
+	Absent bool
 }
 
 // Service admits child runs through the port.
@@ -101,6 +110,26 @@ func (s *Service) Admit(ctx context.Context, req Request) (Result, error) {
 		if !recorded {
 			return Result{}, fmt.Errorf("readmission %d of a call that has no run %d: build %d, plan %s",
 				req.Readmission, req.Readmission, req.BuildID, req.PlanID)
+		}
+	}
+
+	// A caller that would admit nothing more asks only for what the call
+	// already has. The iteration is the record of it: a Run of this
+	// identity is recorded in the transaction that admits it.
+	if req.ExistingOnly {
+		var recorded bool
+		err := tx.QueryRowContext(ctx, `
+			SELECT EXISTS (
+				SELECT 1 FROM composition_iterations i
+				JOIN composition_calls c ON c.id = i.call_id
+				WHERE c.build_id = $1 AND c.plan_id = $2 AND i.ordinal = $3
+			)
+		`, req.BuildID, string(req.PlanID), req.Readmission+1).Scan(&recorded)
+		if err != nil {
+			return Result{}, err
+		}
+		if !recorded {
+			return Result{Absent: true}, nil
 		}
 	}
 

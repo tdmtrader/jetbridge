@@ -27,6 +27,10 @@ var RunPipelineObserveInterval = 10 * time.Second
 // out of an ended context, which it makes under a context of its own.
 const runPipelineCancelTimeout = 10 * time.Second
 
+// RunPipelineStopWait is how long a waited run_pipeline step whose wait was
+// cut short looks at the child run it asked to stop, to see how it ends.
+var RunPipelineStopWait = 10 * time.Second
+
 // RunPipelineStep admits one run of a template pipeline on the build's own
 // team and, when the plan says wait, follows it to the end.
 //
@@ -147,8 +151,18 @@ func (step *RunPipelineStep) run(ctx context.Context, state RunState, delegate R
 	//
 	// Under `attempts:` each attempt is a call of its own, counted from zero;
 	// how many runs may be admitted in place of interrupted ones is counted
-	// across the attempts (childReadmissions).
+	// across the attempts, for this step alone (childReadmissions).
+	//
+	// That count limits what the step admits, never what it is attached to
+	// again. A step that would admit no further run still looks for the one
+	// a web before it admitted (ChildRunRequest.ReattachOnly) and follows it:
+	// a run of the call is never left unwatched because this web counted
+	// otherwise. spentAll is what the step says when it finds none.
 	shared := childReadmissionsOf(ctx)
+	var (
+		spentAll func()
+		followed string
+	)
 	for readmission := 0; ; readmission++ {
 		admitted, err := step.admitter.AdmitChildRun(ctx, ChildRunRequest{
 			BuildID: step.metadata.BuildID,
@@ -164,8 +178,20 @@ func (step *RunPipelineStep) run(ctx context.Context, state RunState, delegate R
 
 			InputDigest: digest,
 
-			Readmission: readmission,
+			Readmission:  readmission,
+			ReattachOnly: spentAll != nil,
 		})
+		if err == nil && spentAll != nil {
+			if admitted.Absent {
+				spentAll()
+				delegate.Finished(logger, false)
+
+				return false, nil
+			}
+			spentAll = nil
+			shared.admitted(step.planID)
+			fmt.Fprint(stdout, followed)
+		}
 		if err != nil {
 			// A refusal is a fact about this pipeline's config or about the
 			// template's state: the team is not the caller's, the template does
@@ -260,15 +286,32 @@ func (step *RunPipelineStep) run(ctx context.Context, state RunState, delegate R
 					admitted.Number, child.Status, lost.NotRepeated)
 			}
 		case lost.Interrupted() && child.Status == atc.RunStatusErrored:
-			spent := shared.spent(resolvedPlan.Name, readmission)
-			why := step.notReadmitted(*lost, spent)
-			if why == "" {
-				shared.admitted(resolvedPlan.Name)
+			spent := shared.spent(step.planID, readmission)
+			why := step.notReadmitted(*lost)
+			if why == "" && spent < atc.InterruptedRunReadmissions {
+				shared.admitted(step.planID)
 				fmt.Fprintf(stdout, "run #%d was lost with %s; admitting another run in its place (%d of %d)\n",
 					admitted.Number, runLostWith(*lost), spent+1, atc.InterruptedRunReadmissions)
 				logger.Info("readmitting-interrupted-child-run", lager.Data{
 					"run": admitted.RunID, "interruption": lost, "readmission": spent + 1,
 				})
+				continue
+			}
+			if why == "" {
+				// The step admits no further run. One a web before this one
+				// admitted in this run's place is the call's all the same,
+				// and is looked for before the step ends.
+				why = fmt.Sprintf("%d runs were already admitted in place of interrupted ones", spent)
+				number, status, with := admitted.Number, child.Status, runLostWith(*lost)
+				followed = fmt.Sprintf("run #%d was lost with %s; %s, and the run already admitted in its place is followed\n",
+					number, with, why)
+				spentAll = func() {
+					fmt.Fprintf(stderr, "run #%d %s: it was lost with %s; no run is admitted in its place: %s\n",
+						number, status, with, why)
+					if url != "" {
+						fmt.Fprintf(stderr, "%s\n", url)
+					}
+				}
 				continue
 			}
 
@@ -291,22 +334,20 @@ func (step *RunPipelineStep) run(ctx context.Context, state RunState, delegate R
 }
 
 // notReadmitted says why no run is admitted in place of an interrupted child
-// run, when readmission runs were already admitted in place of interrupted
-// ones by the step, in every attempt of it; it is empty when one is.
+// run, whatever the step has admitted so far; it is empty when nothing but
+// the count of those (atc.InterruptedRunReadmissions) could keep one from
+// being.
 //
 // None is admitted beside a lost run that may still be running its command,
 // or when the child's template turned repeats off: the run says either
 // itself. None is admitted by a step of a job that says
-// `repeat_on_node_loss: false`, and none once
-// atc.InterruptedRunReadmissions have been.
-func (step *RunPipelineStep) notReadmitted(lost atc.RunInterruption, readmission int) string {
+// `repeat_on_node_loss: false`.
+func (step *RunPipelineStep) notReadmitted(lost atc.RunInterruption) string {
 	switch {
 	case lost.NotRepeated != "":
 		return lost.NotRepeated
 	case step.plan.NoRepeatOnNodeLoss:
 		return "this build's job says repeat_on_node_loss: false"
-	case readmission >= atc.InterruptedRunReadmissions:
-		return fmt.Sprintf("%d runs were already admitted in place of interrupted ones", readmission)
 	}
 	return ""
 }
@@ -399,7 +440,52 @@ func (step *RunPipelineStep) cancelChildRun(
 		fmt.Fprintf(stderr, "failed to cancel run #%d\n", child.Number)
 	}
 
+	step.seeChildRunEnd(ctx, child, principal, stderr)
+
 	return ctx.Err()
+}
+
+// seeChildRunEnd looks at the child run the step asked to stop until it
+// ends, for at most RunPipelineStopWait, and tells the build's LostRuns when
+// something may still be running of it.
+//
+// The step's wait is cut short by more than an abort of its build: a
+// `timeout` over the step ends it failed, a fail-fast in_parallel ends it
+// with a sibling's failure, and either can be under a `try` or an
+// `attempts:`. The build then goes on past a child nobody watched to its end,
+// and what that child says of itself -- that a lost run of it may be alive --
+// would reach no one: not the next attempt, which is a call with a child of
+// its own, and not whatever waits on the build's Run. So the child is looked
+// at here. One that ends says what it says. One that is not seen to end was
+// not shown to have stopped, and nothing is run beside it either: the build
+// is told as it is of a lost run that could not be shown dead.
+//
+// It is looked at under a context of its own, the step's having ended.
+func (step *RunPipelineStep) seeChildRunEnd(ctx context.Context, child ChildRun, principal runs.Principal, stderr io.Writer) {
+	lookCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), RunPipelineStopWait)
+	defer cancel()
+
+	interval := min(RunPipelineObserveInterval, time.Second)
+	for {
+		status, err := step.admitter.ObserveChildRun(lookCtx, ChildRunObservation{RunID: child.RunID, Principal: principal})
+		if err == nil && status.Terminal() {
+			if status.Interruption.MayBeAlive() {
+				NoteLostRunMayBeAlive(ctx)
+				fmt.Fprintf(stderr, "run #%d %s, and a lost run of it may still be running its command: %s\n",
+					child.Number, status.Status, status.Interruption.NotRepeated)
+			}
+			return
+		}
+
+		select {
+		case <-lookCtx.Done():
+			NoteLostRunMayBeAlive(ctx)
+			fmt.Fprintf(stderr, "run #%d was not seen to end after it was asked to stop; nothing is run in its place while it may be running\n",
+				child.Number)
+			return
+		case <-time.After(interval):
+		}
+	}
 }
 
 // runPipelineInputs binds each of the plan's inputs to the child run its

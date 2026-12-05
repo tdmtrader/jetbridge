@@ -36,14 +36,23 @@ func (step *RetryStep) Run(ctx context.Context, state RunState) (bool, error) {
 	var attemptOk bool
 	var attemptErr error
 
-	// The Runs a waited run_pipeline step admits in place of interrupted
-	// ones are counted across the attempts.
-	ctx = withChildReadmissions(ctx)
+	var first []atc.PlanID
+	if len(step.plans) > 0 {
+		first = step.plans[0]
+	}
+	counts := countsOfAttempts(ctx)
 
 	for i, attempt := range step.Attempts {
 		step.LastAttempt = attempt
 
-		attemptCtx, lostRuns := lostRunsOfAttempt(ctx)
+		// The Runs a waited run_pipeline step admits in place of interrupted
+		// ones are counted across the attempts, for each such step of the
+		// attempt on its own.
+		var attemptPlans []atc.PlanID
+		if i < len(step.plans) {
+			attemptPlans = step.plans[i]
+		}
+		attemptCtx, lostRuns := lostRunsOfAttempt(withChildReadmissions(ctx, counts, first, attemptPlans))
 		attemptOk, attemptErr = attempt.Run(attemptCtx, state)
 		if ctx.Err() != nil {
 			return false, ctx.Err()

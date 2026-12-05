@@ -29,6 +29,8 @@ type childPort struct {
 	replayed map[int]bool
 
 	requests []exec.ChildRunRequest
+	// lookedFor is the readmissions asked for with ReattachOnly.
+	lookedFor []int
 	// running is the run ids admitted and not yet observed terminal.
 	running map[int]bool
 	// beside is set when a run was admitted while another was running.
@@ -41,6 +43,12 @@ func (p *childPort) run(readmission int) exec.ChildRun {
 }
 
 func (p *childPort) AdmitChildRun(_ context.Context, request exec.ChildRunRequest) (exec.ChildRun, error) {
+	if request.ReattachOnly {
+		p.lookedFor = append(p.lookedFor, request.Readmission)
+		if !p.replayed[request.Readmission] {
+			return exec.ChildRun{Absent: true}, nil
+		}
+	}
 	p.requests = append(p.requests, request)
 	if request.Readmission >= len(p.ends) {
 		return exec.ChildRun{}, errors.New("no run scripted for this readmission")
@@ -170,6 +178,7 @@ var _ = Describe("RunPipelineStep waiting on a child run that was interrupted", 
 			Expect(stepErr).NotTo(HaveOccurred())
 			Expect(stepOk).To(BeFalse())
 			Expect(readmissions()).To(Equal([]int{0, 1, 2}))
+			Expect(port.lookedFor).To(Equal([]int{3}), "it looks for a run a web before it admitted, and admits none")
 			Expect(port.beside).To(BeFalse())
 			Expect(execBuildLog(fixture, build, event.OriginSourceStderr)).To(Equal(
 				"run #9 errored: it was lost with node spot-1 (preempted); no run is admitted in its place: 2 runs were already admitted in place of interrupted ones\n"))
@@ -264,6 +273,42 @@ var _ = Describe("RunPipelineStep waiting on a child run that was interrupted", 
 					"run #7 was lost with node spot-1 (preempted); admitting another run in its place (1 of 2)\n" +
 					"re-attached to run #8 of some-team/unit-tests\n" +
 					"run #8 succeeded\n"))
+		})
+	})
+
+	// How many runs a step admits in place of interrupted ones limits what
+	// it admits, never what it is attached to again: a run a web before
+	// this one admitted is the call's, whatever this web would have
+	// admitted. A web that counted otherwise -- another budget, another
+	// order of replay -- is not a reason to leave its run unwatched.
+	Context("when a web before this one had admitted more runs in its place than this one would", func() {
+		BeforeEach(func() {
+			port.replayed = map[int]bool{0: true, 1: true, 2: true, 3: true}
+			port.ends = []exec.ChildRunStatus{interrupted(), interrupted(), interrupted(), ended(atc.RunStatusSucceeded)}
+		})
+
+		It("re-attaches to each of them, and ends as the last one did", func() {
+			Expect(stepErr).NotTo(HaveOccurred())
+			Expect(stepOk).To(BeTrue())
+			Expect(readmissions()).To(Equal([]int{0, 1, 2, 3}))
+			Expect(port.lookedFor).To(Equal([]int{3}))
+			Expect(execBuildLog(fixture, build, event.OriginSourceStdout)).To(ContainSubstring(
+				"run #9 was lost with node spot-1 (preempted); 2 runs were already admitted in place of interrupted ones, and the run already admitted in its place is followed\n" +
+					"re-attached to run #10 of some-team/unit-tests\n" +
+					"run #10 succeeded\n"))
+		})
+	})
+
+	Context("when a web before this one had admitted as many as this one would, and the last was interrupted too", func() {
+		BeforeEach(func() {
+			port.replayed = map[int]bool{0: true, 1: true, 2: true}
+			port.ends = []exec.ChildRunStatus{interrupted(), interrupted(), interrupted(), ended(atc.RunStatusSucceeded)}
+		})
+
+		It("admits no further run", func() {
+			Expect(stepOk).To(BeFalse())
+			Expect(readmissions()).To(Equal([]int{0, 1, 2}))
+			Expect(port.lookedFor).To(Equal([]int{3}))
 		})
 	})
 })
