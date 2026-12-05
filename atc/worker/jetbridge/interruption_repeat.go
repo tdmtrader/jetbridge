@@ -252,7 +252,7 @@ func (c *Container) lostRun(err error) error {
 	if errors.As(err, &carried) {
 		return err
 	}
-	return &lostRunError{cause: err, container: c}
+	return &lostRunError{cause: c.preemptionNoticed(err), container: c}
 }
 
 // confirmLostRunDead disposes of what this container's interrupted run left,
@@ -545,18 +545,25 @@ func (c *Container) removeStaleStepDirs(ctx context.Context, logger lager.Logger
 }
 
 // nodesToKeepOff is the lost nodes, which the repeat's pod is required to
-// keep off when another node can take it.
+// keep off when another node can take it, and every node that is being
+// terminated, which it is kept off in any case.
 //
-// A node can take a step pod when it exists, is Ready and schedulable,
-// carries the required step node label if one is configured, and has a ready
-// artifact daemon. Taints and free capacity are not judged here: a pod they
-// keep off every node waits out the scheduling timeout and ends as a repeat
-// that was not started (repeatUnschedulable).
+// A node can take a step pod when it exists, is Ready and schedulable, is not
+// being terminated (it carries no notice of its preemption and no taint of a
+// node Kubernetes has lost: nodeBeingTerminated), carries the required step
+// node label if one is configured, and has a ready artifact daemon. Other
+// taints and free capacity are not judged here: a pod they keep off every
+// node waits out the scheduling timeout and ends as a repeat that was not
+// started (repeatUnschedulable).
 //
 //   - Another node can take it: the lost nodes are kept off.
 //   - Only lost nodes can (one node, back and ready): the repeat is let back
 //     onto them, for there is nowhere else.
 //   - No node can: an error, at once. The repeat's pod would only wait.
+//
+// Nodes are read only where the web may list them (it may with execution
+// control on; otherwise its role grants get alone and nothing is learned of
+// them here).
 //
 // What cannot be learned (no nodes listed, no ready daemon known) is not held
 // against a node, and with nothing learned at all the exclusion stands.
@@ -584,12 +591,25 @@ func (c *Container) nodesToKeepOff(ctx context.Context, logger lager.Logger) ([]
 		}
 	}
 	// nodes is the nodes that exist and take pods, nil when unknown.
+	// terminating is the nodes that are going or gone by their own Node
+	// object's word (nodeBeingTerminated): none of them can take the repeat,
+	// and the repeat's pod is kept off each by name, since a pod that
+	// tolerates the taint, or one placed before the daemon's label was
+	// dropped, could still land there.
 	var nodes map[string]bool
+	var terminating []string
+	now := time.Now()
 	required := c.config.RequiredStepNode
 	if listed, err := c.clientset.CoreV1().Nodes().List(discoveryCtx, metav1.ListOptions{}); err == nil && len(listed.Items) > 0 {
 		nodes = map[string]bool{}
 		for i := range listed.Items {
 			node := &listed.Items[i]
+			if nodeBeingTerminated(node, now) {
+				if !slices.Contains(lost, node.Name) {
+					terminating = append(terminating, node.Name)
+				}
+				continue
+			}
 			if node.Spec.Unschedulable || !nodeReady(node) {
 				continue
 			}
@@ -620,13 +640,13 @@ func (c *Container) nodesToKeepOff(ctx context.Context, logger lager.Logger) ([]
 			continue
 		}
 		if !isLost[node] {
-			return lost, nil
+			return append(slices.Clone(lost), terminating...), nil
 		}
 		backOnLost = true
 	}
 	if backOnLost {
-		logger.Info("no-other-node-for-repeat", lager.Data{"lost-nodes": lost})
-		return nil, nil
+		logger.Info("no-other-node-for-repeat", lager.Data{"lost-nodes": lost, "terminating": terminating})
+		return terminating, nil
 	}
 	which := "no node is ready and schedulable with a ready artifact daemon"
 	if required != nil {
