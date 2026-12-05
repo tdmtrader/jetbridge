@@ -337,7 +337,9 @@ var _ = Describe("Resource Config Scope", func() {
 
 			buildSummary := scenario.Resource("some-resource").BuildSummary()
 			Expect(buildSummary.ID).To(Equal(99))
-			Expect(time.Unix(buildSummary.StartTime, 0)).Should(BeTemporally("~", time.Now(), time.Second))
+			// The start time is kept to the second, so it can already read
+			// a full second behind a clock that has just ticked over.
+			Expect(time.Unix(buildSummary.StartTime, 0)).Should(BeTemporally("~", time.Now(), 2*time.Second))
 			Expect(buildSummary.PublicPlan).ToNot(BeNil())
 			var plan atc.Plan
 			err = json.Unmarshal(*buildSummary.PublicPlan, &plan)
