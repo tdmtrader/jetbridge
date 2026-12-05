@@ -59,44 +59,17 @@ func NewPullCredentialTransport(source *OutputSource, credentials *RunCredential
 // afterwards. Nothing is patched and no byte is offered until the pod has
 // asked this web. No error it returns carries the credential.
 func (t *PullCredentialTransport) DeliverCredential(ctx context.Context, node string, start executioncontrol.Acknowledgement, runID int, lifetime time.Duration, credential []byte) error {
-	if lifetime <= 0 || runID < 1 || len(credential) == 0 {
+	if len(credential) == 0 {
 		return output.ErrIncomplete
 	}
-	if err := start.Validate(); err != nil {
+	job, err := pulledBy(start, runID, lifetime)
+	if err != nil {
 		return err
-	}
-	if start.Kind != executioncontrol.AcknowledgementStart {
-		return output.ErrInvalidIdentity
-	}
-	job, ok := stepJobOfIdentity(start.ProcessIdentity)
-	if !ok {
-		return fmt.Errorf("%w: a Run credential is pulled only by a step Job's pod, and this start names none", output.ErrInvalidIdentity)
 	}
 	s := t.source
-	pod, containerID, err := t.liveSession(ctx, node, start, job)
+	pod, containerID, err := t.askingSession(ctx, node, start, job)
 	if err != nil {
 		return err
-	}
-
-	// A pod that asks is running a command that pulls. One that never asks
-	// would hold the offer to its end, so it is given nothing.
-	switch err := t.credentials.awaitPoll(ctx, pod.UID, durationOr(t.pollFresh, pullPollFresh), durationOr(t.pollGrace, pullPollGrace)); {
-	case errors.Is(err, errPodNeverAsked):
-		return fmt.Errorf("%w: pod %s did not ask this web for its Run credential within %s: "+
-			"its worker image predates the pull handoff, or it cannot reach the web, or its requests reached only other web replicas",
-			output.ErrUnresolved, pod.Name, durationOr(t.pollGrace, pullPollGrace))
-	case err != nil:
-		return err
-	}
-	// The wait may have been most of the grace, and an execution can finish,
-	// be stopped or lose its pod in less: judge the ledger and the pod again,
-	// as they are now, before anything is patched or offered.
-	pod, current, err := t.liveSession(ctx, node, start, job)
-	if err != nil {
-		return err
-	}
-	if current != containerID {
-		return fmt.Errorf("%w: session container changed", output.ErrConflict)
 	}
 
 	pod, seconds, deadline, err := s.installSessionDeadline(ctx, pod, lifetime)
@@ -128,6 +101,56 @@ func (t *PullCredentialTransport) DeliverCredential(ctx context.Context, node st
 	// the same one that ran before the offer, against the pod as it is now.
 	// Its verdict is also what the pod's acknowledgement is answered.
 	return offer.settle(s.checkBoundSession(session, pod.Name, node, start, containerID, seconds, deadline))
+}
+
+// pulledBy is the step Job whose pod pulls the credential of a delivery of
+// runID's, held to lifetime, to start.
+func pulledBy(start executioncontrol.Acknowledgement, runID int, lifetime time.Duration) (types.UID, error) {
+	if lifetime <= 0 || runID < 1 {
+		return "", output.ErrIncomplete
+	}
+	if err := start.Validate(); err != nil {
+		return "", err
+	}
+	if start.Kind != executioncontrol.AcknowledgementStart {
+		return "", output.ErrInvalidIdentity
+	}
+	job, ok := stepJobOfIdentity(start.ProcessIdentity)
+	if !ok {
+		return "", fmt.Errorf("%w: a Run credential is pulled only by a step Job's pod, and this start names none", output.ErrInvalidIdentity)
+	}
+	return job, nil
+}
+
+// askingSession is the delivery's target, live and asking this web for its
+// credential: it waits, up to the grace, for the pod to ask. It reads and
+// waits, and writes nothing. It returns the pod and its main container's ID.
+func (t *PullCredentialTransport) askingSession(ctx context.Context, node string, start executioncontrol.Acknowledgement, job types.UID) (*corev1.Pod, string, error) {
+	pod, containerID, err := t.liveSession(ctx, node, start, job)
+	if err != nil {
+		return nil, "", err
+	}
+	// A pod that asks is running a command that pulls. One that never asks
+	// would hold the offer to its end, so it is given nothing.
+	switch err := t.credentials.awaitPoll(ctx, pod.UID, durationOr(t.pollFresh, pullPollFresh), durationOr(t.pollGrace, pullPollGrace)); {
+	case errors.Is(err, errPodNeverAsked):
+		return nil, "", fmt.Errorf("%w: pod %s did not ask this web for its Run credential within %s: "+
+			"its worker image predates the pull handoff, or it cannot reach the web, or its requests reached only other web replicas",
+			output.ErrUnresolved, pod.Name, durationOr(t.pollGrace, pullPollGrace))
+	case err != nil:
+		return nil, "", err
+	}
+	// The wait may have been most of the grace, and an execution can finish,
+	// be stopped or lose its pod in less: judge the ledger and the pod again,
+	// as they are now.
+	pod, current, err := t.liveSession(ctx, node, start, job)
+	if err != nil {
+		return nil, "", err
+	}
+	if current != containerID {
+		return nil, "", fmt.Errorf("%w: session container changed", output.ErrConflict)
+	}
+	return pod, containerID, nil
 }
 
 // liveSession reads the delivery's target and writes nothing: the node's
