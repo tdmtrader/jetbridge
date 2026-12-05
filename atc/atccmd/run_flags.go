@@ -71,8 +71,8 @@ type RunCommand struct {
 	// k8sRunCredentials is where a Run's credential meets the step Job pod
 	// that pulls it: shared between the credential transport every pool's
 	// admitter delivers through and the handler serving the pod's requests.
-	// Only runCredentials() reads or creates it; nil until the job step
-	// runtime needs one.
+	// Only runCredentials() writes it, and only on the goroutine that wires
+	// the web; nil until the job step runtime needs one.
 	k8sRunCredentials *jetbridge.RunCredentials
 	// runCredentialHTTPHandler serves RunCredentialPath and
 	// RunCredentialReadyPath; nil when this web delivers no credential by

@@ -209,8 +209,12 @@ func TestStoppingTheWebClosesItsRunCredentialRendezvous(t *testing.T) {
 	if code, took := poll(); code != http.StatusServiceUnavailable || took > time.Second {
 		t.Errorf("a poll after the stop answered %d after %s, want 503 at once", code, took)
 	}
-	if cmd.k8sRunCredentials != nil || cmd.runCredentials() == credentials {
-		t.Error("a later boot would be handed the closed rendezvous")
+	if !credentials.Closed() {
+		t.Error("the rendezvous was not closed")
+	}
+	later := cmd.runCredentials()
+	if later == credentials || later.Closed() || cmd.runCredentials() != later {
+		t.Error("a later boot would be handed the closed rendezvous, or more than one")
 	}
 }
 

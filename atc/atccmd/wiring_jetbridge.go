@@ -260,9 +260,13 @@ func (cmd *RunCommand) stepEnvelopeHandler(logger lager.Logger) (http.Handler, e
 }
 
 // runCredentials is the one Run credential rendezvous of this web: the pull
-// transport offers into it and the handler serves from it.
+// transport offers into it and the handler serves from it. A rendezvous the
+// web closed when it stopped is replaced, so a later boot of the same command
+// has its own. Only the goroutine that wires the web calls this, and nothing
+// else touches the field: the shutdown member closes the rendezvous it was
+// built with and writes nothing here.
 func (cmd *RunCommand) runCredentials() *jetbridge.RunCredentials {
-	if cmd.k8sRunCredentials == nil {
+	if cmd.k8sRunCredentials == nil || cmd.k8sRunCredentials.Closed() {
 		cmd.k8sRunCredentials = jetbridge.NewRunCredentials()
 	}
 	return cmd.k8sRunCredentials
@@ -290,17 +294,13 @@ func (cmd *RunCommand) runCredentialHandler(logger lager.Logger) (*jetbridge.Run
 // runCredentialShutdown closes the rendezvous when the web is told to stop,
 // so every poll, acknowledgement and delivery waiting in it is answered at
 // once (and the credentials it holds are zeroed) rather than holding the
-// HTTP server's drain to its limit. The rendezvous is forgotten with it: a
-// later boot of the same command makes its own.
+// HTTP server's drain to its limit.
 func (cmd *RunCommand) runCredentialShutdown() ifrit.Runner {
-	credentials := cmd.k8sRunCredentials
+	credentials := cmd.runCredentials()
 	return ifrit.RunFunc(func(signals <-chan os.Signal, ready chan<- struct{}) error {
 		close(ready)
 		<-signals
 		credentials.Close()
-		if cmd.k8sRunCredentials == credentials {
-			cmd.k8sRunCredentials = nil
-		}
 		return nil
 	})
 }
