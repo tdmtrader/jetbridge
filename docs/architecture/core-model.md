@@ -145,6 +145,9 @@ build. A run that is stopping is not a lost run and nothing is said of it;
 the build waits for it before it finishes, two minutes at most, and says a
 lost run may be alive only if the child ends saying so. A job's build ended
 by an interruption is not rerun while such a child was not seen to end. The
+build learns of such children from its steps and, as it finishes, from the
+admission port's record of its calls, so the answer does not depend on what
+a plan run again happened to reach. The
 word is written on an answer and never for a question nobody answered. Pods
 that could not be asked about are recorded as that and nothing more: a job's
 build is not rerun on it, and a run's build asks again for two minutes and
