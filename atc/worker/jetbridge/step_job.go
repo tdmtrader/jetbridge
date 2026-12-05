@@ -21,7 +21,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/concourse/concourse/atc/db"
 	"io"
 	"path/filepath"
 	"strconv"
@@ -29,6 +28,7 @@ import (
 	"time"
 
 	"code.cloudfoundry.org/lager/v3/lagerctx"
+	"github.com/concourse/concourse/atc/db"
 	"github.com/concourse/concourse/atc/metric"
 	"github.com/concourse/concourse/atc/runtime"
 	batchv1 "k8s.io/api/batch/v1"
@@ -327,6 +327,26 @@ func (c *Container) pullsRunCredential() bool {
 	return c.exactExecution() && c.metadata.Type == db.ContainerTypeTask
 }
 
+// reservedRunParam refuses an exact task whose params name a variable by
+// which the runtime tells a Run's worker how to get its credential. The
+// worker pulls when it finds the URL in its environment, so a template's
+// param of that name would turn a pinned worker from its socket to a URL the
+// template chose, on the exec step runtime, and on job would contend with
+// what the runtime sets. It is one rule for both step runtimes, asked before
+// either starts anything (Container.Run).
+func (c *Container) reservedRunParam() error {
+	if !c.pullsRunCredential() {
+		return nil
+	}
+	for _, param := range c.containerSpec.Params {
+		switch param.Name {
+		case RunCredentialURLEnv, StepTokenFileEnv, StepCAFileEnv:
+			return fmt.Errorf("the task param %q has the name of a variable the runtime sets on a Run's task; rename the param", param.Name)
+		}
+	}
+	return nil
+}
+
 // runCredentialPullEnv is how an exact task's command learns where to ask
 // for its Run's credential and which file holds the pod's step token: two
 // variables on its main container. Neither is a secret -- a URL of the web's
@@ -334,17 +354,14 @@ func (c *Container) pullsRunCredential() bool {
 // of the step's params Secret. The token they point at is the projected one
 // the launcher fetched its envelope with, so the step must have an envelope.
 //
-// The names are the runtime's. A task param of either name would be read
-// from the params Secret under the same name, and one of the two would
-// silently lose; the step is refused instead.
+// The names are the runtime's: a task param of either name is refused before
+// the step runs, on either step runtime (reservedRunParam).
 func (c *Container) runCredentialPullEnv(hasEnvelope bool) ([]corev1.EnvVar, error) {
 	if !hasEnvelope {
 		return nil, errors.New("job step runtime: an exact task has no step token to ask for its Run's credential with")
 	}
-	for _, param := range c.containerSpec.Params {
-		if param.Name == RunCredentialURLEnv || param.Name == StepTokenFileEnv {
-			return nil, fmt.Errorf("job step runtime: the task param %q has the name of a variable the runtime sets on a Run's task; rename the param", param.Name)
-		}
+	if err := c.reservedRunParam(); err != nil {
+		return nil, err
 	}
 	credentialURL, err := c.config.RunCredentialURL()
 	if err != nil {

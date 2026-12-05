@@ -44,6 +44,10 @@ const (
 	// (Container.runCredentialPullEnv).
 	RunCredentialURLEnv = "JETBRIDGE_RUN_CREDENTIAL_URL"
 	StepTokenFileEnv    = "JETBRIDGE_STEP_TOKEN_FILE"
+	// StepCAFileEnv names the variable a Run's worker reads a CA for the web
+	// from. Nothing sets it yet; it is the runtime's name all the same
+	// (reservedRunParam).
+	StepCAFileEnv = "JETBRIDGE_STEP_CA_FILE"
 
 	// runCredentialRequestLimit caps the body of either request, which is a
 	// Run ID and at most a delivery ID.
