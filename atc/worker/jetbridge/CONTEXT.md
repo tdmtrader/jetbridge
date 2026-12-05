@@ -191,7 +191,10 @@ _Avoid_: env secret, credential secret, secret env
 Under the `job` step runtime, the directory on the node's artifact host
 path, `steps/<handle>/answer`, where the launcher writes a check, get or
 put's stdout, and the web reads it back through the artifact daemon. The
-container log is the command's stderr.
+container log is the command's stderr. The web reads it only for a command
+that exited 0, and for an exact execution only after its outcome is recorded;
+an answer it cannot read then errors the step and leaves the outcome as
+recorded.
 _Avoid_: result file, stdout file
 
 **Pause pod**:
