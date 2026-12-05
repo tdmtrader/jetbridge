@@ -286,6 +286,9 @@ kubernetes:
   # pods also tolerate the taint key=value:NoSchedule, which is the taint GKE
   # puts on a tainted spot pool, and the artifact daemon is given the same
   # toleration, since a step only schedules on a node whose daemon is ready.
+  # The bundled PostgreSQL and the Hangar disk store may not be selected onto
+  # this pool (postgresql.nodeSelector, hangarStorage.disk.nodeSelector). See
+  # "Running steps on spot nodes" in the chart README.
   requiredStepNode: ""
 
   # -- Base resource type images, name: image. Overrides a built-in type
@@ -435,6 +438,15 @@ postgresql:
     enabled: true
     size: 8Gi
     storageClass: ""
+
+  # -- Node selector for the bundled PostgreSQL pod (only used when
+  # postgresql.enabled=true), e.g. an on-demand pool:
+  # {cloud.google.com/gke-nodepool: control-plane}. It must not select
+  # kubernetes.requiredStepNode: the database does not belong on the pool
+  # that runs builds.
+  nodeSelector: {}
+  # -- Tolerations for the bundled PostgreSQL pod
+  tolerations: []
 
 # -- Service configuration
 service:
@@ -974,3 +986,8 @@ hangarStorage:
     maxObjectBytes: 17179869184
     maxConcurrent: 4
     resources: {}
+    # Where the store's pod (and its initialize Job) runs, e.g. an on-demand
+    # pool. It must not select kubernetes.requiredStepNode: the store's one
+    # pod owns the disk and does not belong on the pool that runs builds.
+    nodeSelector: {}
+    tolerations: []

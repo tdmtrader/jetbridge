@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	appsv1 "k8s.io/api/apps/v1"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	"sigs.k8s.io/yaml"
 )
@@ -70,4 +71,99 @@ func TestTheArtifactDaemonFollowsTheStepsOntoTheRequiredStepNode(t *testing.T) {
 	if got := daemonSetTolerations(t, render(t, "kubernetes.preferredStepNode=ci.example/big=true")); len(got) != 0 {
 		t.Fatalf("a preferred step node gave the daemon %+v", got)
 	}
+}
+
+func TestTheBundledDatabaseIsPlacedByItsOwnValues(t *testing.T) {
+	podSpec := func(out string) corev1.PodSpec {
+		var deployment appsv1.Deployment
+		if err := yaml.UnmarshalStrict([]byte(objectNamed(t, out, "Deployment", "-db").body), &deployment); err != nil {
+			t.Fatal(err)
+		}
+		return deployment.Spec.Template.Spec
+	}
+	if spec := podSpec(render(t)); spec.NodeSelector != nil || spec.Tolerations != nil {
+		t.Fatalf("the default database pod is placed: %+v %+v", spec.NodeSelector, spec.Tolerations)
+	}
+	spec := podSpec(render(t, gkeSpot,
+		`postgresql.nodeSelector.cloud\.google\.com/gke-nodepool=control-plane`,
+		"postgresql.tolerations[0].key=ci.example/control-plane",
+		"postgresql.tolerations[0].operator=Exists"))
+	if spec.NodeSelector["cloud.google.com/gke-nodepool"] != "control-plane" {
+		t.Fatalf("node selector = %+v", spec.NodeSelector)
+	}
+	if len(spec.Tolerations) != 1 || spec.Tolerations[0].Key != "ci.example/control-plane" {
+		t.Fatalf("tolerations = %+v", spec.Tolerations)
+	}
+}
+
+// The store's Deployment and its one-shot initialize Job mount the same
+// volume, so both are placed.
+func TestTheHangarDiskStoreIsPlacedByItsOwnValues(t *testing.T) {
+	sets := append(append([]string{}, diskSets...), gkeSpot,
+		"hangarStorage.disk.initialize=true",
+		`hangarStorage.disk.nodeSelector.cloud\.google\.com/gke-nodepool=control-plane`,
+		"hangarStorage.disk.tolerations[0].key=ci.example/control-plane",
+		"hangarStorage.disk.tolerations[0].operator=Exists")
+	out := renderOutput(t, sets...)
+
+	var deployment appsv1.Deployment
+	if err := yaml.UnmarshalStrict([]byte(objectNamed(t, out, "Deployment", "-hangar-store").body), &deployment); err != nil {
+		t.Fatal(err)
+	}
+	var job batchv1.Job
+	if err := yaml.UnmarshalStrict([]byte(objectNamed(t, out, "Job", "-hangar-store-initialize").body), &job); err != nil {
+		t.Fatal(err)
+	}
+	for name, spec := range map[string]corev1.PodSpec{"store": deployment.Spec.Template.Spec, "initialize": job.Spec.Template.Spec} {
+		if spec.NodeSelector["cloud.google.com/gke-nodepool"] != "control-plane" {
+			t.Errorf("%s: node selector = %+v", name, spec.NodeSelector)
+		}
+		if len(spec.Tolerations) != 1 || spec.Tolerations[0].Key != "ci.example/control-plane" {
+			t.Errorf("%s: tolerations = %+v", name, spec.Tolerations)
+		}
+	}
+
+	var unplaced appsv1.Deployment
+	if err := yaml.UnmarshalStrict([]byte(objectNamed(t, renderOutput(t, diskSets...), "Deployment", "-hangar-store").body), &unplaced); err != nil {
+		t.Fatal(err)
+	}
+	if spec := unplaced.Spec.Template.Spec; spec.NodeSelector != nil || spec.Tolerations != nil {
+		t.Fatalf("the default store pod is placed: %+v %+v", spec.NodeSelector, spec.Tolerations)
+	}
+}
+
+// The required step node is the pool a deployment lets be preempted. The
+// database and the disk store each run one pod that owns a disk, so selecting
+// either onto that pool is refused, naming both values.
+func TestStateIsNotSelectedOntoTheRequiredStepNode(t *testing.T) {
+	const onSpot = `nodeSelector.cloud\.google\.com/gke-spot=true`
+	for value, args := range map[string][]string{
+		"postgresql.nodeSelector": {"--set", gkeSpot, "--set", "postgresql." + onSpot},
+		"hangarStorage.disk.nodeSelector": append(setFlags(append(append([]string{}, outputSets...), diskSets...)),
+			"--set", gkeSpot, "--set", "hangarStorage.disk."+onSpot),
+	} {
+		t.Run(value, func(t *testing.T) {
+			message := renderError(t, args...)
+			for _, want := range []string{value, "kubernetes.requiredStepNode", "cloud.google.com/gke-spot=true"} {
+				if !strings.Contains(message, want) {
+					t.Errorf("the refusal does not name %s:\n%s", want, message)
+				}
+			}
+		})
+	}
+
+	// Without a required step node the same selector is the operator's, and
+	// so is another value under the same key.
+	render(t, "postgresql."+onSpot)
+	render(t, gkeSpot, `postgresql.nodeSelector.cloud\.google\.com/gke-spot=false`)
+	// An external database has no pod to place.
+	render(t, gkeSpot, "postgresql."+onSpot, "postgresql.enabled=false", "postgresql.host=db.example")
+}
+
+func setFlags(sets []string) []string {
+	var args []string
+	for _, set := range sets {
+		args = append(args, "--set", set)
+	}
+	return args
 }

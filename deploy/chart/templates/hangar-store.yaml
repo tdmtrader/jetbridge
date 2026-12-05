@@ -66,6 +66,14 @@ spec:
       {{- with include "concourse.imagePullSecrets" . }}
       {{- . | nindent 6 }}
       {{- end }}
+      {{- with $disk.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $disk.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       securityContext:
         fsGroup: 65534
       containers:
@@ -145,6 +153,14 @@ spec:
       automountServiceAccountToken: false
       {{- with include "concourse.imagePullSecrets" . }}
       {{- . | nindent 6 }}
+      {{- end }}
+      {{- with $disk.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $disk.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
       {{- end }}
       securityContext:
         fsGroup: 65534

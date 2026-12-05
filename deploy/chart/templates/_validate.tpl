@@ -136,6 +136,24 @@ template first, so these rules run before anything else in the chart.
 {{- if not $mainTeamOwner -}}
 {{- fail "the main team needs an owner: set web.mainTeamLocalUser, or for SSO a CONCOURSE_MAIN_TEAM_* entry in web.env (e.g. CONCOURSE_MAIN_TEAM_OIDC_GROUP)" -}}
 {{- end -}}
+{{- /*
+  The required step node is the pool that runs builds, the one a deployment
+  lets be preempted. The bundled database and the Hangar disk store each run
+  one pod that owns a disk; selecting either onto that pool puts the state
+  where the nodes are taken away.
+*/ -}}
+{{- with .Values.kubernetes.requiredStepNode -}}
+{{- $label := splitn "=" 2 . -}}
+{{- $selectors := dict "hangarStorage.disk.nodeSelector" $.Values.hangarStorage.disk.nodeSelector -}}
+{{- if $.Values.postgresql.enabled -}}
+{{- $_ := set $selectors "postgresql.nodeSelector" $.Values.postgresql.nodeSelector -}}
+{{- end -}}
+{{- range $name, $selector := $selectors -}}
+{{- if and (hasKey ($selector | default dict) $label._0) (eq (toString (index $selector $label._0)) $label._1) -}}
+{{- fail (printf "%s selects %s, the node pool kubernetes.requiredStepNode gives to steps; place it on nodes that are not taken away (an on-demand pool), or leave the selector empty" $name $.Values.kubernetes.requiredStepNode) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
 {{- $mirrorReplicas := .Values.artifactDaemon.mirror.replicas -}}
 {{- if and (kindIs "string" $mirrorReplicas) (ne $mirrorReplicas "all") -}}
 {{- fail (printf "artifactDaemon.mirror.replicas must be an integer or the string \"all\", got %q" $mirrorReplicas) -}}
