@@ -18,7 +18,10 @@ import (
 // and ejects the entry naming the gate and its Run. A Run that errors,
 // aborts, vanishes or overruns its wait is no verdict: the gate gets one more
 // Run, and a second no verdict in a row pauses the queue until it is
-// resumed. A composition that is no longer bindable when a gate Run is
+// resumed. A Run that was interrupted -- it errored because step pods were
+// lost with their nodes, and for no other reason -- is neither: the gate
+// gets another Run in its place, at most twice, without spending its
+// no-verdict retry (ADR-0017). A composition that is no longer bindable when a gate Run is
 // admitted is the moved verdict: the entry is composed again.
 
 // noVerdictRetries is how many times a gate's Run may give no verdict before
@@ -191,6 +194,8 @@ func (e *Engine) settleGate(ctx context.Context, queue db.LandingQueue, intent d
 	case status == atc.RunStatusFailed:
 		open, err := e.red(ctx, queue, intent, gate, gates, name+" failed")
 		return open, false, err
+	case status == atc.RunStatusErrored && run.Interruption() != nil:
+		return e.interrupted(ctx, queue, intent, gate, name, *run.Interruption())
 	default:
 		return e.noVerdict(ctx, queue, intent, gate, fmt.Sprintf("%s %s", name, status), false)
 	}
@@ -216,6 +221,55 @@ func (e *Engine) red(ctx context.Context, queue db.LandingQueue, intent db.Landi
 		_, err = e.Queues.EjectEntry(ctx, tx, intent, reason)
 		return false, err
 	})
+}
+
+// interrupted settles a gate whose Run was interrupted (atc.RunInterruption).
+//
+// The gate is due another Run in its place while it has had fewer than
+// atc.InterruptedRunReadmissions of them. That is a budget of its own: the
+// no-verdict retry is not spent, and the queue is not paused.
+//
+// No Run is admitted beside a lost run that may still be running its
+// command -- not from this budget and not as the no-verdict retry either:
+// the queue pauses at once, for a person who knows the node is dead to
+// resume. Where the Run's template turned repeats off, or the budget is
+// spent, the Run is what it was before interruptions were told apart: an
+// errored Run, a no verdict.
+func (e *Engine) interrupted(ctx context.Context, queue db.LandingQueue, intent db.LandingIntent, gate db.LandingGateRow, name string, lost atc.RunInterruption) (bool, bool, error) {
+	was := name + " was lost with " + lostWith(lost)
+	switch {
+	case lost.LostRunMayBeAlive:
+		open, err := e.inTx(ctx, intent, func(tx db.Tx, intent db.LandingIntent) (bool, error) {
+			_, err := e.Queues.HoldGate(ctx, tx, intent, gate, was+"; no Run is admitted in its place: "+lost.NotRepeated+", so the queue is paused")
+			return true, err
+		})
+		return open, true, err
+	case lost.NotRepeated != "":
+		return e.noVerdict(ctx, queue, intent, gate, was+"; no Run is admitted in its place on that account: "+lost.NotRepeated, false)
+	case gate.Interruptions >= atc.InterruptedRunReadmissions:
+		return e.noVerdict(ctx, queue, intent, gate, fmt.Sprintf("%s; %d Runs were already admitted in place of interrupted ones", was, gate.Interruptions), false)
+	}
+	open, err := e.inTx(ctx, intent, func(tx db.Tx, intent db.LandingIntent) (bool, error) {
+		_, err := e.Queues.ReadmitGate(ctx, tx, gate, fmt.Sprintf("%s; another Run was admitted in its place (%d of %d)",
+			was, gate.Interruptions+1, atc.InterruptedRunReadmissions))
+		return true, err
+	})
+	return open, false, err
+}
+
+// lostWith says what a Run was lost with: "node spot-1 (preempted)".
+func lostWith(lost atc.RunInterruption) string {
+	what := "its pod"
+	switch {
+	case lost.Node != "":
+		what = "node " + lost.Node
+	case lost.Pod != "":
+		what = "its pod " + lost.Pod
+	}
+	if lost.Reason == "" {
+		return what
+	}
+	return what + " (" + lost.Reason + ")"
 }
 
 // noVerdict records a gate Run that gave no verdict: the gate gets another
