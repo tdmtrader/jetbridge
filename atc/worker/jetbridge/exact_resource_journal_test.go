@@ -15,6 +15,7 @@ package jetbridge
 
 import (
 	"bytes"
+	"code.cloudfoundry.org/lager/v3/lagertest"
 	"context"
 	"errors"
 	"fmt"
@@ -642,6 +643,91 @@ var _ = Describe("An exact command whose start was never delivered", func() {
 		Entry("task", db.ContainerTypeTask),
 		Entry("get", db.ContainerTypeGet),
 	)
+
+	// A Run caught by a switch from the exec step runtime to job: the web
+	// that started the step is gone, and the web that is there runs the job
+	// runtime. Its Run's cancellation is the real one, over a real database.
+	// The node plane dispatches on the start's process identity, and this
+	// start's stop and outcome are both an exec into the pause pod: a web
+	// that holds the exec transport closes it whatever its runtime, and a web
+	// that holds none leaves it open and says which web can close it.
+	Describe("of a build aborted after the deployment switched to the job step runtime", func() {
+		var caught *abortedRunBuild
+
+		// leftStarted admits the execution the database chose and retains
+		// the node's start in the Run, as the exec web that is gone did.
+		leftStarted := func(kind db.ContainerType) (state string, stopped int) {
+			caught = newAbortedRunBuild(ctx, kind, "node-1", harnessNodeUID)
+			identity = caught.admission.Identity
+			container.containerSpec.ExecutionControl.Identity = identity
+			state, stopped = asKind(kind)
+			process := newCommand(&hostPodExecutor{})
+			Expect(process.admitWhenScheduled(ctx)()).To(Succeed())
+			start, err := harness.Client.RecordStart(ctx, identity, executioncontrol.PodUID(podUID), process.exactProcessIdentity())
+			Expect(err).NotTo(HaveOccurred())
+			Expect(caught.retain(ctx, start)).To(Succeed())
+			caught.abort()
+			return state, stopped
+		}
+		jobWeb := func() *OutputSource {
+			jobConfig := config
+			jobConfig.StepRuntime = StepRuntimeJob
+			return NewOutputSource(clientset, jobConfig, harness.Signer)
+		}
+
+		DescribeTable("is closed by a web that holds the exec transport",
+			func(kind db.ContainerType) {
+				state, stopped := leftStarted(kind)
+				source := jobWeb()
+				source.SetExecutor(&hostPodExecutor{})
+
+				caught.closes(ctx, source)
+				expectClosedAs(state, stopped)
+			},
+			Entry("task", db.ContainerTypeTask),
+			Entry("get", db.ContainerTypeGet),
+		)
+
+		DescribeTable("stays open on a web that holds none, which says so once, until a web that holds one closes it",
+			func(kind db.ContainerType) {
+				state, stopped := leftStarted(kind)
+				source := jobWeb()
+				logs := lagertest.NewTestLogger("output-source")
+				source.SetLogger(logs)
+
+				for pass := 0; pass < 3; pass++ {
+					caught.cancel(ctx, source)
+				}
+				Expect(caught.executionClosed()).To(BeFalse(), "an execution nothing could read was recorded closed")
+				Expect(caught.buildAborted()).To(BeFalse())
+				observed, err := harness.Client.Classify(ctx, identity)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(observed.Classification).To(Equal(executioncontrol.ClassificationExecuting))
+				_, err = os.Stat(filepath.Join(state, "exit"))
+				Expect(os.IsNotExist(err)).To(BeTrue(), "something wrote the journal")
+
+				notices := logs.LogMessages()
+				Expect(notices).To(Equal([]string{"output-source.execution-needs-the-exec-step-runtime"}),
+					"every retry logged, or none did")
+				notice := logs.Logs()[0]
+				Expect(notice.Data).To(HaveKeyWithValue("execution", string(identity.ExecutionID)))
+				Expect(notice.Data).To(HaveKeyWithValue("node", "node-1"))
+				Expect(notice.Data["remedy"]).To(ContainSubstring("exec step runtime"))
+
+				// The interval over, it is said again.
+				source.execStarts.last[identity] = time.Now().Add(-execStartNoticeInterval)
+				caught.cancel(ctx, source)
+				Expect(logs.LogMessages()).To(HaveLen(2))
+
+				source.SetExecutor(&hostPodExecutor{})
+				caught.closes(ctx, source)
+				expectClosedAs(state, stopped)
+				Expect(logs.LogMessages()).To(HaveLen(2), "a web that holds the transport still said it holds none")
+			},
+			Entry("task", db.ContainerTypeTask),
+			Entry("get", db.ContainerTypeGet),
+		)
+	})
 
 	// A Run whose database was down when the node answered never retained
 	// the start. Cancellation reads it from the node that acknowledged it -- and

@@ -77,6 +77,16 @@ func useJetbridgeDB() jetbridgeDB {
 	}
 }
 
+// The in-package specs that drive a Run's cancellation need a database, and
+// the suite's PostgreSQL is this package's.
+var _ = func() bool {
+	jetbridge.SetRunDatabaseForTest(func() (db.DbConn, lock.LockFactory) {
+		database := useJetbridgeDB()
+		return database.Conn, database.LockFactory
+	})
+	return true
+}()
+
 func closedJetbridgeCloneConn() db.DbConn {
 	GinkgoHelper()
 	conn := postgresRunner.OpenConn()
