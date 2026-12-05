@@ -195,7 +195,7 @@ type Build interface {
 	// FinishInterrupted finishes the build errored, records the interruption
 	// that ended it and, in the same transaction, creates its automatic rerun
 	// when it is due one (see InterruptionRerun).
-	FinishInterrupted(atc.BuildInterruption) (InterruptionRerun, error)
+	FinishInterrupted(InterruptedBuild) (InterruptionRerun, error)
 
 	Variables(lager.Logger, creds.Secrets, creds.VarSourcePool) (vars.Variables, error)
 
@@ -768,9 +768,16 @@ func (b *build) finish(ctx context.Context, status BuildStatus, cancellation *ru
 	// already completed (a second web, a repeated call) records nothing and
 	// reruns nothing: the row lock makes the two take turns, and the second
 	// reads what the first committed.
+	//
+	// The lock is the one the UPDATE below takes anyway (NO KEY UPDATE),
+	// taken early. It must not be FOR UPDATE: that conflicts with the KEY
+	// SHARE a foreign key check takes on this row, and a transaction holding
+	// the job's row while it points at this build (jobs.next_build_id, a
+	// rerun's rerun_of) would deadlock with this one, which goes on to take
+	// the job's row. Every finish locks its build's row and then the job's.
 	if lost != nil {
 		var completed bool
-		if err = tx.QueryRow(`SELECT completed FROM builds WHERE id = $1 FOR UPDATE`, b.id).Scan(&completed); err != nil {
+		if err = tx.QueryRow(`SELECT completed FROM builds WHERE id = $1 FOR NO KEY UPDATE`, b.id).Scan(&completed); err != nil {
 			return err
 		}
 		if completed {
@@ -799,7 +806,7 @@ func (b *build) finish(ctx context.Context, status BuildStatus, cancellation *ru
 	}
 
 	if lost != nil {
-		recorded, err := json.Marshal(lost.interruption)
+		recorded, err := json.Marshal(lost.Interruption)
 		if err != nil {
 			return err
 		}

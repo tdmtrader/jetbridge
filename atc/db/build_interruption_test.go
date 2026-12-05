@@ -92,7 +92,7 @@ var _ = Describe("a build finished by an interruption", func() {
 		BeforeEach(func() {
 			build = startedBuild()
 			var err error
-			outcome, err = build.FinishInterrupted(spot1)
+			outcome, err = build.FinishInterrupted(db.InterruptedBuild{Interruption: spot1})
 			Expect(err).NotTo(HaveOccurred())
 			reload(build)
 		})
@@ -126,7 +126,7 @@ var _ = Describe("a build finished by an interruption", func() {
 		It("asks for the job to be scheduled", func() {
 			before := job.ScheduleRequestedTime()
 			second := startedBuild()
-			_, err := second.FinishInterrupted(spot1)
+			_, err := second.FinishInterrupted(db.InterruptedBuild{Interruption: spot1})
 			Expect(err).NotTo(HaveOccurred())
 			Expect(job.Reload()).To(BeTrue())
 			Expect(job.ScheduleRequestedTime()).To(BeTemporally(">", before))
@@ -137,9 +137,6 @@ var _ = Describe("a build finished by an interruption", func() {
 				Message: "this build was lost with node spot-1 (preempted); rerun 1.1 was started automatically with the same inputs (automatic rerun 1 of 2)",
 				Origin:  event.Origin{ID: "the-plan"},
 				Time:    errorEvents(build)[0].Time,
-				Interruption: &event.Interruption{
-					Reason: "preempted", Pod: "task-abc", Node: "spot-1", CommandStarted: true,
-				},
 			}}))
 		})
 
@@ -148,17 +145,175 @@ var _ = Describe("a build finished by an interruption", func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(found).To(BeTrue())
 
-			second, err := again.FinishInterrupted(spot2)
+			second, err := again.FinishInterrupted(db.InterruptedBuild{Interruption: spot2})
 			Expect(err).NotTo(HaveOccurred())
 			Expect(second.Build).To(BeNil())
 
-			third, err := reload(build).FinishInterrupted(spot2)
+			third, err := reload(build).FinishInterrupted(db.InterruptedBuild{Interruption: spot2})
 			Expect(err).NotTo(HaveOccurred())
 			Expect(third.Build).To(BeNil())
 
 			Expect(automaticReruns()).To(Equal(1))
 			Expect(reload(build).Interruption()).To(Equal(&spot1))
 			Expect(errorEvents(build)).To(HaveLen(1))
+		})
+
+		// The web UI draws a step's errors, and nothing for a plan's root
+		// that is an in_parallel or a hook.
+		It("says so as an error of the step that was lost, after that step's own", func() {
+			second := startedBuild()
+			lostStep := event.Error{
+				Message:      "the step's pod task-abc was lost: it was preempted on node spot-1; its command had started",
+				Origin:       event.Origin{ID: "the-lost-step"},
+				Interruption: &event.Interruption{Reason: "preempted", Pod: "task-abc", Node: "spot-1", CommandStarted: true},
+			}
+			Expect(second.SaveEvent(event.Error{Message: "nope", Origin: event.Origin{ID: "another-step"}})).To(Succeed())
+			Expect(second.SaveEvent(lostStep)).To(Succeed())
+
+			_, err := second.FinishInterrupted(db.InterruptedBuild{Interruption: spot1})
+			Expect(err).NotTo(HaveOccurred())
+
+			said := errorEvents(second)
+			Expect(said).To(HaveLen(3))
+			Expect(said[1]).To(Equal(lostStep))
+			Expect(said[2].Origin).To(Equal(event.Origin{ID: "the-lost-step"}))
+			Expect(said[2].Message).To(ContainSubstring("rerun 2.1 was started automatically"))
+		})
+
+		Describe("beside other transactions of its job", func() {
+			var (
+				holder   db.DbConn
+				observer db.DbConn
+				held     db.Tx
+			)
+
+			// blocked is how many transactions are waiting for a row another
+			// holds. The suite's runner has a postmaster of its own, and a
+			// wait for a row is a wait for its holder's transaction, or for
+			// the row behind an earlier waiter.
+			blocked := func() int {
+				var waiting int
+				err := observer.QueryRow(`
+					SELECT COUNT(*) FROM pg_locks WHERE NOT granted AND locktype IN ('transactionid', 'tuple')
+				`).Scan(&waiting)
+				Expect(err).NotTo(HaveOccurred())
+				return waiting
+			}
+
+			BeforeEach(func() {
+				holder = postgresRunner.OpenConn()
+				DeferCleanup(func() { Expect(holder.Close()).To(Succeed()) })
+				observer = postgresRunner.OpenConn()
+				DeferCleanup(func() { Expect(observer.Close()).To(Succeed()) })
+
+			})
+
+			// Another transaction of the job holds the job's row, as a
+			// finishing or a rerun-creating one does.
+			hold := func() {
+				GinkgoHelper()
+				var err error
+				held, err = holder.Begin()
+				Expect(err).NotTo(HaveOccurred())
+				DeferCleanup(func() { _ = held.Rollback() })
+				_, err = held.Exec(`SELECT 1 FROM jobs WHERE id = $1 FOR UPDATE`, job.ID())
+				Expect(err).NotTo(HaveOccurred())
+			}
+
+			type finished struct {
+				db.InterruptionRerun
+				err error
+			}
+			finishing := func(build db.Build, interruption atc.BuildInterruption) chan finished {
+				outcomes := make(chan finished, 1)
+				go func() {
+					outcome, err := build.FinishInterrupted(db.InterruptedBuild{Interruption: interruption})
+					outcomes <- finished{outcome, err}
+				}()
+				return outcomes
+			}
+			rerunOf := func(outcomes chan finished) db.InterruptionRerun {
+				GinkgoHelper()
+				var outcome finished
+				Eventually(outcomes, "30s").Should(Receive(&outcome))
+				Expect(outcome.err).NotTo(HaveOccurred())
+				return outcome.InterruptionRerun
+			}
+
+			It("does not deadlock with one that makes the build the job's next build", func() {
+				racing := startedBuild()
+				hold()
+				outcome := finishing(racing, spot1)
+				Eventually(blocked, "10s").Should(Equal(1))
+
+				// What another build's finish does to the job
+				// (updateNextBuildForJob): a foreign key check on the build.
+				_, err := held.Exec(`UPDATE jobs SET next_build_id = $1 WHERE id = $2`, racing.ID(), job.ID())
+				Expect(err).NotTo(HaveOccurred())
+				Expect(held.Commit()).To(Succeed())
+
+				Expect(rerunOf(outcome).Build).NotTo(BeNil())
+			})
+
+			It("does not deadlock with one that makes a rerun of the build", func() {
+				racing := startedBuild()
+				hold()
+				outcome := finishing(racing, spot1)
+				Eventually(blocked, "10s").Should(Equal(1))
+
+				// What a person's rerun of the still running build inserts.
+				_, err := held.Exec(`
+					INSERT INTO builds (name, status, team_id, pipeline_id, job_id, rerun_of, rerun_number)
+					VALUES ($1, 'pending', $2, $3, $4, $5, 9)
+				`, racing.Name()+".9", defaultTeam.ID(), defaultPipeline.ID(), job.ID(), racing.ID())
+				Expect(err).NotTo(HaveOccurred())
+				Expect(held.Commit()).To(Succeed())
+
+				Expect(rerunOf(outcome).Build).NotTo(BeNil())
+			})
+
+			It("counts the budget one build at a time when two builds of one original end together", func() {
+				// 2 was rerun automatically once (2.1) and once by a
+				// person (2.2); both reruns are lost at the same moment.
+				original := startedBuild()
+				first, err := original.FinishInterrupted(db.InterruptedBuild{Interruption: spot1})
+				Expect(err).NotTo(HaveOccurred())
+				automatic := start(first.Build)
+				manual, err := job.RerunBuild(original, "someone")
+				Expect(err).NotTo(HaveOccurred())
+				start(manual)
+
+				otherConn := postgresRunner.OpenConn()
+				DeferCleanup(func() { Expect(otherConn.Close()).To(Succeed()) })
+				manualElsewhere, found, err := db.NewBuildFactory(otherConn, lockFactory, 0, time.Hour).Build(manual.ID())
+				Expect(err).NotTo(HaveOccurred())
+				Expect(found).To(BeTrue())
+
+				hold()
+				one := finishing(automatic, spot2)
+				two := finishing(manualElsewhere, spot3)
+				Eventually(blocked, "10s").Should(Equal(2))
+				Expect(held.Commit()).To(Succeed())
+
+				outcomes := []db.InterruptionRerun{rerunOf(one), rerunOf(two)}
+				var made, refused int
+				for _, outcome := range outcomes {
+					if outcome.Build != nil {
+						made++
+					} else {
+						refused++
+						Expect(outcome.NotRerun).To(ContainSubstring("was already rerun automatically 2 times"))
+					}
+				}
+				Expect(made).To(Equal(1))
+				Expect(refused).To(Equal(1))
+
+				var ofOriginal int
+				Expect(dbConn.QueryRow(`
+					SELECT COUNT(*) FROM builds WHERE rerun_of = $1 AND interrupted_build_id IS NOT NULL
+				`, original.ID()).Scan(&ofOriginal)).To(Succeed())
+				Expect(ofOriginal).To(Equal(db.InterruptionReruns))
+			})
 		})
 
 		It("is rerun once when two webs finish it at the same time", func() {
@@ -181,7 +336,7 @@ var _ = Describe("a build finished by an interruption", func() {
 				go func(copy db.Build) {
 					defer GinkgoRecover()
 					defer wg.Done()
-					outcome, err := copy.FinishInterrupted(spot1)
+					outcome, err := copy.FinishInterrupted(db.InterruptedBuild{Interruption: spot1})
 					if err == nil && outcome.Build != nil {
 						reruns <- outcome.Build
 					}
@@ -222,11 +377,11 @@ var _ = Describe("a build finished by an interruption", func() {
 	Describe("the budget", func() {
 		It("is two automatic reruns of one original, and the last says every node that was lost", func() {
 			original := startedBuild()
-			first, err := original.FinishInterrupted(spot1)
+			first, err := original.FinishInterrupted(db.InterruptedBuild{Interruption: spot1})
 			Expect(err).NotTo(HaveOccurred())
 			Expect(first.Build.Name()).To(Equal("1.1"))
 
-			second, err := start(first.Build).FinishInterrupted(spot2)
+			second, err := start(first.Build).FinishInterrupted(db.InterruptedBuild{Interruption: spot2})
 			Expect(err).NotTo(HaveOccurred())
 			Expect(second.Build.Name()).To(Equal("1.2"))
 			Expect(second.Build.RerunOf()).To(Equal(original.ID()))
@@ -234,7 +389,7 @@ var _ = Describe("a build finished by an interruption", func() {
 			Expect(errorEvents(first.Build)[0].Message).To(Equal(
 				"this build was lost with node spot-2 (node_lost); rerun 1.2 was started automatically with the same inputs (automatic rerun 2 of 2)"))
 
-			third, err := start(second.Build).FinishInterrupted(spot3)
+			third, err := start(second.Build).FinishInterrupted(db.InterruptedBuild{Interruption: spot3})
 			Expect(err).NotTo(HaveOccurred())
 			Expect(third.Build).To(BeNil())
 			Expect(third.NotRerun).To(Equal(
@@ -249,12 +404,12 @@ var _ = Describe("a build finished by an interruption", func() {
 		It("is each original's own", func() {
 			one := startedBuild()
 			two := startedBuild()
-			first, err := one.FinishInterrupted(spot1)
+			first, err := one.FinishInterrupted(db.InterruptedBuild{Interruption: spot1})
 			Expect(err).NotTo(HaveOccurred())
-			_, err = start(first.Build).FinishInterrupted(spot1)
+			_, err = start(first.Build).FinishInterrupted(db.InterruptedBuild{Interruption: spot1})
 			Expect(err).NotTo(HaveOccurred())
 
-			other, err := two.FinishInterrupted(spot2)
+			other, err := two.FinishInterrupted(db.InterruptedBuild{Interruption: spot2})
 			Expect(err).NotTo(HaveOccurred())
 			Expect(other.Build.Name()).To(Equal("2.1"))
 		})
@@ -269,15 +424,15 @@ var _ = Describe("a build finished by an interruption", func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(manual2.InterruptedBuildID()).To(BeZero())
 
-			first, err := start(manual1).FinishInterrupted(spot1)
+			first, err := start(manual1).FinishInterrupted(db.InterruptedBuild{Interruption: spot1})
 			Expect(err).NotTo(HaveOccurred())
 			Expect(first.Build.Name()).To(Equal("1.3"))
 
-			second, err := start(manual2).FinishInterrupted(spot2)
+			second, err := start(manual2).FinishInterrupted(db.InterruptedBuild{Interruption: spot2})
 			Expect(err).NotTo(HaveOccurred())
 			Expect(second.Build.Name()).To(Equal("1.4"))
 
-			third, err := start(first.Build).FinishInterrupted(spot3)
+			third, err := start(first.Build).FinishInterrupted(db.InterruptedBuild{Interruption: spot3})
 			Expect(err).NotTo(HaveOccurred())
 			Expect(third.Build).To(BeNil())
 			Expect(third.NotRerun).To(ContainSubstring("build 1 was already rerun automatically 2 times"))
@@ -287,7 +442,7 @@ var _ = Describe("a build finished by an interruption", func() {
 	Describe("what is never rerun", func() {
 		expectNotRerun := func(build db.Build, why string) {
 			GinkgoHelper()
-			outcome, err := build.FinishInterrupted(spot1)
+			outcome, err := build.FinishInterrupted(db.InterruptedBuild{Interruption: spot1})
 			Expect(err).NotTo(HaveOccurred())
 			Expect(outcome.Build).To(BeNil())
 			Expect(automaticReruns()).To(BeZero())
@@ -314,6 +469,35 @@ var _ = Describe("a build finished by an interruption", func() {
 			Expect(err).NotTo(HaveOccurred())
 
 			expectNotRerun(startedBuild(), "its job says repeat_on_node_loss: false")
+		})
+
+		It("a build one of whose lost runs may still be running its command", func() {
+			build := startedBuild()
+			outcome, err := build.FinishInterrupted(db.InterruptedBuild{Interruption: spot1, CommandMayBeAlive: true})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(outcome.Build).To(BeNil())
+			Expect(outcome.NotRerun).To(Equal("this build was lost with node spot-1 (preempted); it is not rerun automatically: " +
+				"a step's lost run could not be shown to have ended, and nothing is run beside a command that may still be running"))
+			Expect(automaticReruns()).To(BeZero())
+			Expect(reload(build).Interruption()).To(Equal(&spot1))
+			Expect(errorEvents(build)[0].Message).To(Equal(outcome.NotRerun))
+		})
+
+		// Left started, such a build would be tracked, lost and finished
+		// again for as long as the config stays unreadable.
+		It("a build of a job whose config cannot be read, which is still finished", func() {
+			build := startedBuild()
+			_, err := dbConn.Exec(`UPDATE jobs SET config = 'not a config', nonce = NULL WHERE id = $1`, job.ID())
+			Expect(err).NotTo(HaveOccurred())
+
+			outcome, err := build.FinishInterrupted(db.InterruptedBuild{Interruption: spot1})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(outcome.Build).To(BeNil())
+			Expect(outcome.NotRerun).To(HavePrefix("this build was lost with node spot-1 (preempted); it is not rerun automatically: " +
+				"its job's config could not be read ("))
+			Expect(automaticReruns()).To(BeZero())
+			Expect(reload(build).Status()).To(Equal(db.BuildStatusErrored))
+			Expect(errorEvents(build)[0].Message).To(Equal(outcome.NotRerun))
 		})
 
 		It("a build its user aborted", func() {

@@ -143,9 +143,9 @@ var _ = Describe("Build", func() {
 			Expect(started).To(BeTrue())
 			Expect(build.Reload()).To(BeTrue())
 
-			outcome, err := build.FinishInterrupted(atc.BuildInterruption{
+			outcome, err := build.FinishInterrupted(db.InterruptedBuild{Interruption: atc.BuildInterruption{
 				Reason: "preempted", Pod: "task-abc", Node: "spot-1", CommandStarted: true,
-			})
+			}})
 			Expect(err).NotTo(HaveOccurred())
 			Expect(outcome.Build).NotTo(BeNil())
 
