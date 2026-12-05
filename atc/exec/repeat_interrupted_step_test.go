@@ -346,6 +346,56 @@ var _ = Describe("RepeatInterruptedStep", func() {
 		})
 	})
 
+	// A job that says `repeat_on_node_loss: false` has its steps made with
+	// WithoutInterruptionRepeats: an interrupted step ends as it did before
+	// there were repeats, errored with the interruption as its cause.
+	Context("when the job turned repeats off", func() {
+		BeforeEach(func() {
+			step = LogError(WithoutInterruptionRepeats(RepeatInterrupted(inner, "task", delegateFactory)), delegateFactory)
+			results = []scriptedResult{
+				{err: lostOn("spot-1", runtime.InterruptionPreempted, true)},
+				{ok: true},
+			}
+		})
+
+		It("is not run again, and ends errored with the interruption as its typed cause", func() {
+			Expect(inner.RunCallCount()).To(Equal(1))
+			interruption, ok := runtime.InterruptionOf(runErr)
+			Expect(ok).To(BeTrue())
+			Expect(interruption.Node).To(Equal("spot-1"))
+			Expect(interruption.Reason).To(Equal(runtime.InterruptionPreempted))
+		})
+
+		It("says nothing of a repeat", func() {
+			Expect(execBuildLog(fixture, build, event.OriginSourceStderr)).To(BeEmpty())
+			var ended *InterruptedStepError
+			Expect(errors.As(runErr, &ended)).To(BeFalse())
+		})
+
+		Context("when a step it runs inside itself would repeat", func() {
+			var nested *scriptedStep
+
+			BeforeEach(func() {
+				nested = new(scriptedStep)
+				nested.RunReturns(false, lostOn("spot-2", runtime.InterruptionNodeLost, false))
+				image := RepeatInterrupted(nested, "get", delegateFactory)
+				results = []scriptedResult{{}}
+				inner.RunStub = func(ctx context.Context, state RunState) (bool, error) {
+					repeats = append(repeats, runtime.RepeatFrom(ctx))
+					return image.Run(ctx, state)
+				}
+			})
+
+			It("does not run that step again either", func() {
+				Expect(nested.RunCallCount()).To(Equal(1))
+				Expect(inner.RunCallCount()).To(Equal(1))
+				interruption, ok := runtime.InterruptionOf(runErr)
+				Expect(ok).To(BeTrue())
+				Expect(interruption.Node).To(Equal("spot-2"))
+			})
+		})
+	})
+
 	Describe("with attempts", func() {
 		var attempt2 *scriptedStep
 

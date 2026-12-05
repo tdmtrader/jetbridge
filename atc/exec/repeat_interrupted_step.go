@@ -21,11 +21,12 @@ const InterruptionRepeats = 2
 // command (runtime.InterruptionError). The build stays started and goes on
 // with the result of the run that was not interrupted.
 //
-// It wraps a task, a get or a check, and nothing else. Those are run again
-// even when their command had started: they are taken to be safe to run
-// twice, and the loss of the pod is the proof the first command is dead. A
-// put is never wrapped, and neither is a step of a Run's build, whose lost
-// exact execution stays unresolved (ADR-0015).
+// It wraps a task, a get, a put or a check. Those are run again even when
+// their command had started: the loss of the pod is the proof the first
+// command is dead, and the job is taken to stand a step running twice unless
+// it says `repeat_on_node_loss: false` (WithoutInterruptionRepeats). A step
+// of a Run's build is never wrapped: its lost exact execution stays
+// unresolved (ADR-0015).
 //
 // Only an interruption is repeated. A failure, any other error, a build that
 // is being aborted and a step past its timeout are returned as they are. The
@@ -39,12 +40,15 @@ type RepeatInterruptedStep struct {
 	delegateFactory BuildStepDelegateFactory
 }
 
-// RepeatInterrupted wraps step, of the given kind (task, get or check).
+// RepeatInterrupted wraps step, of the given kind (task, get, put or check).
 func RepeatInterrupted(step Step, kind string, delegateFactory BuildStepDelegateFactory) Step {
 	return RepeatInterruptedStep{Step: step, kind: kind, delegateFactory: delegateFactory}
 }
 
 func (step RepeatInterruptedStep) Run(ctx context.Context, state RunState) (bool, error) {
+	if interruptionRepeatsOff(ctx) {
+		return step.Step.Run(ctx, state)
+	}
 	logger := lagerctx.FromContext(ctx)
 
 	// lost is the node of each interrupted run, "" where it was never learned.
@@ -101,6 +105,31 @@ func (step RepeatInterruptedStep) Run(ctx context.Context, state RunState) (bool
 		step.delegateFactory.BuildStepDelegate(state).RepeatingInterrupted(
 			logger, interruption.Interruption(), repeat+1, InterruptionRepeats)
 	}
+}
+
+// WithoutInterruptionRepeatsStep runs a step so that an interruption ends it:
+// neither the step nor any step it runs inside itself (a task fetching its
+// image, a get checking its resource type) is run again in place. The
+// interruption is returned as it is, the step's typed cause.
+type WithoutInterruptionRepeatsStep struct {
+	Step
+}
+
+// WithoutInterruptionRepeats wraps a step of a job that says
+// `repeat_on_node_loss: false`.
+func WithoutInterruptionRepeats(step Step) Step {
+	return WithoutInterruptionRepeatsStep{Step: step}
+}
+
+func (step WithoutInterruptionRepeatsStep) Run(ctx context.Context, state RunState) (bool, error) {
+	return step.Step.Run(context.WithValue(ctx, interruptionRepeatsOffKey{}, true), state)
+}
+
+type interruptionRepeatsOffKey struct{}
+
+func interruptionRepeatsOff(ctx context.Context) bool {
+	off, _ := ctx.Value(interruptionRepeatsOffKey{}).(bool)
+	return off
 }
 
 // knownNodes is each named node once, in order.

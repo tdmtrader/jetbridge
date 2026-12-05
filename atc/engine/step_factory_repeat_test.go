@@ -9,9 +9,10 @@ import (
 )
 
 // Which steps are run again in place after an interruption is decided where
-// the steps are made. A task, a get and a check are; a put never is, and
-// neither is any step of a Run's build, whose lost exact execution stays
-// unresolved for the Run to repeat (ADR-0015, ADR-0006).
+// the steps are made. A task, a get and a check are; a put is not. No step of a
+// Run's build is: its lost exact execution stays unresolved for the Run to
+// repeat (ADR-0015, ADR-0006). And no step of a job that says
+// `repeat_on_node_loss: false` is.
 
 type repeatTestBuild struct {
 	db.Build
@@ -28,6 +29,18 @@ func repeatsInterruptions(t *testing.T, step exec.Step) bool {
 	}
 	_, repeats := logged.Step.(exec.RepeatInterruptedStep)
 	return repeats
+}
+
+// turnsRepeatsOff is whether the step is made so that neither it nor a step
+// it runs inside itself is run again after an interruption.
+func turnsRepeatsOff(t *testing.T, step exec.Step) bool {
+	t.Helper()
+	logged, ok := step.(exec.LogErrorStep)
+	if !ok {
+		t.Fatalf("expected the step's errors to be logged outermost, got %T", step)
+	}
+	_, off := logged.Step.(exec.WithoutInterruptionRepeatsStep)
+	return off
 }
 
 func TestWhichStepsAreRunAgainAfterAnInterruption(t *testing.T) {
@@ -74,5 +87,30 @@ func TestWhichStepsAreRunAgainAfterAnInterruption(t *testing.T) {
 		if repeatsInterruptions(t, factory.TaskStep(runTask, exec.StepMetadata{}, db.ContainerMetadata{}, jobBuild)) {
 			t.Errorf("a task with %s would be run again in place", name)
 		}
+	}
+}
+
+// A job that says `repeat_on_node_loss: false` has that carried on each task,
+// get and put of its build's plan. Those steps are made so that an
+// interruption ends them, and ends any step they run inside themselves.
+func TestAJobThatTurnedRepeatsOffHasNoStepRunAgain(t *testing.T) {
+	factory := &coreStepFactory{}
+	jobBuild := DelegateFactory{build: repeatTestBuild{}}
+
+	task := atc.Plan{ID: "task", Task: &atc.TaskPlan{Name: "unit", NoRepeatOnNodeLoss: true}}
+	get := atc.Plan{ID: "get", Get: &atc.GetPlan{Name: "repo", NoRepeatOnNodeLoss: true}}
+
+	for name, step := range map[string]exec.Step{
+		"task": factory.TaskStep(task, exec.StepMetadata{}, db.ContainerMetadata{}, jobBuild),
+		"get":  factory.GetStep(get, exec.StepMetadata{}, db.ContainerMetadata{}, jobBuild),
+	} {
+		if !turnsRepeatsOff(t, step) {
+			t.Errorf("a %s of a job with repeat_on_node_loss: false would be run again in place", name)
+		}
+	}
+
+	on := atc.Plan{ID: "task", Task: &atc.TaskPlan{Name: "unit"}}
+	if turnsRepeatsOff(t, factory.TaskStep(on, exec.StepMetadata{}, db.ContainerMetadata{}, jobBuild)) {
+		t.Error("a task of a job that did not turn repeats off is not run again")
 	}
 }

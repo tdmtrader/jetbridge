@@ -11,6 +11,11 @@ type JobConfig struct {
 	SerialGroups         []string `json:"serial_groups,omitempty"`
 	RawMaxInFlight       int      `json:"max_in_flight,omitempty"`
 
+	// RepeatOnNodeLoss says whether a step of this job whose pod was lost
+	// with its node is run again in place (ADR-0015). Unset means it is; read
+	// it with RepeatsOnNodeLoss.
+	RepeatOnNodeLoss *bool `json:"repeat_on_node_loss,omitempty"`
+
 	// Deprecated: users should use BuildLogRetention
 	BuildLogsToRetain int `json:"build_logs_to_retain,omitempty"`
 
@@ -29,6 +34,15 @@ type BuildLogRetention struct {
 	Builds                 int `json:"builds,omitempty"`
 	MinimumSucceededBuilds int `json:"minimum_succeeded_builds,omitempty"`
 	Days                   int `json:"days,omitempty"`
+}
+
+// RepeatsOnNodeLoss is whether the job's builds recover from the loss of a
+// step's pod or node by themselves: a step interrupted that way is run again
+// in place. It is true unless the job says `repeat_on_node_loss: false`, in
+// which case the interrupted step ends errored with the interruption as its
+// cause and nothing is run again.
+func (config JobConfig) RepeatsOnNodeLoss() bool {
+	return config.RepeatOnNodeLoss == nil || *config.RepeatOnNodeLoss
 }
 
 func (config JobConfig) Step() Step {

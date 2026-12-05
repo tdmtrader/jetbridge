@@ -204,6 +204,9 @@ func (s *BuildStarter) tryStartNextPendingBuild(
 
 	plan, err := s.planner.Create(config.StepConfig(), job.Resources, job.ResourceTypes, buildInputs, nextPendingBuild.IsManuallyTriggered())
 	planSpan.End()
+	if err == nil && !config.RepeatsOnNodeLoss() {
+		err = plan.WithoutRepeatOnNodeLoss()
+	}
 	if err != nil {
 		logger.Error("failed-to-create-build-plan", err)
 
