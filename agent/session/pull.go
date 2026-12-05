@@ -45,7 +45,8 @@ const (
 // PullOptions describe a pulled credential handoff.
 type PullOptions struct {
 	// URL is the web's Run credential route, as the runtime names it to the
-	// worker. Its acknowledgement route is URL + "/ready".
+	// worker. Its acknowledgement route is the path element "ready" under
+	// it.
 	URL string
 	// TokenFile holds the pod's step token. It is read for every request:
 	// the kubelet rotates it.
@@ -107,7 +108,10 @@ func PullCredentialHandoff(ctx context.Context, opts PullOptions) (io.ReadCloser
 	}
 	handoffCtx, cancel := context.WithTimeout(ctx, opts.Timeout)
 	p := &credentialPull{
-		ctx: handoffCtx, cancel: cancel, opts: opts, url: target.String(),
+		ctx: handoffCtx, cancel: cancel, opts: opts,
+		// Both routes are built here, once, by net/url: a URL written with a
+		// trailing slash still names .../ready, not ...//ready.
+		pollURL: target.String(), readyURL: target.JoinPath("ready").String(),
 		client: &http.Client{
 			Transport: transport,
 			// A redirect is never followed: the token and the acknowledgement
@@ -123,8 +127,10 @@ type credentialPull struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 	opts   PullOptions
-	url    string
-	client *http.Client
+	// pollURL is where the credential is asked for and readyURL where it is
+	// acknowledged.
+	pollURL, readyURL string
+	client            *http.Client
 
 	// mu serialises Read, Acknowledge and the clearing in Close. Close
 	// cancels ctx before it takes mu, so it never waits out a request.
@@ -166,7 +172,7 @@ func (p *credentialPull) ask() error {
 	last := "it was never reached"
 	for {
 		pause := pullRetryPause
-		status, body, err := p.post(p.ctx, p.url, request)
+		status, body, err := p.post(p.ctx, p.pollURL, request)
 		switch {
 		case err != nil:
 			last = err.Error()
@@ -242,7 +248,7 @@ func (p *credentialPull) Acknowledge() error {
 	last := "it was never reached"
 	for {
 		pause := pullRetryPause
-		status, body, err := p.post(ctx, p.url+"/ready", request)
+		status, body, err := p.post(ctx, p.readyURL, request)
 		switch {
 		case err != nil:
 			last = err.Error()
