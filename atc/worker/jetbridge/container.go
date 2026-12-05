@@ -110,6 +110,10 @@ type Container struct {
 	// (step_job.go: exactTaskOnJobRuntime). Only a test sets it.
 	exactTasksOnJobRuntime bool
 
+	// excludedNodes are the nodes a repeat's pod is kept off: the nodes that
+	// took the step's earlier runs (prepareRepeat). Empty for a first run.
+	excludedNodes []string
+
 	// taskCacheIDs is the task_caches row of each of containerSpec.Caches, in
 	// order, as the worker found or made it (Worker.taskCacheIDs). Empty when
 	// the worker has no task cache factory or the step has no task cache
@@ -1051,6 +1055,9 @@ func (c *Container) buildAffinity() *corev1.Affinity {
 			selector.NodeSelectorTerms[i].MatchExpressions = append(selector.NodeSelectorTerms[i].MatchExpressions, required.requirement())
 		}
 	}
+	// A step run again after an interruption keeps off the nodes that took
+	// its earlier runs (interruption_repeat.go).
+	affinity = keepOffNodes(affinity, c.excludedNodes)
 	control := c.containerSpec.ExecutionControl
 	if control == nil || control.Node == nil {
 		return affinity
@@ -1101,6 +1108,9 @@ func (c *Container) buildPodLabels() map[string]string {
 		addLabel(buildIDLabelKey, strconv.Itoa(c.metadata.BuildID))
 	}
 	addLabel(handleLabelKey, c.handle)
+	if repeat := c.containerSpec.Repeat; repeat != nil {
+		addLabel(repeatLabelKey, strconv.Itoa(repeat.Number))
+	}
 
 	return labels
 }

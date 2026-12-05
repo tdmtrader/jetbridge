@@ -1,0 +1,180 @@
+package jetbridge_test
+
+// A step run again after an interruption, on the exec step runtime, through
+// the worker: the pause pod of the lost run is removed although its command
+// had started, a new pause pod is made that keeps off the lost node, and the
+// step's result is the new run's.
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"sync/atomic"
+	"time"
+
+	"code.cloudfoundry.org/lager/v3/lagerctx"
+	"code.cloudfoundry.org/lager/v3/lagertest"
+	"github.com/concourse/concourse/atc/db"
+	"github.com/concourse/concourse/atc/runtime"
+	"github.com/concourse/concourse/atc/worker/jetbridge"
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	apiruntime "k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
+)
+
+var _ = Describe("Running an interrupted step again on the exec runtime", func() {
+	const (
+		namespace = "test-namespace"
+		handle    = "interrupted-handle"
+	)
+
+	var (
+		ctx           context.Context
+		fakeClientset *fake.Clientset
+		executor      *fakeExecExecutor
+		worker        *jetbridge.Worker
+		podsCreated   atomic.Int32
+	)
+
+	spec := func(repeat *runtime.Repeat) runtime.ContainerSpec {
+		return runtime.ContainerSpec{
+			TeamID:    1,
+			Dir:       "/workdir",
+			ImageSpec: runtime.ImageSpec{ImageURL: "docker:///busybox"},
+			Repeat:    repeat,
+		}
+	}
+
+	run := func(repeat *runtime.Repeat) (runtime.ProcessResult, error) {
+		container, _, err := worker.FindOrCreateContainer(ctx, db.NewFixedHandleContainerOwner(handle),
+			db.ContainerMetadata{Type: db.ContainerTypeTask}, spec(repeat), &noopDelegate{})
+		if err != nil {
+			return runtime.ProcessResult{}, err
+		}
+		process, err := runtime.AttachOrRun(ctx, container,
+			runtime.ProcessSpec{ID: "task", Path: "/bin/sh", Args: []string{"-c", "make"}},
+			runtime.ProcessIO{Stdout: new(bytes.Buffer), Stderr: new(bytes.Buffer)})
+		if err != nil {
+			return runtime.ProcessResult{}, err
+		}
+		return process.Wait(ctx)
+	}
+
+	BeforeEach(func() {
+		ctx = lagerctx.NewContext(context.Background(), lagertest.NewTestLogger("repeat"))
+
+		database := useJetbridgeDB()
+		dbWorker, err := persistNamedWorker(database, "k8s-worker-1")
+		Expect(err).NotTo(HaveOccurred())
+
+		fakeClientset = fake.NewSimpleClientset()
+		podsCreated.Store(0)
+		// Each pod comes up at once, on a node of its own.
+		fakeClientset.PrependReactor("create", "pods", func(action k8stesting.Action) (bool, apiruntime.Object, error) {
+			pod, ok := action.(k8stesting.CreateActionImpl).GetObject().(*corev1.Pod)
+			if !ok {
+				return false, nil, nil
+			}
+			n := podsCreated.Add(1)
+			pod.UID = types.UID("pod-uid-" + []string{"", "first", "second", "third"}[n])
+			pod.Spec.NodeName = []string{"", "node-1", "node-2", "node-3"}[n]
+			pod.Status.Phase = corev1.PodRunning
+			return false, nil, nil
+		})
+
+		cfg := jetbridge.NewConfig(namespace, "")
+		cfg.PodStartupTimeout = 5 * time.Second
+		cfg.PodSchedulingTimeout = 5 * time.Second
+
+		executor = &fakeExecExecutor{}
+		worker = jetbridge.NewWorker(dbWorker, fakeClientset, cfg, jetbridge.WorkerDeps{Executor: executor})
+
+		// The first command is killed by its node's shutdown; every later one
+		// exits 0.
+		var commands atomic.Int32
+		executor.setExecFuncIO(func(_ io.Reader, stdout, _ io.Writer) error {
+			_, _ = io.WriteString(stdout, "building\n")
+			if commands.Add(1) > 1 {
+				return nil
+			}
+			pods := fakeClientset.CoreV1().Pods(namespace)
+			pod, err := pods.Get(ctx, handle, metav1.GetOptions{})
+			Expect(err).ToNot(HaveOccurred())
+			pod.Status.Reason = "Terminated"
+			pod.Status.Conditions = []corev1.PodCondition{{
+				Type: corev1.DisruptionTarget, Status: corev1.ConditionTrue, Reason: "TerminationByKubelet",
+			}}
+			_, err = pods.UpdateStatus(ctx, pod, metav1.UpdateOptions{})
+			Expect(err).ToNot(HaveOccurred())
+			return &jetbridge.ExecExitError{ExitCode: 143}
+		})
+	})
+
+	interruptFirstRun := func() {
+		GinkgoHelper()
+		_, err := run(nil)
+		lost, ok := runtime.InterruptionOf(err)
+		Expect(ok).To(BeTrue(), "the first run should end with an interruption, got %v", err)
+		Expect(lost).To(Equal(runtime.Interruption{
+			Reason: runtime.InterruptionNodeLost, Pod: handle, Node: "node-1", CommandStarted: true,
+		}))
+	}
+
+	It("makes a new pause pod, off the lost node, and returns the second run's result", func() {
+		interruptFirstRun()
+
+		result, err := run(&runtime.Repeat{Number: 1, LostNodes: []string{"node-1"}})
+		Expect(err).ToNot(HaveOccurred())
+		Expect(result.ExitStatus).To(Equal(0))
+
+		Expect(podsCreated.Load()).To(BeEquivalentTo(2), "the repeat is a new pod")
+		Expect(executor.callCount()).To(Equal(2), "the command is run again although it had started")
+
+		pod, err := fakeClientset.CoreV1().Pods(namespace).Get(ctx, handle, metav1.GetOptions{})
+		Expect(err).ToNot(HaveOccurred())
+		Expect(string(pod.UID)).To(Equal("pod-uid-second"), "the lost run's pod is gone and the step's pod is the new one")
+		Expect(pod.Labels).To(HaveKeyWithValue("concourse.ci/interruption-repeat", "1"))
+
+		terms := pod.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms
+		Expect(terms).ToNot(BeEmpty())
+		for _, term := range terms {
+			Expect(term.MatchFields).To(ContainElement(corev1.NodeSelectorRequirement{
+				Key: "metadata.name", Operator: corev1.NodeSelectorOpNotIn, Values: []string{"node-1"},
+			}))
+		}
+	})
+
+	It("without a repeat, finds the lost run's pod and makes no new one", func() {
+		interruptFirstRun()
+
+		// What a step run again without saying so gets: the old pod, whatever
+		// state it is in. The repeat is what removes it.
+		_, _, err := worker.FindOrCreateContainer(ctx, db.NewFixedHandleContainerOwner(handle),
+			db.ContainerMetadata{Type: db.ContainerTypeTask}, spec(nil), &noopDelegate{})
+		Expect(err).ToNot(HaveOccurred())
+		pod, err := fakeClientset.CoreV1().Pods(namespace).Get(ctx, handle, metav1.GetOptions{})
+		Expect(err).ToNot(HaveOccurred())
+		Expect(string(pod.UID)).To(Equal("pod-uid-first"))
+	})
+
+	It("refuses to repeat an exact execution, and leaves its pod", func() {
+		interruptFirstRun()
+
+		exact := spec(&runtime.Repeat{Number: 1, LostNodes: []string{"node-1"}})
+		exact.ExecutionControl = &runtime.ExecutionControl{}
+		_, _, err := worker.FindOrCreateContainer(ctx, db.NewFixedHandleContainerOwner(handle),
+			db.ContainerMetadata{Type: db.ContainerTypeTask}, exact, &noopDelegate{})
+		Expect(errors.Is(err, runtime.ErrNeverRepeated)).To(BeTrue(), "got %v", err)
+
+		pod, err := fakeClientset.CoreV1().Pods(namespace).Get(ctx, handle, metav1.GetOptions{})
+		Expect(apierrors.IsNotFound(err)).To(BeFalse())
+		Expect(string(pod.UID)).To(Equal("pod-uid-first"))
+	})
+})
