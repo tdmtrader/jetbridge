@@ -294,7 +294,7 @@ func (p *Platform) runServices(displayUserID atc.DisplayUserIdGenerator) (pipeli
 	admitter.SetOutputPlane(true)
 	admitter.SetSealedInputAuthority(authority)
 	admitter.SetCredentialHandoffConfig(runs.CredentialHandoffConfig{
-		Transport: p.node, Lifetime: 32 * time.Minute, WorkerImages: []string{Pin},
+		Transport: p.node, Lifetime: runs.MaxCredentialSessionLifetime, WorkerImages: []string{Pin},
 	})
 	admitter.SetInputUploadConfig(runs.InputUploadConfig{Source: func(context.Context) (runs.InputUploadNode, error) {
 		return runs.InputUploadNode{UID: p.node.uid, Publisher: p.node.client}, nil

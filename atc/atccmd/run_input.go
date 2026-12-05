@@ -102,7 +102,7 @@ func execCredentialTransport(source *jetbridge.OutputSource) (*jetbridge.ExecCre
 // images. With none pinned, every handoff is refused.
 func (cmd *RunCommand) credentialHandoffConfig(transport runs.CredentialTransport) runs.CredentialHandoffConfig {
 	return runs.CredentialHandoffConfig{
-		Transport: transport, Lifetime: 32 * time.Minute,
+		Transport: transport, Lifetime: runs.MaxCredentialSessionLifetime,
 		WorkerImages: append([]string(nil), cmd.RunCredentialWorkerImages...),
 	}
 }
