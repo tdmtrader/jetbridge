@@ -100,20 +100,22 @@ func execCredentialTransport(source *jetbridge.OutputSource) (*jetbridge.ExecCre
 }
 
 // credentialTransport delivers a Run's credential by the transport its
-// producer's pod has. The exec side is always there: a pause pod started
-// under the exec step runtime outlives a switch to job, and its start still
-// names it. The pull side exists only under the job step runtime, which is
-// also when the web serves the routes a step Job's pod pulls from; without
-// it a step Job's start is refused by name.
+// producer's pod has, and a web has exactly one of the two. The exec side
+// exists where the source holds this web's exec transport, which is under the
+// exec step runtime. The pull side exists under the job step runtime, which
+// is also when the web serves the routes a step Job's pod pulls from. A start
+// that needs the side this web lacks (a pod the other step runtime started)
+// is refused by name.
 func (cmd *RunCommand) credentialTransport(logger lager.Logger, source *jetbridge.OutputSource) (jetbridge.CredentialTransport, error) {
-	exec, err := execCredentialTransport(source)
-	if err != nil {
-		return jetbridge.CredentialTransport{}, err
+	transport := jetbridge.CredentialTransport{Logger: logger.Session("run-credential-delivery")}
+	var err error
+	if source.HasExecTransport() {
+		if transport.Exec, err = execCredentialTransport(source); err != nil {
+			return jetbridge.CredentialTransport{}, err
+		}
 	}
-	transport := jetbridge.CredentialTransport{Logger: logger.Session("run-credential-delivery"), Exec: exec}
 	if cmd.Kubernetes.StepRuntime == jetbridge.StepRuntimeJob {
-		transport.Pull, err = jetbridge.NewPullCredentialTransport(source, cmd.runCredentials())
-		if err != nil {
+		if transport.Pull, err = jetbridge.NewPullCredentialTransport(source, cmd.runCredentials()); err != nil {
 			return jetbridge.CredentialTransport{}, err
 		}
 	}

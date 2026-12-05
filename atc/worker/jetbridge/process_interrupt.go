@@ -83,10 +83,11 @@ func (s *OutputSource) InterruptExecution(ctx context.Context, node string, star
 	return fmt.Errorf("%w: original supervisor Pod is absent", output.ErrUnresolved)
 }
 
+// requestSupervisorStop writes the stop marker into the original pause pod.
+// Both callers hold an exec transport: an execProcess is made only with one,
+// and the output source turns away a start it cannot reach before it gets
+// here (requireExecTransport).
 func requestSupervisorStop(ctx context.Context, client kubernetes.Interface, executor PodExecutor, namespace, podName, nodeName, state string, start executioncontrol.Acknowledgement) error {
-	if executor == nil {
-		return output.ErrIncomplete
-	}
 	if err := checkSupervisorPod(ctx, client, namespace, podName, nodeName, start); err != nil {
 		return err
 	}
@@ -104,9 +105,6 @@ func requestSupervisorStop(ctx context.Context, client kubernetes.Interface, exe
 // the two always sees the other. The session outside that group journals the
 // exit; this writes one only for a start no delivery has claimed.
 func requestResourceStop(ctx context.Context, client kubernetes.Interface, executor PodExecutor, namespace, podName, nodeName, state string, start executioncontrol.Acknowledgement) error {
-	if executor == nil {
-		return output.ErrIncomplete
-	}
 	if err := checkSupervisorPod(ctx, client, namespace, podName, nodeName, start); err != nil {
 		return err
 	}

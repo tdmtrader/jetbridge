@@ -18,12 +18,12 @@ import (
 // CredentialTransport delivers a Run's credential by the transport the
 // retained start's step runtime has. A step Job's pod has no exec and pulls
 // the credential (PullCredentialTransport); a pause pod is handed it by exec
-// (ExecCredentialTransport). The start says which pod it is, so one web
-// serves Runs started under either runtime.
+// (ExecCredentialTransport). A web has the one side its step runtime uses:
+// Exec under exec, Pull under job. The start says which pod it is.
 //
-// A side this web does not have is refused by name rather than tried the
-// other way: a pause pod's command is not asking, and a step Job's pod runs
-// no helper.
+// A start the other step runtime made needs the side this web does not have,
+// and is refused by name rather than tried the other way: a pause pod's
+// command is not asking, and a step Job's pod runs no helper.
 type CredentialTransport struct {
 	// Logger records why a delivery failed. Its caller answers the owner
 	// with one fixed error, so this line is where the reason is. It never
@@ -73,7 +73,7 @@ func (t CredentialTransport) side(start executioncontrol.Acknowledgement) (crede
 		return t.Pull, "pull", nil
 	}
 	if t.Exec == nil {
-		return nil, "exec", errors.New("the Run's producer is a pause pod, which is handed its credential by exec, and this web has no exec credential transport")
+		return nil, "exec", errors.New("the Run's producer is a pause pod, which is handed its credential by exec, and this web holds no exec transport: it does not run the exec step runtime")
 	}
 	return t.Exec, "exec", nil
 }

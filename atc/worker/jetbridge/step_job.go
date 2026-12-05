@@ -103,7 +103,8 @@ func (c *Container) exactExecution() bool {
 // jobRuntime reports whether this container runs its step as a Job: every
 // step the web starts under the job step runtime does, an ordinary step and a
 // Run-owned exact execution of any kind alike. A looked-up container is the
-// exception: it is a pod someone else started, reached for fly intercept.
+// exception: it is a pod someone else started, which this web runs nothing in
+// and under job refuses to intercept (Container.InterceptRefusal).
 func (c *Container) jobRuntime() bool {
 	return c.config.StepRuntime == StepRuntimeJob && !c.lookedUp
 }

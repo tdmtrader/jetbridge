@@ -480,8 +480,10 @@ func (c *Container) Run(ctx context.Context, spec runtime.ProcessSpec, io runtim
 	}
 
 	// Fallback direct mode: only used when no executor is configured
-	// (e.g. tests that don't set up SPDY). Bakes command into Pod spec. A
-	// looked-up container never gets here: InterceptRefusal turned it away.
+	// (e.g. tests that don't set up SPDY). Bakes command into Pod spec. No
+	// production web gets here: one on the exec step runtime always holds an
+	// exec transport, and one on job, which holds none, returned above -- its
+	// own step as a step Job, a looked-up container at InterceptRefusal.
 	if err = c.earlierRunLeft(ctx, ""); err != nil {
 		return nil, err
 	}
@@ -540,6 +542,16 @@ func (c *Container) attach(ctx context.Context, processID string, io runtime.Pro
 		process, err := c.attachJob(ctx, processID)
 		spanErr = err
 		return process, err
+	}
+
+	// What is left is a pause pod's process. A looked-up container's is an
+	// intercept's, and a web that takes no intercept attaches to none: it
+	// would otherwise watch the pod as if it ran the command itself.
+	if c.lookedUp {
+		if err := c.InterceptRefusal(); err != nil {
+			spanErr = err
+			return nil, err
+		}
 	}
 
 	// Check whether the Pod actually exists in K8s. If it does not, return

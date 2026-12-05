@@ -74,8 +74,9 @@ func (cmd *RunCommand) jetbridgeComponents(logger lager.Logger, dbConn db.DbConn
 		// re-executing the step.
 		k8sReaper.SetBuildLookup(dbBuildFactory)
 		// A finished Run task's pause container is ended by the Wait that
-		// recorded its outcome; when that web died first, by the reaper.
-		k8sReaper.SetExecutor(jetbridge.NewSPDYExecutor(k8sClientset, rt.restConfig))
+		// recorded its outcome; when that web died first, by the reaper. A
+		// web on the job step runtime has no exec transport and ends none.
+		k8sReaper.SetExecutor(rt.execTransport)
 		components = append(components, RunnableComponent{
 			Component: atc.Component{
 				Name: atc.ComponentK8sWorkerReaper,
@@ -104,6 +105,23 @@ type jetbridgeRuntime struct {
 	config     jetbridge.Config
 	clientset  kubernetes.Interface
 	restConfig *rest.Config
+	// execTransport is this web's exec transport, or nil: a web on the job
+	// step runtime holds none (newExecTransport). Everything that execs into
+	// a pod is handed this value and nothing constructs one of its own.
+	execTransport jetbridge.PodExecutor
+}
+
+// newExecTransport is the one place that decides whether this web can exec
+// into a pod. The exec step runtime runs every step through it. The job step
+// runtime runs none: its steps are step Jobs, an intercept is refused, a Run's
+// credential is pulled, and what an exec runtime left behind before a switch
+// is left to a web on exec (deploy/chart/MIGRATING.md). So under job no
+// transport exists, and the web's Role needs no pods/exec.
+func newExecTransport(cfg jetbridge.Config, clientset kubernetes.Interface, restConfig *rest.Config) jetbridge.PodExecutor {
+	if cfg.StepRuntime == jetbridge.StepRuntimeJob {
+		return nil
+	}
+	return jetbridge.NewSPDYExecutor(clientset, restConfig)
 }
 
 // jetbridgeConfig returns the runtime configuration every JetBridge consumer
@@ -153,7 +171,8 @@ func (cmd *RunCommand) assembleJetbridgeRuntime() (jetbridgeRuntime, error) {
 		}
 		cfg.LauncherImage = image
 	}
-	return jetbridgeRuntime{config: cfg, clientset: clientset, restConfig: restConfig}, nil
+	return jetbridgeRuntime{config: cfg, clientset: clientset, restConfig: restConfig,
+		execTransport: newExecTransport(cfg, clientset, restConfig)}, nil
 }
 
 // assembleJetbridgeConfig maps the flags onto a jetbridge.Config and runs the
@@ -362,11 +381,11 @@ func (cmd *RunCommand) workerFactory(logger lager.Logger, dbConn db.DbConn, lock
 		if err != nil {
 			return worker.DefaultFactory{}, worker.DB{}, err
 		}
-		k8sCfg, k8sClientset, k8sRestConfig := rt.config, rt.clientset, rt.restConfig
+		k8sCfg, k8sClientset := rt.config, rt.clientset
 
 		factory.K8sClientset = k8sClientset
 		factory.K8sConfig = &k8sCfg
-		factory.K8sExecutor = jetbridge.NewSPDYExecutor(k8sClientset, k8sRestConfig)
+		factory.K8sExecutor = rt.execTransport
 		factory.K8sArtifactLocator = cmd.artifactLocator()
 		factory.K8sStepPodBuilds = stepPodBuilds
 		factory.K8sStepPodPipelines = jetbridge.NewStepPodPipelines(dbConn, lockFactory)
@@ -378,7 +397,7 @@ func (cmd *RunCommand) workerFactory(logger lager.Logger, dbConn db.DbConn, lock
 				jetbridge.NewNodeIPResolver(k8sClientset),
 				cmd.hangarSigner)
 			source := jetbridge.NewOutputSource(k8sClientset, k8sCfg, cmd.hangarSigner)
-			source.SetExecutor(factory.K8sExecutor)
+			source.SetExecutor(rt.execTransport)
 			source.SetLogger(logger.Session("output-source"))
 			cmd.runCancellationSource = source
 			if err := cmd.configureOutputReads(dbConn, source); err != nil {

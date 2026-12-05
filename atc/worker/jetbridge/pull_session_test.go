@@ -223,7 +223,12 @@ var _ = Describe("a Run credential pulled by its producer", func() {
 		logger = lagertest.NewTestLogger("pull")
 		routes = &RunCredentialHandler{Logger: logger, Clientset: clientset, Namespace: "test-ns", Credentials: store,
 			pollHold: 10 * time.Millisecond, verdictWait: 50 * time.Millisecond}
-		pull, err = NewPullCredentialTransport(harnessOutputSource(harness, clientset), store)
+		// The pull needs no exec transport, and every spec here runs as a web
+		// on the job step runtime does, with none: anything that reached for
+		// one would be a nil dereference.
+		source := harnessOutputSource(harness, clientset)
+		Expect(source.HasExecTransport()).To(BeFalse(), "the source has an exec transport; the specs would not show the pull needs none")
+		pull, err = NewPullCredentialTransport(source, store)
 		Expect(err).ToNot(HaveOccurred())
 		pull.pollGrace = 300 * time.Millisecond
 		pull.acknowledgementWait = 5 * time.Second
@@ -358,10 +363,10 @@ var _ = Describe("a Run credential pulled by its producer", func() {
 		done := produce(runID, nil)
 
 		By("a web with no exec transport refusing it by name")
-		Expect(deliver(start)).To(MatchError(ContainSubstring("handed its credential by exec, and this web has no exec credential transport")))
+		Expect(deliver(start)).To(MatchError(ContainSubstring("handed its credential by exec, and this web holds no exec transport")))
 		Consistently(done, 100*time.Millisecond).ShouldNot(Receive())
 
-		Expect(preflight(start)).To(MatchError(ContainSubstring("handed its credential by exec, and this web has no exec credential transport")))
+		Expect(preflight(start)).To(MatchError(ContainSubstring("handed its credential by exec, and this web holds no exec transport")))
 
 		By("the pull transport refusing it itself")
 		err := pull.DeliverCredential(ctx, "node-1", start, runID, lifetime, bytes.Clone(canaryCredential))
