@@ -32,21 +32,49 @@ import (
 // Job whose pod runs the command from its own spec under the launcher
 // copied from the deployed jetbridge image, and nothing is exec'd.
 
+// liveStepChannel is a web's step channel as this process serves one to the
+// step pods it creates: where they fetch their step envelope. The zero value
+// is a web that serves none, for steps whose command needs no envelope.
+type liveStepChannel struct {
+	envelopeURL string
+}
+
+// serveLiveStepChannel serves envelopes to step pods from this process, at
+// ip, for as long as the test runs.
+func serveLiveStepChannel(t *testing.T, clientset kubernetes.Interface, namespace, ip string, envelopes *jetbridge.StepEnvelopes) liveStepChannel {
+	t.Helper()
+	listener, err := net.Listen("tcp", net.JoinHostPort(ip, "0"))
+	if err != nil {
+		t.Fatalf("listening for envelope requests: %v", err)
+	}
+	server := &http.Server{Handler: &jetbridge.StepEnvelopeHandler{
+		Logger: lagertest.NewTestLogger("envelope"), Clientset: clientset, Namespace: namespace, Envelopes: envelopes,
+	}}
+	go func() { _ = server.Serve(listener) }()
+	t.Cleanup(func() { _ = server.Close() })
+	return liveStepChannel{envelopeURL: "http://" + listener.Addr().String() + jetbridge.StepEnvelopePath}
+}
+
+// configure sends the step Jobs a runtime builds to this step channel.
+func (c liveStepChannel) configure(cfg *jetbridge.Config) {
+	cfg.StepEnvelopeURL = c.envelopeURL
+}
+
 // jobRuntimeWorker is a live worker on the job step runtime. The launcher
-// image is the deployed web's own; the envelope URL is this process's, when
+// image is the deployed web's own; the step channel is this process's, when
 // one is served.
-func jobRuntimeWorker(t *testing.T, envelopes *jetbridge.StepEnvelopes, envelopeURL string) (*jetbridge.Worker, kubernetes.Interface, *jetbridge.Config) {
+func jobRuntimeWorker(t *testing.T, envelopes *jetbridge.StepEnvelopes, stepChannel liveStepChannel) (*jetbridge.Worker, kubernetes.Interface, *jetbridge.Config) {
 	t.Helper()
 	clientset, cfg := kubeClient(t)
 	worker, _, _, _ := newLiveWorker(t, nil, nil, func(cfg *jetbridge.Config, deps *jetbridge.WorkerDeps) {
 		cfg.StepRuntime = jetbridge.StepRuntimeJob
 		cfg.LauncherImage = deployed.webContainer.Image
-		cfg.StepEnvelopeURL = envelopeURL
+		stepChannel.configure(cfg)
 		deps.StepEnvelopes = envelopes
 	})
 	cfg.StepRuntime = jetbridge.StepRuntimeJob
 	cfg.LauncherImage = deployed.webContainer.Image
-	cfg.StepEnvelopeURL = envelopeURL
+	stepChannel.configure(cfg)
 	return worker, clientset, cfg
 }
 
@@ -58,7 +86,7 @@ func cleanupStepJob(t *testing.T, clientset kubernetes.Interface, namespace, nam
 
 func TestLiveJobRuntimeTask(t *testing.T) {
 	handle := "live-job-task-" + time.Now().Format("150405")
-	worker, clientset, cfg := jobRuntimeWorker(t, nil, "")
+	worker, clientset, cfg := jobRuntimeWorker(t, nil, liveStepChannel{})
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 
@@ -131,19 +159,10 @@ func TestLiveJobRuntimeResourceCommand(t *testing.T) {
 	ip := ownPodIP(t)
 	envelopes := jetbridge.NewStepEnvelopes()
 	clientset, _ := kubeClient(t)
-	listener, err := net.Listen("tcp", net.JoinHostPort(ip, "0"))
-	if err != nil {
-		t.Fatalf("listening for envelope requests: %v", err)
-	}
-	server := &http.Server{Handler: &jetbridge.StepEnvelopeHandler{
-		Logger: lagertest.NewTestLogger("envelope"), Clientset: clientset, Namespace: liveTestNamespace(), Envelopes: envelopes,
-	}}
-	go func() { _ = server.Serve(listener) }()
-	t.Cleanup(func() { _ = server.Close() })
-	envelopeURL := "http://" + listener.Addr().String() + jetbridge.StepEnvelopePath
+	stepChannel := serveLiveStepChannel(t, clientset, liveTestNamespace(), ip, envelopes)
 
 	handle := "live-job-check-" + time.Now().Format("150405")
-	worker, clientset, cfg := jobRuntimeWorker(t, envelopes, envelopeURL)
+	worker, clientset, cfg := jobRuntimeWorker(t, envelopes, stepChannel)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 	metadata := db.ContainerMetadata{Type: db.ContainerTypeCheck, StepName: "job-check"}
@@ -285,16 +304,7 @@ func TestLiveJobRuntimeExactTask(t *testing.T) {
 	}
 	t.Cleanup(controls.Stop)
 
-	listener, err := net.Listen("tcp", net.JoinHostPort(ip, "0"))
-	if err != nil {
-		t.Fatalf("listening for envelope requests: %v", err)
-	}
-	server := &http.Server{Handler: &jetbridge.StepEnvelopeHandler{
-		Logger: lagertest.NewTestLogger("envelope"), Clientset: clientset, Namespace: liveTestNamespace(), Envelopes: envelopes,
-	}}
-	go func() { _ = server.Serve(listener) }()
-	t.Cleanup(func() { _ = server.Close() })
-	envelopeURL := "http://" + listener.Addr().String() + jetbridge.StepEnvelopePath
+	stepChannel := serveLiveStepChannel(t, clientset, liveTestNamespace(), ip, envelopes)
 
 	identity := executioncontrol.Identity{
 		ExecutionID: executioncontrol.ExecutionID(fmt.Sprintf("%08x-cccc-4ccc-8ccc-%012x", os.Getpid(), time.Now().UnixNano()&0xffffffffffff)),
@@ -310,7 +320,7 @@ func TestLiveJobRuntimeExactTask(t *testing.T) {
 	worker, _, _, _ := newLiveWorker(t, nil, nil, func(cfg *jetbridge.Config, deps *jetbridge.WorkerDeps) {
 		cfg.StepRuntime = jetbridge.StepRuntimeJob
 		cfg.LauncherImage = deployed.webContainer.Image
-		cfg.StepEnvelopeURL = envelopeURL
+		stepChannel.configure(cfg)
 		deps.StepEnvelopes = envelopes
 		deps.OutputControls = controls
 		deps.ExecutionPreparer = preparer
@@ -404,16 +414,7 @@ func TestLiveJobRuntimeExactTaskStop(t *testing.T) {
 		t.Fatalf("starting the node ledgers: %v", err)
 	}
 	t.Cleanup(controls.Stop)
-	listener, err := net.Listen("tcp", net.JoinHostPort(ip, "0"))
-	if err != nil {
-		t.Fatalf("listening for envelope requests: %v", err)
-	}
-	server := &http.Server{Handler: &jetbridge.StepEnvelopeHandler{
-		Logger: lagertest.NewTestLogger("envelope"), Clientset: clientset, Namespace: liveTestNamespace(), Envelopes: envelopes,
-	}}
-	go func() { _ = server.Serve(listener) }()
-	t.Cleanup(func() { _ = server.Close() })
-	envelopeURL := "http://" + listener.Addr().String() + jetbridge.StepEnvelopePath
+	stepChannel := serveLiveStepChannel(t, clientset, liveTestNamespace(), ip, envelopes)
 
 	identity := executioncontrol.Identity{
 		ExecutionID: executioncontrol.ExecutionID(fmt.Sprintf("%08x-dddd-4ddd-8ddd-%012x", os.Getpid(), time.Now().UnixNano()&0xffffffffffff)),
@@ -426,7 +427,7 @@ func TestLiveJobRuntimeExactTaskStop(t *testing.T) {
 	worker, _, _, _ := newLiveWorker(t, nil, nil, func(cfg *jetbridge.Config, deps *jetbridge.WorkerDeps) {
 		cfg.StepRuntime = jetbridge.StepRuntimeJob
 		cfg.LauncherImage = deployed.webContainer.Image
-		cfg.StepEnvelopeURL = envelopeURL
+		stepChannel.configure(cfg)
 		deps.StepEnvelopes = envelopes
 		deps.OutputControls = controls
 		deps.ExecutionPreparer = preparer
@@ -565,20 +566,11 @@ func newLiveExactJobFixture(t *testing.T, ctx context.Context, marker string) *l
 func (f *liveExactJobFixture) web(t *testing.T, preparer *exactExecutionPreparer) *jetbridge.Worker {
 	t.Helper()
 	envelopes := jetbridge.NewStepEnvelopes()
-	listener, err := net.Listen("tcp", net.JoinHostPort(f.ip, "0"))
-	if err != nil {
-		t.Fatalf("listening for envelope requests: %v", err)
-	}
-	envelopeURL := "http://" + listener.Addr().String() + jetbridge.StepEnvelopePath
-	server := &http.Server{Handler: &jetbridge.StepEnvelopeHandler{
-		Logger: lagertest.NewTestLogger("envelope"), Clientset: f.clientset, Namespace: f.namespace, Envelopes: envelopes,
-	}}
-	go func() { _ = server.Serve(listener) }()
-	t.Cleanup(func() { _ = server.Close() })
+	stepChannel := serveLiveStepChannel(t, f.clientset, f.namespace, f.ip, envelopes)
 	worker, _, _, _ := newLiveWorker(t, nil, nil, func(cfg *jetbridge.Config, deps *jetbridge.WorkerDeps) {
 		cfg.StepRuntime = jetbridge.StepRuntimeJob
 		cfg.LauncherImage = deployed.webContainer.Image
-		cfg.StepEnvelopeURL = envelopeURL
+		stepChannel.configure(cfg)
 		deps.StepEnvelopes = envelopes
 		deps.OutputControls = f.controls
 		deps.ExecutionPreparer = preparer
