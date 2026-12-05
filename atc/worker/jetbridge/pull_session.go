@@ -8,6 +8,8 @@ import (
 
 	"github.com/concourse/concourse/hangar/executioncontrol"
 	"github.com/concourse/concourse/hangar/output"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 const (
@@ -71,18 +73,7 @@ func (t *PullCredentialTransport) DeliverCredential(ctx context.Context, node st
 		return fmt.Errorf("%w: a Run credential is pulled only by a step Job's pod, and this start names none", output.ErrInvalidIdentity)
 	}
 	s := t.source
-	_, classified, err := s.executingJobStart(ctx, node, start)
-	if err != nil {
-		return err
-	}
-	if classified.Classification != executioncontrol.ClassificationExecuting {
-		return fmt.Errorf("%w: session execution is not running", output.ErrConflict)
-	}
-	pod, err := s.startedJobPod(ctx, node, start, job)
-	if err != nil {
-		return err
-	}
-	containerID, err := liveSessionContainer(pod)
+	pod, containerID, err := t.liveSession(ctx, node, start, job)
 	if err != nil {
 		return err
 	}
@@ -97,13 +88,14 @@ func (t *PullCredentialTransport) DeliverCredential(ctx context.Context, node st
 	case err != nil:
 		return err
 	}
-	// The wait may have been most of the grace: judge the pod as it is now.
-	if pod, err = s.startedJobPod(ctx, node, start, job); err != nil {
+	// The wait may have been most of the grace, and an execution can finish,
+	// be stopped or lose its pod in less: judge the ledger and the pod again,
+	// as they are now, before anything is patched or offered.
+	pod, current, err := t.liveSession(ctx, node, start, job)
+	if err != nil {
 		return err
 	}
-	if current, err := liveSessionContainer(pod); err != nil {
-		return err
-	} else if current != containerID {
+	if current != containerID {
 		return fmt.Errorf("%w: session container changed", output.ErrConflict)
 	}
 
@@ -136,6 +128,29 @@ func (t *PullCredentialTransport) DeliverCredential(ctx context.Context, node st
 	// the same one that ran before the offer, against the pod as it is now.
 	// Its verdict is also what the pod's acknowledgement is answered.
 	return offer.settle(s.checkBoundSession(session, pod.Name, node, start, containerID, seconds, deadline))
+}
+
+// liveSession reads the delivery's target and writes nothing: the node's
+// ledger holds the execution as executing under this very start, and the
+// start's pod is on that node, owned by the step Job the start names, with
+// its first main running. It returns the pod and that container's ID.
+func (t *PullCredentialTransport) liveSession(ctx context.Context, node string, start executioncontrol.Acknowledgement, job types.UID) (*corev1.Pod, string, error) {
+	_, classified, err := t.source.executingJobStart(ctx, node, start)
+	if err != nil {
+		return nil, "", err
+	}
+	if classified.Classification != executioncontrol.ClassificationExecuting {
+		return nil, "", fmt.Errorf("%w: session execution is not running", output.ErrConflict)
+	}
+	pod, err := t.source.startedJobPod(ctx, node, start, job)
+	if err != nil {
+		return nil, "", err
+	}
+	containerID, err := liveSessionContainer(pod)
+	if err != nil {
+		return nil, "", err
+	}
+	return pod, containerID, nil
 }
 
 func durationOr(set, otherwise time.Duration) time.Duration {
