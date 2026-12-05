@@ -167,8 +167,14 @@ var sessionDeadlineRetryPause = 100 * time.Millisecond
 // pod that has just started its command is written to by its kubelet. A
 // refused patch is therefore tried again a bounded number of times, each on a
 // fresh read that must be the same pod, still live: the caller has already
-// spent a one-use claim, and one status write must not cost it. The API
-// server answers a failed test, like a refused change, with 422.
+// spent a one-use claim, and one status write must not cost it.
+//
+// The API server answers a failed test with 422, which is also how it
+// answers a patch it refuses on its merits: an admission policy, or a
+// deadline it will not accept. The two cannot be told apart from the status,
+// so a genuine refusal is retried as well, to the same bound, each time on a
+// fresh read, and then fails with ErrConflict carrying the server's reason.
+// That costs a doomed delivery about a second of waiting.
 func (s *OutputSource) installSessionDeadline(ctx context.Context, pod *corev1.Pod, lifetime time.Duration) (*corev1.Pod, int64, time.Time, error) {
 	for attempt := 1; ; attempt++ {
 		seconds, deadline, err := sessionDeadline(pod, lifetime)
