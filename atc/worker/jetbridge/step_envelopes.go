@@ -4,17 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net/http"
-	"strings"
 	"sync"
 	"time"
 
 	"code.cloudfoundry.org/lager/v3"
-	authenticationv1 "k8s.io/api/authentication/v1"
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 )
 
@@ -138,26 +133,21 @@ type stepEnvelopeResponse struct {
 // chart's --kubernetes-step-envelope-url names it on the web's Service.
 const StepEnvelopePath = "/runtime/v1/step-envelope"
 
-const (
-	podNameExtraKey = "authentication.kubernetes.io/pod-name"
-	podUIDExtraKey  = "authentication.kubernetes.io/pod-uid"
-)
-
 func (h *StepEnvelopeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "private, no-store")
 	if r.Method != http.MethodPost {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
-	token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-	if !ok || strings.TrimSpace(token) == "" {
+	token, ok := stepPodToken(r)
+	if !ok {
 		w.WriteHeader(http.StatusUnauthorized)
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
 
-	pod, err := h.reviewToken(ctx, strings.TrimSpace(token))
+	pod, err := stepPodAuthenticator{clientset: h.Clientset, namespace: h.Namespace}.review(ctx, token)
 	if errors.Is(err, errTokenReviewUnavailable) {
 		// The API did not answer; nothing was refused. The launcher
 		// retries a 5xx and gives up on anything else.
@@ -195,58 +185,4 @@ func (h *StepEnvelopeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(stepEnvelopeResponse{Stdin: envelope.Stdin})
-}
-
-// errTokenReviewUnavailable is a token that could not be verified because the
-// API failed, not because it was refused.
-var errTokenReviewUnavailable = errors.New("the step token could not be verified")
-
-// reviewToken verifies the launcher's token and returns the pod it is bound
-// to, read from the API so its labels and owner are the cluster's word.
-func (h *StepEnvelopeHandler) reviewToken(ctx context.Context, token string) (*corev1.Pod, error) {
-	review, err := h.Clientset.AuthenticationV1().TokenReviews().Create(ctx, &authenticationv1.TokenReview{
-		Spec: authenticationv1.TokenReviewSpec{Token: token, Audiences: []string{StepTokenAudience}},
-	}, metav1.CreateOptions{})
-	if err != nil {
-		return nil, fmt.Errorf("%w: token review: %v", errTokenReviewUnavailable, err)
-	}
-	if !review.Status.Authenticated {
-		return nil, fmt.Errorf("token not authenticated: %s", review.Status.Error)
-	}
-	audienceOK := false
-	for _, audience := range review.Status.Audiences {
-		if audience == StepTokenAudience {
-			audienceOK = true
-		}
-	}
-	if !audienceOK {
-		return nil, errors.New("token audience is not the step audience")
-	}
-	podName := firstExtra(review.Status.User.Extra, podNameExtraKey)
-	podUID := firstExtra(review.Status.User.Extra, podUIDExtraKey)
-	if podName == "" || podUID == "" {
-		return nil, errors.New("token is not bound to a pod")
-	}
-	pod, err := h.Clientset.CoreV1().Pods(h.Namespace).Get(ctx, podName, metav1.GetOptions{})
-	if apierrors.IsNotFound(err) {
-		return nil, fmt.Errorf("the token's pod is gone: %w", err)
-	}
-	if err != nil {
-		return nil, fmt.Errorf("%w: reading the token's pod: %v", errTokenReviewUnavailable, err)
-	}
-	if string(pod.UID) != podUID {
-		return nil, errors.New("the token's pod UID does not match the pod")
-	}
-	if pod.DeletionTimestamp != nil {
-		return nil, errors.New("the token's pod is terminating")
-	}
-	return pod, nil
-}
-
-func firstExtra(extra map[string]authenticationv1.ExtraValue, key string) string {
-	values := extra[key]
-	if len(values) == 0 {
-		return ""
-	}
-	return values[0]
 }
