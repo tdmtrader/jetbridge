@@ -46,4 +46,28 @@ var _ = Describe("OTel Step Interruption", func() {
 		}
 		Expect(found).To(BeTrue())
 	})
+
+	It("counts a build rerun automatically after an interruption, by reason", func() {
+		metric.RecordBuildInterruptionRerun(context.Background(), "node_lost")
+
+		var rm metricdata.ResourceMetrics
+		Expect(reader.Collect(context.Background(), &rm)).To(Succeed())
+
+		found := false
+		for _, sm := range rm.ScopeMetrics {
+			for _, m := range sm.Metrics {
+				if m.Name != "concourse.builds.interruption_reruns" {
+					continue
+				}
+				found = true
+				sum, ok := m.Data.(metricdata.Sum[float64])
+				Expect(ok).To(BeTrue())
+				Expect(sum.DataPoints).To(HaveLen(1))
+				Expect(sum.DataPoints[0].Value).To(BeNumerically("==", 1))
+				reason, _ := sum.DataPoints[0].Attributes.Value("interruption.reason")
+				Expect(reason.AsString()).To(Equal("node_lost"))
+			}
+		}
+		Expect(found).To(BeTrue())
+	})
 })
