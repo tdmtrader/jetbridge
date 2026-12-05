@@ -34,6 +34,16 @@ whole request (90s; the step routes hold their own connections to a minute),
 on an idle connection (30s) and on the size of the headers. It drains with
 the web's other servers. Under `exec` nothing listens there.
 
+**The step routes are served nowhere else.** A web on `job` refuses to start
+with a step envelope URL that is not https, and no step Job is built for one
+or without a trust anchor. The web's own ports answer 404 for `/runtime/`,
+saying where the routes are; left alone, those paths would fall to the web
+UI, which answers any path it does not know with its page. Each route also
+refuses a request that did not arrive over TLS (400, `step channel requires
+TLS`) before it reads a token: the listener speaks nothing else, so that
+answers only a wiring fault. With the chart's NetworkPolicy on, the rules
+for step pods name the step channel's port and not 8080.
+
 **The CA is derived from the session signing key.** Every web replica
 already mounts one RSA key, the session signing key, and nothing but the web
 holds it. From it the web derives, in process:
@@ -96,8 +106,8 @@ a URL that is not https, and speaks TLS 1.3 only.
 **The session signing key must be given.** `concourse web` generates a
 session signing key when it is given none. Such a key is one process's own,
 and an anchor derived from it would be accepted by no other replica's steps
-and by none after a restart. A web on `job` with an https step envelope URL
-and a generated key refuses to start, saying so. The chart has always
+and by none after a restart. A web on `job` with a generated key refuses to
+start, saying so. The chart has always
 required the key (`secrets.signingKeySecret`).
 
 ## Where the tree is
@@ -105,22 +115,25 @@ required the key (`secrets.signingKeySecret`).
 The decision lands in three steps, because the chart tracks core while the
 running image lags it by one pipeline run:
 
-1. *Done.* The web serves the listener under `job`, whatever the scheme of
-   its step envelope URL, and logs `step-channel-listening` with the address,
-   the host and the anchor's SHA-256. With an https URL it stamps the anchor
-   and the pods verify. With an http URL no anchor is stamped, and the three
-   routes are still served on the web's plain port as well. The chart
-   renders the listener's Service (`<fullname>-web-step`, always ClusterIP),
-   its container port, and 8444 beside 8080 in the NetworkPolicy rules that
-   let step pods to the web.
-2. *Done.* The chart sends step pods to
+1. *Done.* The web served the listener under `job`, whatever the scheme of
+   its step envelope URL, and logged `step-channel-listening` with the
+   address, the host and the anchor's SHA-256. With an https URL it stamped
+   the anchor and the pods verified. With an http URL no anchor was stamped,
+   and the three routes were served on the web's plain port as well. The
+   chart rendered the listener's Service (`<fullname>-web-step`, always
+   ClusterIP), its container port, and 8444 beside 8080 in the NetworkPolicy
+   rules that let step pods to the web.
+2. *Done.* The chart sent step pods to
    `https://<fullname>-web-step.<namespace>.svc:8444`, so every step Job a
-   chart deployment's web builds carries the anchor and its pod verifies the
-   web. The plain port still serves the routes, for step pods created before
-   and for a web started by hand with an http URL, which is still accepted.
-3. *Not yet.* A web on `job` refuses a plain-HTTP step envelope URL at
-   startup, the routes leave the plain port, and step pods are no longer let
-   through to 8080.
+   chart deployment's web built carried the anchor and its pod verified the
+   web. The plain port still served the routes, for step pods created before
+   and for a web started by hand with an http URL.
+3. *Done; this is the tree.* A web on `job` refuses a plain-HTTP step
+   envelope URL at startup, the routes are on the step channel alone, and
+   the chart's NetworkPolicy rules for step pods no longer name 8080.
+
+`deploy/chart/MIGRATING.md` ("The step channel over TLS") has the checks an
+operator makes between the steps.
 
 ## What remains
 
@@ -162,6 +175,13 @@ runtime accepts Ed25519 certificate signatures in the configuration a
 deployment would use has not been checked. The fallback is the same
 derivation onto ECDSA P-256 with a deterministic (RFC 6979) signature for
 the anchor; it is not built.
+
+**NetworkPolicy keeps step pods from 8080 only in part.** The chart's rules
+for step pods no longer name it, which returns them to what they are under
+`exec`. The web's own policy still admits every caller to 8080 when
+`networkPolicy.ingressFrom` is unset, and the task egress policy renders
+only with `networkPolicy.taskEgressTo` and only in the release namespace.
+Nothing of the step channel is served on 8080, whoever reaches it.
 
 **Nothing here has run on a cluster.** The derivation, the listener, the
 launcher and the worker's client are covered by unit tests over real TLS

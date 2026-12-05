@@ -1,7 +1,7 @@
 ---
 status: accepted
 date: 2026-12-04
-amended-by: ADR-0019 (the step channel is the web's own TLS listener; closes the plain-HTTP limit under "What this gives up" for a web whose step envelope URL is https)
+amended-by: ADR-0019 (the step channel is the web's own TLS listener; closes the plain-HTTP limit under "What this gives up")
 ---
 
 # Under the job step runtime a Run's credential is pulled by its producer
@@ -71,14 +71,13 @@ seconds.
 
 > **Amended 2026-12-05 by
 > [ADR-0019](0019-the-step-channel-is-the-webs-own-tls-listener.md).** The
-> follow-up this section ends on is built: a web whose step envelope URL is
-> https serves these routes on a TLS listener of its own and
+> follow-up this section ends on is built: a web on the `job` step runtime
+> serves these routes on a TLS listener of its own, and on no other, and
 > gives every step pod the trust anchor to verify it against, which closes
-> the reading, the replay and the substitution described below. The chart
-> renders such a URL, so the section below no longer describes a chart
-> deployment. It still describes a web started with a plain-HTTP step
-> envelope URL, which is accepted for now and which the chart no longer
-> renders.
+> the reading, the replay and the substitution described below. A web on
+> `job` refuses to start with a plain-HTTP step envelope URL, and no step
+> Job is built for one, so the section below describes no web that runs: it
+> is kept as the record of what the pull gave up when it was first built.
 
 **The credential and the step token cross the pod network over plain
 HTTP.** The route is derived from the step envelope URL, which the chart set

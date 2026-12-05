@@ -336,18 +336,14 @@ at the worker's pod. If the worker is not there to receive, the handoff is
 refused with nothing claimed, the client says so, and the same command makes
 it again.
 
-The pull's route is the web's step channel. With an https step envelope URL,
-which is what the chart renders, the runtime also gives the container
-`JETBRIDGE_STEP_CA_FILE`, the web's trust anchor, and the worker tells its
-step token, and takes a credential, only to and from a web that anchor
-vouches for; a certificate it does not accept fails the handoff within
-`--handoff-timeout`, naming it
+The pull's route is the web's step channel, which is TLS. The runtime gives
+the container `JETBRIDGE_STEP_CA_FILE`, the web's trust anchor, beside the
+URL and the token file, and the worker tells its step token, and takes a
+credential, only to and from a web that anchor vouches for; a certificate it
+does not accept fails the handoff within `--handoff-timeout`, naming it
 ([ADR-0019](../../docs/adr/0019-the-step-channel-is-the-webs-own-tls-listener.md)).
-A web started with a plain-HTTP step envelope URL sets no such file: there
-the credential and the pod's step token cross the pod network in clear, and
-whatever can answer in the web's place can hand the worker a credential of
-its own and tell it ready
-([ADR-0017](../../docs/adr/0017-a-step-jobs-producer-pulls-its-run-credential.md)).
+A web on the `job` step runtime does not start with a plain-HTTP step
+envelope URL, so no worker it starts is sent to one.
 
 ## Inspection and findings
 

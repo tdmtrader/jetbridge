@@ -495,12 +495,12 @@ TLS listener of its own, at the URL the chart renders
 (`https://<fullname>-web-step.<release namespace>.svc:8444/...`). Each step
 pod is given the web's trust anchor in its own spec and tells its step
 token, and takes a credential, only to and from a web that anchor vouches
-for ("The step channel over TLS", below). A web started by hand with a
-plain-HTTP `--kubernetes-step-envelope-url` is still accepted and gives all
-of that up: there the credential and the pod's step token cross the pod
-network in clear, a token read there can be replayed to ask for that pod's
-credential, and whatever can answer in the web's place can hand the worker a
-credential of its own. The chart no longer renders such a URL.
+for ("The step channel over TLS", below). A web on `job` refuses to start
+with a plain-HTTP `--kubernetes-step-envelope-url`, which gave all of that
+up: there the credential and the pod's step token crossed the pod network in
+clear, a token read there could be replayed to ask for that pod's
+credential, and whatever could answer in the web's place could hand the
+worker a credential of its own.
 
 **With several web replicas a handoff can miss.** The credential waits for
 its pod in the memory of the one web replica that took the owner's request.
@@ -693,8 +693,8 @@ renders or is asked of it.
 
 Under `job` a step Job's pod calls the web for itself: its launcher fetches
 the step envelope, and a Run's result producer pulls the Run's credential.
-Those routes are the step channel, and until now they were the web's plain
-HTTP port. They are moving to a TLS listener of the web's own, which a step
+Those routes are the step channel, and they used to be on the web's plain
+HTTP port. They are now on a TLS listener of the web's own, which a step
 pod verifies against a trust anchor the web derives from the session signing
 key and stamps into each step Job
 ([ADR-0019](../../docs/adr/0019-the-step-channel-is-the-webs-own-tls-listener.md)).
@@ -710,8 +710,8 @@ a chart that sent step pods to the new listener before the image served it
 would fail every step with an envelope. The move is therefore three changes,
 each safe under the image the one before it left running.
 
-**Step 1: the listener (the chart before this one, and the image built with
-it).** The web on `job` listens on 8444 and logs `step-channel-listening`. The chart adds
+**Step 1: the listener (two charts before this one, and the image built
+with it).** The web on `job` listens on 8444 and logs `step-channel-listening`. The chart adds
 the Service `<fullname>-web-step` (always ClusterIP), the container port,
 and 8444 beside 8080 in the NetworkPolicy rules that let step pods to the
 web. At that step the step envelope URL the chart renders is unchanged,
@@ -752,20 +752,20 @@ check the Service has the web's pods behind it:
 
 A web pod that did not log the line runs an image from before step 1, or
 logged `step-channel-not-listening` instead, with the cause: on a plain-HTTP
-step envelope URL a web that cannot make the listener's certificate (no
-session signing key, or a host no certificate can name) starts without the
-listener. Do not take step 2 until every web pod has logged
+step envelope URL a web of step 1's or step 2's image that cannot make the
+listener's certificate (no session signing key, or a host no certificate can
+name) starts without the listener. Do not take step 2 until every web pod has logged
 `step-channel-listening`.
 
-**Step 2: the chart sends step pods to the listener (this chart).** It
-renders the step envelope URL as
+**Step 2: the chart sends step pods to the listener (the chart before this
+one).** It renders the step envelope URL as
 `https://<fullname>-web-step.<release namespace>.svc:8444/runtime/v1/step-envelope`.
 From the web's next start every step Job it builds carries the trust anchor,
-and its pod verifies the web before it tells it a token. The web's plain
-port keeps serving the step pods that were created before, with the
-plain-HTTP URL they hold.
+and its pod verifies the web before it tells it a token. Under the image of
+steps 1 and 2 the web's plain port keeps serving the step pods that were
+created before, with the plain-HTTP URL they hold.
 
-Under an image from before step 1 this chart fails every step that needs an
+Under an image from before step 1 that chart fails every step that needs an
 envelope (every check, get and put, and every task of a Run): that image
 does not listen on 8444. That is what the check above is for.
 
@@ -802,20 +802,86 @@ Service's host, beside those still running with the step channel's. A step
 created by a pod of step 2 whose request reaches a reverted pod is refused
 by name and fails at once (`the web's certificate was not accepted by this
 pod's step channel trust anchor`). Take that rollback after a drain, or
-with `web.strategy: {type: Recreate}`.
+with `web.strategy: {type: Recreate}`. After step 3 it also needs the image
+of step 1 or step 2 put back first: the image of step 3 does not start on
+the plain-HTTP URL that step 1's chart renders.
 
 After the sync, every web pod's `step-channel-listening` line names the new
-host, `<fullname>-web-step.<release namespace>.svc`, with
-`"step_envelope_url_scheme":"https"`, and all carry one `anchor_sha256`. It
-is not the fingerprint logged at step 1: the anchor vouches for one host,
-and the host changed.
+host, `<fullname>-web-step.<release namespace>.svc`, and all carry one
+`anchor_sha256`. Under the image of steps 1 and 2 the line also says
+`"step_envelope_url_scheme":"https"`. The fingerprint is not the one logged
+at step 1: the anchor vouches for one host, and the host changed.
 
-**Step 3: plain HTTP is refused.** Not in this tree yet. A web on `job` will
-refuse a plain-HTTP step envelope URL at startup, the routes will leave the
-web's plain port, and the NetworkPolicy rules will stop letting step pods
-through to 8080. Before it, no step pod may still hold a plain-HTTP URL: a
+**Before step 3, check that no step pod still holds a plain-HTTP URL.** A
 step Job keeps the URL it was created with for as long as its pod lives, and
-a Run's producer may ask its credential URL late in its life.
+a Run's producer may ask its credential URL late in its life. Once the web
+pods of step 2 are the only ones running, look for step pods that were
+created before them:
+
+    kubectl -n <step namespace> get pods -l concourse.ci/worker \
+      --field-selector=status.phase!=Succeeded,status.phase!=Failed -o yaml \
+      | grep -E 'http://[^"[:space:]]*/runtime/v1/'
+
+`<step namespace>` is `kubernetes.namespace`, or the release namespace when
+that is unset. A line of output is a step pod sent to the plain port: its
+launcher's `--envelope-url`, or an exact task's
+`JETBRIDGE_RUN_CREDENTIAL_URL`. Wait for those pods to finish, or drain as
+under "Drain before the upgrade" above, until the command prints nothing.
+
+**Step 3: plain HTTP is refused (this chart, and the image built with it).**
+
+- A web on `job` refuses to start with a step envelope URL that is not
+  https, naming the flag and the URL to give. The chart has rendered an
+  https URL since step 2, so this is met only by a web started by hand, or
+  by this image under a chart from before step 2: sync the chart.
+- The step pod routes are served on the step channel alone. The web's own
+  ports answer 404 for `/runtime/...`, saying where the routes are, and each
+  route refuses a request that did not arrive over TLS. A step pod created
+  with a plain-HTTP URL that calls the web after this image starts is
+  answered 404 and its step fails; that is what the check above is for.
+- A step Job whose pod calls the web is built only with an https URL and a
+  trust anchor.
+- The two NetworkPolicy rules that let step pods to the web name 8444 only.
+
+### What a step pod can reach of the web after step 3
+
+With `networkPolicy.enabled`, the chart's rules for step pods no longer name
+the web's port 8080. What that denies depends on the rest of the policy:
+
+- The task egress policy, which renders only when
+  `networkPolicy.taskEgressTo` has entries and confines step pods only in
+  the release namespace, let step pods to the web on 8080 and 8444 under
+  `job`. It now lets them to 8444 only, as under `exec` it lets them to
+  neither.
+- The web's own policy admits step pods on 8444 only. But its first rule
+  admits whoever `networkPolicy.ingressFrom` names on 8080, and with
+  `ingressFrom` unset that rule admits every caller. So step pods are kept
+  from the web's 8080 on the web's side only where `ingressFrom` is set and
+  does not select them.
+- With `networkPolicy.enabled` false, or a network plugin that enforces no
+  NetworkPolicy, nothing is denied.
+
+A step never needed 8080 for the runtime's own purposes, and after step 3
+nothing of the step channel is served there. A pipeline's own task may
+still call the web's API: a task that runs `fly` against the web's
+in-cluster Service, or a resource that calls `ATC_EXTERNAL_URL` where
+`web.externalUrl` names that Service. Under a task egress policy such a step
+could reach 8080 on `job` while the step channel was served there, and
+cannot after step 3, as it never could on `exec`. Let it through by name:
+
+```yaml
+networkPolicy:
+  taskEgressTo:
+    - podSelector:
+        matchLabels:
+          app.kubernetes.io/component: web
+```
+
+and, where `ingressFrom` is set, add a peer there that selects the step pods
+that should be admitted. An entry of `taskEgressTo` is a peer with no ports,
+so it lets every step pod to every port of what it selects; that is the
+value's existing shape. The artifact daemon's port and DNS are let through
+by rules of their own, which this change does not touch.
 
 ### The session signing key now matters to steps
 
