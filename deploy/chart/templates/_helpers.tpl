@@ -299,3 +299,17 @@ One env entry reading a key of <fullname>-web-credentials.
       name: {{ include "concourse.fullname" .root }}-web-credentials
       key: {{ .key }}
 {{- end -}}
+
+{{/*
+The tolerations every step pod is given for kubernetes.requiredStepNode, as a
+JSON list: the taint key=value:NoSchedule, as the web derives it
+(jetbridge.StepNodeLabel). Empty when no step node is required.
+*/}}
+{{- define "concourse.requiredStepNodeTolerations" -}}
+{{- $tolerations := list -}}
+{{- with .Values.kubernetes.requiredStepNode -}}
+{{- $label := splitn "=" 2 . -}}
+{{- $tolerations = append $tolerations (dict "key" $label._0 "operator" "Equal" "value" $label._1 "effect" "NoSchedule") -}}
+{{- end -}}
+{{- $tolerations | toJson -}}
+{{- end -}}
