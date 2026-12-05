@@ -182,8 +182,10 @@ func SendCredentialHandoff(ctx context.Context, path string, runID int, auth io.
 		}
 		// A deadline that passes inside the dial fails it with the
 		// context's error, not ENOENT: that is the timeout, not a socket
-		// that refused.
-		if ctx.Err() != nil {
+		// that refused. The dial keeps the deadline on a timer of its own,
+		// which can fire a moment before the context's does, so the hour is
+		// read as well as the context.
+		if ctx.Err() != nil || !time.Now().Before(deadline) || errors.Is(err, os.ErrDeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) {
 			return ErrCredentialHandoffTimeout
 		}
 		if !errors.Is(err, syscall.ENOENT) && !errors.Is(err, syscall.ECONNREFUSED) {
