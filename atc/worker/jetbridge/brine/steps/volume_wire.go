@@ -357,6 +357,8 @@ func (r *volumeWireRoute) take(bindings []volumeExecBinding, members, kinds []st
 		want := url.Values{"container": {binding.container}, kind: {"true"}}
 		if kind == "stdin" {
 			want["command"] = expectedStreamInCommand(binding.mount, filepath.Join(binding.mount, member))
+			// A stream in opens stderr too: what tar said rides on its error.
+			want["stderr"] = []string{"true"}
 		} else {
 			want["command"] = []string{"tar", "cf", "-", "-C", binding.mount, member}
 		}
