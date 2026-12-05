@@ -1019,6 +1019,39 @@ var _ = Describe("CheckStep", func() {
 					})
 				})
 
+				// A check that gives up has no repeat after it to show its
+				// last lost run dead, and the build it runs in (a get's
+				// resource type, a task's image) may be rerun.
+				Context("three times, by a runtime that can show a lost run dead", func() {
+					var confirmed []string
+
+					BeforeEach(func() {
+						lost = 3
+						confirmed = nil
+						call := chosenContainer.ProcessDefs[0].Stub.Call
+						for i := range chosenContainer.ProcessDefs {
+							chosenContainer.ProcessDefs[i].Stub.Call = func(ctx context.Context, process *runtimetest.Process) (runtime.ProcessResult, error) {
+								result, err := call(ctx, process)
+								if err == nil {
+									return result, nil
+								}
+								node := fmt.Sprintf("spot-%d", runs)
+								return result, &confirmableLoss{error: err, confirm: func(context.Context) error {
+									confirmed = append(confirmed, node)
+									return errors.New("still there")
+								}}
+							}
+						}
+					})
+
+					It("asks for the last one, and ends with a run that may still be alive when it is not", func() {
+						Expect(confirmed).To(Equal([]string{"spot-3"}))
+						Expect(exec.InterruptedRunMayBeAlive(stepErr)).To(BeTrue())
+						_, only := exec.EndedByInterruption(stepErr)
+						Expect(only).To(BeTrue())
+					})
+				})
+
 				Context("under a step that turned repeats off", func() {
 					BeforeEach(func() {
 						lost = 1

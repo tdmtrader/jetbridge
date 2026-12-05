@@ -489,6 +489,183 @@ var _ = Describe("RepeatInterruptedStep", func() {
 		})
 	})
 
+	// An interruption says the pod was being taken, not that its command has
+	// ended. A step that is run again has its earlier run shown dead by the
+	// repeat's setup; one that is not run again has nothing after it to do
+	// so, and the build's rerun would be the second command beside it. So the
+	// step that gives up asks the runtime to show its last lost run dead.
+	Describe("the last lost run of a step that is not run again", func() {
+		var (
+			confirmed []string
+			stillRuns error
+		)
+
+		lostRunOn := func(node string) error {
+			return &confirmableLoss{
+				error: lostOn(node, runtime.InterruptionPreempted, true),
+				confirm: func(context.Context) error {
+					confirmed = append(confirmed, node)
+					return stillRuns
+				},
+			}
+		}
+
+		BeforeEach(func() {
+			confirmed, stillRuns = nil, nil
+		})
+
+		Context("when the step's repeats are spent", func() {
+			BeforeEach(func() {
+				results = []scriptedResult{
+					{err: lostRunOn("spot-1")}, {err: lostRunOn("spot-2")}, {err: lostRunOn("spot-3")},
+				}
+			})
+
+			It("is shown dead before the step ends, and no run a repeat disposes of is asked about", func() {
+				Expect(confirmed).To(Equal([]string{"spot-3"}))
+				Expect(InterruptedRunMayBeAlive(runErr)).To(BeFalse())
+				_, only := EndedByInterruption(runErr)
+				Expect(only).To(BeTrue())
+			})
+
+			Context("when it cannot be shown dead", func() {
+				BeforeEach(func() {
+					stillRuns = errors.New("pod task-spot-3 has not ended and has not left the API")
+				})
+
+				It("ends by the interruption, with a run that may still be alive", func() {
+					Expect(InterruptedRunMayBeAlive(runErr)).To(BeTrue())
+					Expect(runErr).To(MatchError(runtime.ErrEarlierRunMayBeAlive))
+					interruption, only := EndedByInterruption(runErr)
+					Expect(only).To(BeTrue())
+					Expect(interruption.Node).To(Equal("spot-3"))
+				})
+
+				It("says so in the error the build shows", func() {
+					Expect(execBuildErrorMessages(fixture, build)).To(ConsistOf(SatisfyAll(
+						ContainSubstring("it is not run again"),
+						ContainSubstring("the earlier run may still be running"),
+						ContainSubstring("pod task-spot-3 has not ended and has not left the API"),
+					)))
+				})
+			})
+		})
+
+		Context("when the job turned repeats off", func() {
+			BeforeEach(func() {
+				step = LogError(WithoutInterruptionRepeats(inner), delegateFactory)
+				results = []scriptedResult{{err: lostRunOn("spot-1")}}
+			})
+
+			It("is shown dead before the step ends, and the step's error is the interruption as it was", func() {
+				Expect(confirmed).To(Equal([]string{"spot-1"}))
+				Expect(InterruptedRunMayBeAlive(runErr)).To(BeFalse())
+				var ended *InterruptedStepError
+				Expect(errors.As(runErr, &ended)).To(BeFalse())
+				_, only := EndedByInterruption(runErr)
+				Expect(only).To(BeTrue())
+			})
+
+			Context("when it cannot be shown dead", func() {
+				BeforeEach(func() {
+					stillRuns = errors.New("pod task-spot-1 has not ended and has not left the API")
+				})
+
+				It("ends by the interruption, with a run that may still be alive", func() {
+					Expect(InterruptedRunMayBeAlive(runErr)).To(BeTrue())
+					interruption, only := EndedByInterruption(runErr)
+					Expect(only).To(BeTrue())
+					Expect(interruption.Node).To(Equal("spot-1"))
+					Expect(execBuildErrorMessages(fixture, build)).To(ConsistOf(SatisfyAll(
+						ContainSubstring("the step is not run again"),
+						ContainSubstring("the earlier run may still be running"),
+					)))
+				})
+			})
+
+			Context("when a step inside it already asked and was refused", func() {
+				BeforeEach(func() {
+					stillRuns = errors.New("still there")
+					nested := new(scriptedStep)
+					nested.RunReturns(false, lostRunOn("spot-2"))
+					image := WithoutInterruptionRepeats(nested)
+					results = []scriptedResult{{}}
+					inner.RunStub = func(ctx context.Context, state RunState) (bool, error) {
+						return image.Run(ctx, state)
+					}
+				})
+
+				It("does not ask again", func() {
+					Expect(confirmed).To(Equal([]string{"spot-2"}))
+					Expect(InterruptedRunMayBeAlive(runErr)).To(BeTrue())
+				})
+			})
+		})
+
+		Context("when the step is run again and ends", func() {
+			BeforeEach(func() {
+				results = []scriptedResult{{err: lostRunOn("spot-1")}, {ok: true}}
+			})
+
+			It("is left to the repeat's setup", func() {
+				Expect(runErr).ToNot(HaveOccurred())
+				Expect(confirmed).To(BeEmpty())
+			})
+		})
+
+		// An aborted build is not rerun, and its end does not wait on a pod.
+		Context("when the build is aborted", func() {
+			BeforeEach(func() {
+				step = LogError(WithoutInterruptionRepeats(inner), delegateFactory)
+				results = []scriptedResult{{err: lostRunOn("spot-1"), then: func() { cancel() }}}
+			})
+
+			It("is not asked about", func() {
+				Expect(confirmed).To(BeEmpty())
+			})
+		})
+
+		Context("when the build is aborted with the step's repeats spent", func() {
+			BeforeEach(func() {
+				results = []scriptedResult{
+					{err: lostRunOn("spot-1")}, {err: lostRunOn("spot-2")},
+					{err: lostRunOn("spot-3"), then: func() { cancel() }},
+				}
+			})
+
+			It("is not asked about", func() {
+				Expect(confirmed).To(BeEmpty())
+			})
+		})
+
+		Context("when the step is past its timeout", func() {
+			BeforeEach(func() {
+				var expire func()
+				ctx, expire = context.WithTimeout(ctx, 0)
+				DeferCleanup(expire)
+				step = LogError(WithoutInterruptionRepeats(inner), delegateFactory)
+				results = []scriptedResult{{err: lostRunOn("spot-1")}}
+			})
+
+			It("is not asked about", func() {
+				Expect(confirmed).To(BeEmpty())
+			})
+		})
+
+		Context("when a runtime has no way to show a lost run dead", func() {
+			BeforeEach(func() {
+				step = LogError(WithoutInterruptionRepeats(inner), delegateFactory)
+				results = []scriptedResult{{err: lostOn("spot-1", runtime.InterruptionPreempted, true)}}
+			})
+
+			It("ends by the interruption as it was", func() {
+				Expect(InterruptedRunMayBeAlive(runErr)).To(BeFalse())
+				_, only := EndedByInterruption(runErr)
+				Expect(only).To(BeTrue())
+			})
+		})
+	})
+
 	Describe("with attempts", func() {
 		var attempt2 *scriptedStep
 
@@ -557,3 +734,14 @@ type scriptedResult struct {
 	err  error
 	then func()
 }
+
+// confirmableLoss is an interruption as a runtime that can show the lost run
+// dead returns it (runtime.ConfirmLostRunDead).
+type confirmableLoss struct {
+	error
+	confirm func(context.Context) error
+}
+
+func (l *confirmableLoss) Unwrap() error { return l.error }
+
+func (l *confirmableLoss) ConfirmLostRunDead(ctx context.Context) error { return l.confirm(ctx) }
