@@ -1157,10 +1157,12 @@ var _ = Describe("An exact execution on the job step runtime", func() {
 	// launcher's never-received record is the witness, and the same 143 is
 	// recorded.
 	Describe("an undelivered start", func() {
-		// The command never ran, so the step did not fail: it errors, as the
-		// exec runtime's step errors over a start the Run could not retain,
-		// once the outcome is the node's and the Run's.
-		It("is closed as stopped by the step's own Wait when the launcher gave up, and errors the step", func() {
+		// The step's result is the stopped exit the ledger holds, whichever
+		// web reports it: the web that closes the start from the launcher's
+		// record, and one that resumes the Job after and has only the
+		// ledger's exit (undeliveredStartNote). The first says on stderr that
+		// the command never ran.
+		It("is closed as stopped by the step's own Wait when the launcher gave up, and a web that resumes the Job after reports the same result", func() {
 			done := start()
 			// The Run could not retain the start, so the envelope was not
 			// served; the launcher gave up before its retry.
@@ -1172,11 +1174,9 @@ var _ = Describe("An exact execution on the job step runtime", func() {
 
 			var finished waited
 			Eventually(done, 15*time.Second).Should(Receive(&finished))
-			Expect(finished.err).To(MatchError(errEnvelopeNeverDelivered))
-			Expect(finished.err).ToNot(MatchError(ErrExactOutcomeUnresolved), "a closed outcome reported as unresolved")
-			Expect(finished.result).To(Equal(runtime.ProcessResult{}), "a command that never ran reported an exit")
-			properties, _ := container.Properties()
-			Expect(properties).ToNot(HaveKey(exitStatusPropertyName), "an exit status stands for a command that never ran")
+			Expect(finished.err).ToNot(HaveOccurred())
+			Expect(finished.result).To(Equal(runtime.ProcessResult{ExitStatus: exactTaskStoppedExit}))
+			Expect(stderr.String()).To(ContainSubstring("the command never ran"))
 			Expect(recorded()).To(HaveLen(2))
 			Expect(recorded()[1].Kind).To(Equal(executioncontrol.AcknowledgementFinish), "the Run did not retain the outcome")
 			closed := classify()
@@ -1184,6 +1184,12 @@ var _ = Describe("An exact execution on the job step runtime", func() {
 			Expect(closed.Acknowledgement.Outcome.ExitCode).To(Equal(exactTaskStoppedExit))
 			Expect(events.all()).ToNot(ContainElement("envelope-served"))
 			Expect(recorded()[0].Kind).To(Equal(executioncontrol.AcknowledgementStart), "the outcome was recorded before the Run retained the start")
+
+			var again waited
+			Eventually(restartWeb(), 15*time.Second).Should(Receive(&again))
+			Expect(again.err).ToNot(HaveOccurred())
+			Expect(again.result).To(Equal(finished.result), "a web that resumed the Job reported the closed start differently")
+			Expect(events.all()).ToNot(ContainElement("envelope-served"))
 		})
 
 		DescribeTable("is closed as stopped by a Run's recovery after the step gave up on it, and never served after",
@@ -1227,8 +1233,9 @@ var _ = Describe("An exact execution on the job step runtime", func() {
 				Expect(recovered.Acknowledgement.Outcome.ExitCode).To(Equal(exactTaskStoppedExit))
 				Expect(events.all()).ToNot(ContainElement("envelope-served"))
 
-				// A web resuming the step reports the closed start and
-				// serves nothing: the ledger refuses its replay.
+				// A web resuming the step reports the closed start as the
+				// step's own Wait would have, and serves nothing: the ledger
+				// refuses its replay.
 				container = newWeb()
 				process := run()
 				Expect(process.exact.reattached).To(BeTrue())
@@ -1304,8 +1311,8 @@ var _ = Describe("An exact execution on the job step runtime", func() {
 		// served its envelope can write a never-received record and have its
 		// launcher killed before it writes its own (an OOM group kill), the
 		// pod's exit then matching the forged one. The web believes it: the
-		// start is closed as stopped, 143, and the step errors as if the
-		// command never ran. Pinned as it is; the options are in the report
+		// start is closed as stopped, 143, and that is the step's result, as
+		// if the command never ran. Pinned as it is; the options are in the report
 		// that introduced it (a served-envelope annotation on the pod would
 		// let the web refuse it).
 		It("believes a never-received record from a pod it served, which the command could have forged", func() {
@@ -1314,7 +1321,8 @@ var _ = Describe("An exact execution on the job step runtime", func() {
 			terminate(137, neverReceivedRecord(137))
 			var finished waited
 			Eventually(done, 15*time.Second).Should(Receive(&finished))
-			Expect(finished.err).To(MatchError(errEnvelopeNeverDelivered))
+			Expect(finished.err).ToNot(HaveOccurred())
+			Expect(finished.result.ExitStatus).To(Equal(exactTaskStoppedExit))
 			closed := classify()
 			Expect(closed.Classification).To(Equal(executioncontrol.ClassificationAuthoritativeFinish))
 			Expect(closed.Acknowledgement.Outcome.ExitCode).To(Equal(exactTaskStoppedExit))
@@ -1905,6 +1913,30 @@ var _ = Describe("An exact execution on the job step runtime", func() {
 			Expect(events.count("node-outcome")).To(Equal(1))
 		})
 
+		// The pod was evicted as its command succeeded. What the pod recorded is the
+		// outcome, and an answer that cannot be read then is the same closed
+		// error as on any other path, not an unresolved outcome.
+		It("reports a failed pod's recorded outcome as closed, not unresolved, when only its answer cannot be read", func() {
+			answers.lose()
+			done := start()
+			Expect(fetch("tok-main")).To(Equal(http.StatusOK))
+			followed(mainPod)
+			pod, err := clientset.CoreV1().Pods("test-ns").Get(ctx, mainPod, metav1.GetOptions{})
+			Expect(err).ToNot(HaveOccurred())
+			pod.Status.Phase, pod.Status.Reason = corev1.PodFailed, "Evicted"
+			pod.Status.ContainerStatuses = []corev1.ContainerStatus{{
+				Name:  mainContainerName,
+				State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 0, Message: launcherRecord(0)}},
+			}}
+			_, err = clientset.CoreV1().Pods("test-ns").Update(ctx, pod, metav1.UpdateOptions{})
+			Expect(err).ToNot(HaveOccurred())
+
+			finished := finish(done)
+			Expect(finished.err).To(MatchError(errExactAnswerUnread))
+			Expect(finished.err).ToNot(MatchError(ErrExactOutcomeUnresolved), "a recorded outcome reported as unresolved")
+			Expect(classify().Acknowledgement.Outcome.ExitCode).To(BeZero())
+		})
+
 		Describe("after a web restart", func() {
 			It("follows a command a web before it started, and hands over its answer", func() {
 				admitOnly()
@@ -2024,7 +2056,7 @@ var _ = Describe("An exact execution on the job step runtime", func() {
 			// cancellation marker's exit), a task's as 143. One definition
 			// serves both runtimes (exactStoppedExit); here the pod's answer
 			// directory says which kind it ran.
-			DescribeTable("is closed with the resource command's stopped exit by the step's own Wait, and errors the step",
+			DescribeTable("is closed with the resource command's stopped exit by the step's own Wait, and a web that resumes the Job after reports the same result",
 				func(kind db.ContainerType) {
 					setUp(kind)
 					done := start()
@@ -2035,13 +2067,17 @@ var _ = Describe("An exact execution on the job step runtime", func() {
 					terminate(125, neverReceivedRecord(125))
 
 					finished := finish(done)
-					Expect(finished.err).To(MatchError(errEnvelopeNeverDelivered))
-					Expect(finished.err).ToNot(MatchError(ErrExactOutcomeUnresolved))
-					Expect(finished.result).To(Equal(runtime.ProcessResult{}))
+					Expect(finished.err).ToNot(HaveOccurred())
+					Expect(finished.result).To(Equal(runtime.ProcessResult{ExitStatus: 130}))
+					Expect(stderr.String()).To(ContainSubstring("the command never ran"))
 					closed := classify()
 					Expect(closed.Classification).To(Equal(executioncontrol.ClassificationAuthoritativeFinish))
 					Expect(closed.Acknowledgement.Outcome.ExitCode).To(Equal(130))
 					Expect(closed.Acknowledgement.Outcome.ExitCode).To(Equal(exactStoppedExit(true)))
+
+					again := finish(restartWeb())
+					Expect(again.err).ToNot(HaveOccurred())
+					Expect(again.result).To(Equal(finished.result), "a web that resumed the Job reported the closed start differently")
 					Expect(events.all()).ToNot(ContainElement("envelope-served"))
 					Expect(answers.reads()).To(BeZero())
 				},
@@ -2132,6 +2168,8 @@ var _ = Describe("An exact execution on the job step runtime", func() {
 				Expect(err).ToNot(HaveOccurred())
 				Expect(pod.Spec.ActiveDeadlineSeconds).To(BeNil(), "an ended command's pod was stopped")
 				Expect(events.all()).ToNot(ContainElement("node-stop"))
+				Expect(answers.reads()).To(BeZero(), "a cancelled step, which is handed no answer, had one read for it")
+				Expect(stdout.String()).To(BeEmpty())
 			})
 
 			It("leaves a stopped get unresolved, with the step's cancellation, when the command is not shown to stop", func() {

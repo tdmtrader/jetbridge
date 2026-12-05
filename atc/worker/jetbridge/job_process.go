@@ -54,6 +54,9 @@ type jobProcess struct {
 	replaced        bool
 	relocatedFrom   []string
 	relocationSpent bool
+	// stopping is an exact execution whose step was aborted or timed out
+	// and is being stopped (stopExactJob).
+	stopping bool
 	// relocatable, when set, says whether an Unschedulable pod may be moved
 	// to another node; followPod then hands it back with errExactRelocate
 	// once it has waited relocationGrace.

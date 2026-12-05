@@ -47,7 +47,8 @@ package jetbridge
 //	stopped    a start never delivered is closed with the resource's stopped
 //	           exit, 130, as a task's is with 143 (exactStoppedExit)
 //	cancelled  a step whose context ended reports that, and no exit, whatever
-//	           its command made of the stop (cancelledResourceStep)
+//	           its command made of the stop (cancelledResourceStep), and is
+//	           handed no answer (answerWanted)
 
 import (
 	"context"
@@ -260,21 +261,27 @@ func withLabel(labels map[string]string, key, value string) map[string]string {
 // most one replacement and the relocations the Run allows.
 func (p *jobProcess) waitExact(ctx context.Context) (runtime.ProcessResult, error) {
 	defer p.container.forgetEnvelope()
+	result, err := p.followExactJobs(ctx)
+	return p.cancelledResourceStep(ctx, result, err)
+}
+
+// followExactJobs follows the execution's Jobs, one after another, to the
+// step's result.
+func (p *jobProcess) followExactJobs(ctx context.Context) (runtime.ProcessResult, error) {
 	for {
 		result, next, err := p.followExactJob(ctx)
 		switch next {
 		case exactNextReplace:
 			if err := p.replaceExactJob(ctx, err); err != nil {
-				return p.cancelledResourceStep(ctx, runtime.ProcessResult{}, err)
+				return runtime.ProcessResult{}, err
 			}
-			continue
 		case exactNextRelocate:
 			if err := p.relocateExactJob(ctx); err != nil {
-				return p.cancelledResourceStep(ctx, runtime.ProcessResult{}, err)
+				return runtime.ProcessResult{}, err
 			}
-			continue
+		default:
+			return result, err
 		}
-		return p.cancelledResourceStep(ctx, result, err)
 	}
 }
 
@@ -357,9 +364,10 @@ func (p *jobProcess) followExactJob(ctx context.Context) (runtime.ProcessResult,
 		}
 		// The pod failed or went after the start. What it recorded, while it
 		// can still be read, is the outcome; anything less is unresolved.
-		result, recordErr := p.completeExact(ctx, podName, false)
-		if outcomeClosed(recordErr) {
-			// Closed, not unresolved: the outcome is recorded.
+		result, recordErr := p.completeExact(ctx, podName)
+		if errors.Is(recordErr, errExactAnswerUnread) {
+			// Closed, not unresolved: the outcome is recorded, and only the
+			// answer is missing.
 			return runtime.ProcessResult{}, exactNextDone, recordErr
 		}
 		if recordErr != nil {
@@ -370,20 +378,17 @@ func (p *jobProcess) followExactJob(ctx context.Context) (runtime.ProcessResult,
 		return result, exactNextDone, nil
 	}
 	logs.drain()
-	result, err := p.completeExact(ctx, podName, false)
+	result, err := p.completeExact(ctx, podName)
 	return result, exactNextDone, err
 }
 
 // completeExact closes the gate and records the outcome of the command in
 // the Job's pod, or, with no start, deletes the Job of a command that never
-// ran. A start whose envelope was never delivered is closed as stopped (143
-// for a task, 130 for a resource command) at the node and in the Run either
-// way; a step that was not stopped then errors with errEnvelopeNeverDelivered
-// rather than reporting an exit, because its command never ran. A stopped
-// step (stopExactJob) reports the stopped exit its stop asked for. A resource
-// command's answer is handed to the step here, after the outcome is recorded
-// and before anything else is said of the step.
-func (p *jobProcess) completeExact(ctx context.Context, podName string, stopped bool) (runtime.ProcessResult, error) {
+// ran. An undelivered start is closed with its stopped exit, and that exit is
+// the step's result (undeliveredStartNote). A resource command's answer is
+// handed to the step here, after the outcome is recorded and before anything
+// else is said of the step.
+func (p *jobProcess) completeExact(ctx context.Context, podName string) (runtime.ProcessResult, error) {
 	e := p.exact
 	if !e.closeGate() {
 		err := fmt.Errorf("the step job's pod %s ended before its exact start was recorded: "+
@@ -401,8 +406,8 @@ func (p *jobProcess) completeExact(ctx context.Context, podName string, stopped 
 	if err != nil {
 		return runtime.ProcessResult{}, err
 	}
-	if undelivered && !stopped {
-		return runtime.ProcessResult{}, errEnvelopeNeverDelivered
+	if undelivered && p.processIO.Stderr != nil {
+		fmt.Fprintf(p.processIO.Stderr, undeliveredStartNote, exit)
 	}
 	if err := p.exposeExactAnswer(ctx, nodeName, exit); err != nil {
 		return runtime.ProcessResult{}, err
@@ -506,15 +511,12 @@ func (p *jobProcess) exposeExactAnswer(ctx context.Context, nodeName string, exi
 }
 
 // answerWanted reports whether the step is to be handed the answer of a
-// command that exited with exit.
+// command that exited with exit. A step that was aborted or timed out is
+// not: its result is its cancellation whatever its command did
+// (cancelledResourceStep), so nothing would read the answer, and the stop's
+// budget is not spent asking for it.
 func (p *jobProcess) answerWanted(exit int) bool {
-	return p.expectsAnswer(exit)
-}
-
-// outcomeClosed reports whether err is one a step ends with after its
-// outcome was recorded: the execution is closed, and never unresolved.
-func outcomeClosed(err error) bool {
-	return errors.Is(err, errEnvelopeNeverDelivered) || errors.Is(err, errExactAnswerUnread)
+	return !p.stopping && p.expectsAnswer(exit)
 }
 
 // unresolvedKeeping is ErrExactOutcomeUnresolved with a message. Of cause
@@ -540,12 +542,11 @@ func unresolvedKeeping(cause error, format string, a ...any) error {
 // unresolved, with the step's own cancellation joined, and its Job is kept.
 func (p *jobProcess) stopExactJob(ctx context.Context, podName string) (runtime.ProcessResult, error) {
 	e := p.exact
+	p.stopping = true
 	stopCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), exactJobStopBudget)
 	defer cancel()
 	unresolved := func(err error) (runtime.ProcessResult, error) {
-		if !outcomeClosed(err) {
-			err = unresolvedKeeping(err, "stopping the started step job's command: %v", err)
-		}
+		err = unresolvedKeeping(err, "stopping the started step job's command: %v", err)
 		return runtime.ProcessResult{}, errors.Join(err, ctx.Err())
 	}
 
@@ -569,7 +570,7 @@ func (p *jobProcess) stopExactJob(ctx context.Context, podName string) (runtime.
 		if err := awaitMainTerminated(stopCtx, p.clientset, p.config.Namespace, podName); err != nil {
 			return unresolved(err)
 		}
-	case classified.Classification.Authoritative() && classified.Acknowledgement != nil && classified.Acknowledgement.Outcome != nil:
+	case closedOutcome(classified):
 		// It ended, and its outcome was recorded, before the stop.
 		result, err := p.reportLedgerOutcome(stopCtx, classified)
 		if err != nil {
@@ -579,7 +580,7 @@ func (p *jobProcess) stopExactJob(ctx context.Context, podName string) (runtime.
 	default:
 		return unresolved(fmt.Errorf("the node classifies the execution %s", classified.Classification))
 	}
-	result, err := p.completeExact(stopCtx, podName, true)
+	result, err := p.completeExact(stopCtx, podName)
 	if err != nil {
 		return unresolved(err)
 	}
@@ -619,28 +620,48 @@ func (p *jobProcess) reconcileReattached(ctx context.Context) (runtime.ProcessRe
 		e.closeGate()
 		return runtime.ProcessResult{}, true, fmt.Errorf("%w: admitting the resumed step job's pod: %v", ErrExactOutcomeUnresolved, err)
 	}
+	closed, err := e.resume(ctx)
+	if err != nil {
+		return runtime.ProcessResult{}, true, fmt.Errorf("%w: resuming step job %s: %v", ErrExactOutcomeUnresolved, e.jobUID, err)
+	}
+	if closed == nil {
+		return runtime.ProcessResult{}, false, nil
+	}
+	// The gate is shut and its lock released: the Run's witness and the
+	// answer are read with nothing held.
+	result, err := p.reportLedgerOutcome(ctx, *closed)
+	return result, true, err
+}
+
+// resume settles the start gate of a Job a web before this one made against
+// what the ledger says of its execution, under the gate's lock so no launcher
+// is served meanwhile. never_started leaves the gate open; executing adopts
+// the node's start, which must be this Job's pod and process; a closed
+// outcome shuts the gate and is returned for the step to report. Anything
+// else is an error, with the gate shut.
+func (e *exactJobExecution) resume(ctx context.Context) (*executioncontrol.ClassifyResult, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	control := e.control
 	client, id := control.exact.client, control.control.Identity
-	unresolved := func(err error) (runtime.ProcessResult, bool, error) {
+	refuse := func(err error) (*executioncontrol.ClassifyResult, error) {
 		e.closed = true
-		return runtime.ProcessResult{}, true, fmt.Errorf("%w: resuming step job %s: %v", ErrExactOutcomeUnresolved, e.jobUID, err)
+		return nil, err
 	}
 
 	classified, err := client.Classify(ctx, id)
 	if err != nil {
-		return unresolved(err)
+		return refuse(err)
 	}
 	if err := classified.Validate(); err != nil {
-		return unresolved(err)
+		return refuse(err)
 	}
 	if classified.Identity != id {
-		return unresolved(errors.New("classification names a different execution"))
+		return refuse(errors.New("classification names a different execution"))
 	}
 	switch {
 	case classified.Classification == executioncontrol.ClassificationNeverStarted:
-		return runtime.ProcessResult{}, false, nil
+		return nil, nil
 	case classified.Classification == executioncontrol.ClassificationExecuting:
 		// The ledger, not memory: its stored start must be this Job's pod
 		// and this Job's process identity. It is read, not replayed: after a
@@ -650,23 +671,27 @@ func (p *jobProcess) reconcileReattached(ctx context.Context) (runtime.ProcessRe
 		process := jobProcessIdentity(e.jobUID)
 		start, err := client.InspectStart(ctx, id)
 		if err != nil {
-			return unresolved(fmt.Errorf("reading the node's start: %w", err))
+			return refuse(fmt.Errorf("reading the node's start: %w", err))
 		}
 		if start.PodUID != control.exact.podUID || start.ProcessIdentity != process {
-			return unresolved(fmt.Errorf("the execution started as %s/%s, not as this Job's pod %s and process %s",
+			return refuse(fmt.Errorf("the execution started as %s/%s, not as this Job's pod %s and process %s",
 				start.PodUID, start.ProcessIdentity, control.exact.podUID, process))
 		}
 		if err := e.adoptStart(ctx, start, process); err != nil && !errors.Is(err, ErrStepEnvelopeNotReady) {
-			return unresolved(err)
+			return refuse(err)
 		}
-		return runtime.ProcessResult{}, false, nil
-	case classified.Classification.Authoritative() && classified.Acknowledgement != nil && classified.Acknowledgement.Outcome != nil:
+		return nil, nil
+	case closedOutcome(classified):
 		e.closed = true
-		result, err := p.reportLedgerOutcome(ctx, classified)
-		return result, true, err
+		return &classified, nil
 	default:
-		return unresolved(fmt.Errorf("the node classifies the execution %s", classified.Classification))
+		return refuse(fmt.Errorf("the node classifies the execution %s", classified.Classification))
 	}
+}
+
+// closedOutcome reports whether the ledger holds the execution's outcome.
+func closedOutcome(classified executioncontrol.ClassifyResult) bool {
+	return classified.Classification.Authoritative() && classified.Acknowledgement != nil && classified.Acknowledgement.Outcome != nil
 }
 
 // exactNotReplaceable says why the current Job, whose pod failed before any

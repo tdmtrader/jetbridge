@@ -380,12 +380,21 @@ type launcherExitRecord struct {
 	EnvelopeNeverReceived bool `json:"envelope_never_received"`
 }
 
-// errEnvelopeNeverDelivered is a step whose exact start was closed as
-// stopped because its launcher never received the step envelope: the command
-// never ran. The node and the Run hold the outcome (exactStoppedExit: 143 for
-// a task, 130 for a resource command); the step errors rather than fails, as
-// the exec runtime's step errors over a start the Run could not retain.
-var errEnvelopeNeverDelivered = errors.New("the command never ran: its step envelope was never delivered to the launcher, and its start was closed as stopped")
+// undeliveredStartNote is what the step's stderr is told when its start was
+// closed as stopped because its launcher never received the step envelope, so
+// its command never ran.
+//
+// The step's result is then the stopped exit the node and the Run hold
+// (exactStoppedExit: 143 for a task, 130 for a resource command), with no
+// error, whichever web reports it. That is the one rule every reporter can
+// keep: the ledger's outcome is an exit and nothing more, so a web that
+// resumes the Job after the outcome was recorded has that exit alone to
+// report, and so has any web once the pod, whose launcher record is the only
+// thing that says the command never ran, is gone. The web that reads that
+// record -- the one that closes the start -- says so here, on stderr; the
+// result is the same without it. The exec runtime reports a closed
+// undelivered start the same way, as the journal's stopped exit.
+const undeliveredStartNote = "the command never ran: its step envelope was never delivered to the launcher, and its start was closed as stopped (exit %d)\n"
 
 // errMainNotTerminated is a step Job's pod whose command has not ended.
 var errMainNotTerminated = errors.New("the step job's command has not terminated")
@@ -420,8 +429,8 @@ var errNoLauncherRecord = errors.New("the step job's pod has no launcher record 
 // runs, here the fence is the launcher's exit -- main never restarts, and the
 // Job's backoffLimit 0 makes no second pod -- and, once the outcome is
 // recorded, the ledger's refusal to replay the start. undelivered says so:
-// the outcome is the stopped exit, and a step that was not aborted errors
-// rather than fails (completeExact), since its command never ran.
+// the outcome is the stopped exit, which is the step's result
+// (undeliveredStartNote).
 func jobPodExit(pod *corev1.Pod) (exit int, undelivered bool, err error) {
 	var terminated *corev1.ContainerStateTerminated
 	for _, status := range pod.Status.ContainerStatuses {
