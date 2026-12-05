@@ -261,6 +261,15 @@ func (c *Container) Run(ctx context.Context, spec runtime.ProcessSpec, io runtim
 		return c.runAsJob(ctx, spec, io)
 	}
 
+	// A step Job of this step's name was made by a web on the job step
+	// runtime, and is not this web's to run beside (runtime_switch.go). A
+	// looked-up container makes no pod, so it has nothing to refuse.
+	if !c.lookedUp {
+		if err = c.refuseJobRuntimeStep(ctx); err != nil {
+			return nil, err
+		}
+	}
+
 	// Exec mode: use a pause Pod and exec the real command via SPDY.
 	// If the pod already exists and is Running (e.g. fly hijack or
 	// repeated check on the same container handle), reuse it. If the
