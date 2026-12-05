@@ -11,11 +11,18 @@ Feature: A broken exec stream gets a real pod diagnosis
   # defensive upgrade-error-after-output combination is a pure policy test,
   # not a manufactured error returned by this real transport.
 
+  # The severed stream is held open, so it never ends on its own: the
+  # runtime's watch on the pod ends the wait once the pod is deleted, and the
+  # step is an interruption (pod_deleted, command started), not a transport
+  # error diagnosed after the fact. Which sign of the deletion the watch saw
+  # first -- being deleted, deleted, gone -- decides the build log's wording,
+  # so the typed interruption and the sentence it always states are asserted.
   Scenario: An exec severed by a vanished pod says the pod is gone
     Given a task using Kubernetes
     When its exec connection is cut and its pod "disappears"
     Then the step fails saying "exec in pod"
-    And the build log shows "pod no longer exists"
+    And the step fails saying "was lost: it was deleted"
+    And the step was interrupted on the task's actual node after its command started, because its pod was "pod_deleted"
 
   @RF-01
   Scenario: An interrupted exec reports the container's OOM kill
