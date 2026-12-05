@@ -30,7 +30,24 @@
       "expect": "off",
       "note": "TLS terminates at the Traefik ingress."
     },
-    "web.hangarOutput": {
+    "web.stepRuntime": {
+   "expect": "job",
+   "coveredBy": [
+    "TestLiveJobRuntimeTask",
+    "TestLiveJobRuntimeResourceCommand",
+    "TestLiveJobRuntimeExactTask",
+    "TestLiveJobRuntimeExactTaskStop",
+    "TestLiveJobRuntimeExactTaskUndeliveredStart",
+    "TestLiveJobRuntimeExactTaskReattach",
+    "TestLiveJobRuntimeExactGet",
+    "TestLiveJobRuntimeExactGetStop",
+    "TestLiveHangarRunConsumesAManagedInputAndDownloadsItsResult",
+    "TestLiveHangarReviewRunPublishesAVerifiedReport",
+    "TestLiveHangarImplementRunPublishesAVerifiedChangeAndValidation"
+   ],
+   "note": "The deployed web runs every step as a step Job, a Run's exact executions included (ADR-0018). The TestLiveJobRuntime tests drive the job step runtime through a worker of their own, whatever the deployment runs; the TestLiveHangar Run tests go through the deployed web, so it is this value that makes them the tier's end-to-end proof of a Run on step Jobs, and under exec they prove pause pods instead. No live test switches the step runtime with a step in flight: the runtime-switch rule is covered by unit tests only (runtime_switch_test.go)."
+  },
+  "web.hangarOutput": {
       "expect": "on",
       "coveredBy": ["TestLiveHangarRunConsumesAManagedInputAndDownloadsItsResult", "TestLiveHangarReviewRunPublishesAVerifiedReport", "TestLiveHangarImplementRunPublishesAVerifiedChangeAndValidation"],
       "note": "The Hangar output plane is in service here since 2026-11-03 (home-infra, hangar_cluster_rollout_test.go's steps: bootstrap Secrets, the disk store, the daemons' plane, then hangarOutput.webEnabled), so the landing queue's compose and land Runs can publish results. The web writes its hangar_enabled row from webEnabled; there is no activation step. To take it out, follow docs/hangar.md's drain."
