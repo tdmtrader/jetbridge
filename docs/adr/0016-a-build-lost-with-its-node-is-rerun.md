@@ -83,17 +83,37 @@ original had, made exactly as a rerun a person asks for.
     later either: unpausing starts no rerun. A person who wants it reruns
     it.
   - A build that also errored for another reason (above).
-  - A build with a step whose lost run may still be running its command.
-    ADR-0015 refuses a repeat when the earlier run's pod has not ended, or
-    what it left could not be removed
-    (`runtime.ErrEarlierRunMayBeAlive`): the node may still be running the
-    command and nothing is run beside it. A rerun of the build would be
-    exactly that second command, so none is made, and the build's line says
-    so. A person who knows the node is dead reruns it.
+  - A build with a step whose lost run may still be running its command
+    (`runtime.ErrEarlierRunMayBeAlive`). An interruption says the pod was
+    being taken, not that its command has ended, and a rerun of the build
+    would be a second command beside it. So no rerun is made until the lost
+    run is known dead by ADR-0015's rule and nothing else: its pod is
+    terminal, or its pod has left the API. A step that is repeated has that
+    shown by the repeat's setup, which refuses the repeat otherwise. A step
+    that is not run again (below) asks the same before it ends. Either way
+    a run not known dead after two minutes leaves its pod as it is, the
+    build gets no rerun, and its line says so. A person who knows the node
+    is dead reruns it.
   - A build whose job's config cannot be read when it ends. The build is
     still finished errored, with the reason in its line; left `started` it
     would be tracked and lost again for as long as the config stayed
     unreadable.
+- **The last lost run is shown dead before the build can be rerun.** The
+  error a runtime returns for an interrupted run carries the way to show
+  that run dead (`runtime.LostRunConfirmer`; in jetbridge the step's
+  container, `confirmLostRunDead`): the ordinary deletion of the run's Job
+  or pod, the wait, and the refusal of ADR-0015, applied to the run's own
+  Job or pod as well as an earlier one's. A step that an interruption ended
+  and that is not run again asks through it before it returns
+  (`runtime.ConfirmLostRunDead`): `exec.repeatInterruptedRuns` when the
+  repeats are spent, `exec.WithoutInterruptionRepeatsStep` for a step whose
+  repeats are off. A task, a get, a put and a check all pass through one of
+  the two. A refusal becomes the step's error, with
+  `ErrEarlierRunMayBeAlive` in its chain. Asking twice is harmless: the
+  second finds nothing. A web that restarts in the middle tracks the build
+  again; its step finds the lost pod, ends with the interruption and asks
+  again. An exact execution's error carries no such way, so nothing of a
+  Run's lost execution is removed.
 - **What the build shows.** The original stays in history as `errored`. Its
   step's error says what was lost, as before. One more `error` event,
   written before the build's status event, says what was done. It is an
@@ -150,12 +170,17 @@ the list below its rerun.
   repeats what the build was lost with). It shows neither `interruption`
   nor `automatic_rerun` as fields of their own. `fly builds` shows them only
   with `--json`.
-- **Not closed: a step whose repeats are spent.** ADR-0015 shows the earlier
-  run dead when it sets up the next repeat. Nothing sets up a repeat after
-  the last interrupted run, so that run's pod is not shown dead before the
-  build ends and its rerun is created; the rerun's step can start while that
-  pod is still inside its termination grace. Closing it needs the runtime to dispose of the last lost run before the
-  step returns, which belongs with ADR-0015's mechanism.
+- An interrupted step that is not run again waits for its lost run to be
+  known dead before it ends, and so can hold the end of its build for up to
+  two minutes when the pod is stuck terminating on a node that does not
+  answer. A terminal pod and a pod that has gone cost nothing. This also
+  holds for a job that turned repeats off, a one-off build and a check,
+  which are never rerun: the step asks without knowing what its build is.
+  An aborted build and a step past its timeout do not wait.
+- The lost pod of a step that is not run again is deleted by that step, on
+  both step runtimes. On the exec step runtime the pause pod of such a step
+  used to stay until the build's containers were collected; there is no
+  longer anything of it to `fly intercept`.
 - A node that stops answering while its pod still reads Running is still not
   an interruption (ADR-0015); nothing here is reached until Kubernetes
   deletes or fails the pod.
