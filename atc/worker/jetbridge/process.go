@@ -14,6 +14,7 @@ import (
 // Compile-time checks that Process types satisfy runtime.Process.
 var _ runtime.Process = (*Process)(nil)
 var _ runtime.Process = (*execProcess)(nil)
+var _ runtime.Process = (*interruptedProcess)(nil)
 
 const (
 	// maxConsecutiveAPIErrors is the number of consecutive K8s API errors
@@ -83,23 +84,41 @@ func interruptionReasonForPod(pod *corev1.Pod, deleted bool) (runtime.Interrupti
 	if pod == nil {
 		return "", false
 	}
-	reason, ok := lifecycleReasonForPod(pod, deleted)
-	if ok && pod.Annotations[preemptionAnnotation] == "true" {
-		return runtime.InterruptionPreempted, true
-	}
-	return reason, ok
+	return noticedReason(pod)(lifecycleReasonForPod(pod, deleted, mainExitedOnSignal(pod)))
 }
 
-func lifecycleReasonForPod(pod *corev1.Pod, deleted bool) (runtime.InterruptionReason, bool) {
+// interruptionReasonForKilledCommand is the same reading for a pod whose
+// command the caller knows was killed or cut off: it exited on a termination
+// signal, or its exec stream ended with no exit at all. The exec runtime asks
+// it, because there main is the pause process and says nothing of the command.
+func interruptionReasonForKilledCommand(pod *corev1.Pod) (runtime.InterruptionReason, bool) {
+	if pod == nil {
+		return "", false
+	}
+	return noticedReason(pod)(lifecycleReasonForPod(pod, false, true))
+}
+
+func noticedReason(pod *corev1.Pod) func(runtime.InterruptionReason, bool) (runtime.InterruptionReason, bool) {
+	return func(reason runtime.InterruptionReason, ok bool) (runtime.InterruptionReason, bool) {
+		if ok && pod.Annotations[preemptionAnnotation] == "true" {
+			return runtime.InterruptionPreempted, true
+		}
+		return reason, ok
+	}
+}
+
+// lifecycleReasonForPod reads what took the pod. killed says its command
+// ended on a termination signal: 143 and 137 are what a pod's termination
+// leaves, and are evidence only beside a sign the pod was being taken. The
+// kubelet writes that sign before it kills the containers, so a killed
+// command's pod is read whatever phase it still reports.
+func lifecycleReasonForPod(pod *corev1.Pod, deleted, killed bool) (runtime.InterruptionReason, bool) {
 	failed := pod.Status.Phase == corev1.PodFailed
-	// A command killed by its pod's termination exits with the signal's code.
-	// That is evidence only beside a sign the pod was being taken.
-	signalled := mainExitedOnSignal(pod)
 
 	// The pod's own reason first: the kubelet's graceful node shutdown also
 	// sets the TerminationByKubelet condition a node-pressure eviction does,
 	// and only the reason tells them apart.
-	if failed {
+	if failed || killed {
 		switch pod.Status.Reason {
 		case "NodeLost", "Shutdown", "Terminated", "NodeShutdown":
 			return runtime.InterruptionNodeLost, true
@@ -108,7 +127,7 @@ func lifecycleReasonForPod(pod *corev1.Pod, deleted bool) (runtime.InterruptionR
 		}
 	}
 
-	if failed || deleted || signalled {
+	if failed || deleted || killed {
 		for _, condition := range pod.Status.Conditions {
 			if condition.Type != corev1.DisruptionTarget || condition.Status != corev1.ConditionTrue {
 				continue
@@ -121,7 +140,8 @@ func lifecycleReasonForPod(pod *corev1.Pod, deleted bool) (runtime.InterruptionR
 			case "DeletionByTaintManager", "EvictionByEvictionAPI", "TerminationByKubelet":
 				return runtime.InterruptionEvicted, true
 			}
-			if signalled {
+			if killed {
+				// A disruption of a reason this code does not know.
 				return runtime.InterruptionEvicted, true
 			}
 		}
@@ -130,10 +150,10 @@ func lifecycleReasonForPod(pod *corev1.Pod, deleted bool) (runtime.InterruptionR
 	if deleted {
 		return runtime.InterruptionPodDeleted, true
 	}
-	if signalled && pod.DeletionTimestamp != nil {
+	if killed && pod.DeletionTimestamp != nil {
 		return runtime.InterruptionPodDeleted, true
 	}
-	if signalled && pod.Annotations[preemptionAnnotation] == "true" {
+	if killed && pod.Annotations[preemptionAnnotation] == "true" {
 		return runtime.InterruptionPreempted, true
 	}
 	return "", false
@@ -169,6 +189,28 @@ func interruptionErrorForPod(pod *corev1.Pod, deleted, commandStarted bool, caus
 		CommandStarted: commandStarted,
 	}, cause)
 }
+
+// podDeletedInterruption is the interruption of a step whose pod a watch saw
+// deleted: classified by what the pod's last state shows took it, a plain
+// deletion otherwise. A step that was itself cancelled reports that instead.
+func podDeletedInterruption(ctx context.Context, pod *corev1.Pod, commandStarted bool, cause error) error {
+	return preferContextCancellation(ctx, interruptionErrorForPod(pod, true, commandStarted, cause))
+}
+
+// interruptedProcess is returned by Attach when the step's pod is already
+// known to have been lost: there is nothing to wait for, and nothing is run.
+type interruptedProcess struct {
+	id  string
+	err runtime.InterruptionError
+}
+
+func (p *interruptedProcess) ID() string { return p.id }
+
+func (p *interruptedProcess) Wait(context.Context) (runtime.ProcessResult, error) {
+	return runtime.ProcessResult{}, p.err
+}
+
+func (p *interruptedProcess) SetTTY(runtime.TTYSpec) error { return nil }
 
 func preferContextCancellation(ctx context.Context, err error) error {
 	var interruption runtime.InterruptionError

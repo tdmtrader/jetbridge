@@ -164,7 +164,8 @@ func (p *Process) pollUntilDone(ctx context.Context) (runtime.ProcessResult, err
 				// to surface the root cause.
 				writePodDiagnostics(pod, p.processIO.Stderr)
 				writeNodeDiagnostics(ctx, p.clientset, pod, p.processIO.Stderr)
-				return runtime.ProcessResult{}, fmt.Errorf("pod deleted externally: %s", pod.Status.Phase)
+				return runtime.ProcessResult{}, podDeletedInterruption(ctx, pod, commandMayHaveStarted(pod),
+					fmt.Errorf("pod deleted externally: %s", pod.Status.Phase))
 			}
 			return runtime.ProcessResult{}, err
 		}
