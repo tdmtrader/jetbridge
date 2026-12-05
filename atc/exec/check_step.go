@@ -313,6 +313,9 @@ func (step *CheckStep) runCheck(
 		StepResourceType: step.plan.Type,
 
 		CertsBindMount: true,
+
+		// Set when the check is run again after an interruption.
+		Repeat: runtime.RepeatFrom(ctx),
 	}
 	tracing.Inject(ctx, &containerSpec)
 

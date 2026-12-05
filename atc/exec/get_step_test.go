@@ -403,6 +403,16 @@ var _ = Describe("GetStep", func() {
 		})
 	})
 
+	Context("when the get is run again after an interruption", func() {
+		BeforeEach(func() {
+			ctx = runtime.WithRepeat(ctx, runtime.Repeat{Number: 2, LostNodes: []string{"spot-1", "spot-2"}})
+		})
+
+		It("tells the runtime which repeat this is and which nodes were lost", func() {
+			Expect(chosenContainer.Spec.Repeat).To(Equal(&runtime.Repeat{Number: 2, LostNodes: []string{"spot-1", "spot-2"}}))
+		})
+	})
+
 	It("runs with the correct ContainerSpec", func() {
 		Expect(chosenContainer.Spec).To(Equal(
 			&runtime.ContainerSpec{

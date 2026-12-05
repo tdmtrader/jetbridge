@@ -193,6 +193,9 @@ func (step *GetStep) run(ctx context.Context, state RunState, delegate GetDelega
 		Dir: resource.ResourcesDir("get"),
 
 		CertsBindMount: true,
+
+		// Set when the get is run again after an interruption.
+		Repeat: runtime.RepeatFrom(ctx),
 	}
 	tracing.Inject(ctx, &containerSpec)
 
