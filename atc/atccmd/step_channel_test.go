@@ -79,11 +79,21 @@ func TestTheStepChannelsFlagsAreCheckedAtStartupUnderJob(t *testing.T) {
 		"http, a generated key": {func(cmd *RunCommand) {
 			cmd.Kubernetes.StepEnvelopeURL, cmd.SessionSigningKeyGenerated = httpEnvelopeURL, true
 		}, ""},
-		"https, a generated key":     {func(cmd *RunCommand) { cmd.SessionSigningKeyGenerated = true }, "no --session-signing-key was given"},
-		"no port":                    {func(cmd *RunCommand) { cmd.Kubernetes.StepChannelBindPort = 0 }, "--kubernetes-step-channel-bind-port must be a port"},
-		"the web's port":             {func(cmd *RunCommand) { cmd.Kubernetes.StepChannelBindPort = 8080 }, "--kubernetes-step-channel-bind-port and --bind-port are both 8080"},
-		"the web's TLS port":         {func(cmd *RunCommand) { cmd.TLSBindPort = 8444 }, "--kubernetes-step-channel-bind-port and --tls-bind-port are both 8444"},
-		"the debug port":             {func(cmd *RunCommand) { cmd.DebugBindPort = 8444 }, "--kubernetes-step-channel-bind-port and --debug-bind-port are both 8444"},
+		"https, a generated key": {func(cmd *RunCommand) { cmd.SessionSigningKeyGenerated = true }, "no --session-signing-key was given"},
+		"no port":                {func(cmd *RunCommand) { cmd.Kubernetes.StepChannelBindPort = 0 }, "--kubernetes-step-channel-bind-port must be a port"},
+		"the web's port":         {func(cmd *RunCommand) { cmd.Kubernetes.StepChannelBindPort = 8080 }, "--kubernetes-step-channel-bind-port and --bind-port are both 8080"},
+		"the web's TLS port":     {func(cmd *RunCommand) { cmd.TLSBindPort = 8444 }, "--kubernetes-step-channel-bind-port and --tls-bind-port are both 8444"},
+		"the debug port":         {func(cmd *RunCommand) { cmd.DebugBindPort = 8444 }, "--kubernetes-step-channel-bind-port and --debug-bind-port are both 8444"},
+		"the Prometheus port": {func(cmd *RunCommand) {
+			cmd.Metrics.Prometheus.BindIP, cmd.Metrics.Prometheus.BindPort = "0.0.0.0", "8444"
+		}, "--kubernetes-step-channel-bind-port and --prometheus-bind-port are both 8444"},
+		"a Prometheus port with no IP listens nowhere": {func(cmd *RunCommand) { cmd.Metrics.Prometheus.BindPort = "8444" }, ""},
+		"another Prometheus port is no bar": {func(cmd *RunCommand) {
+			cmd.Metrics.Prometheus.BindIP, cmd.Metrics.Prometheus.BindPort = "0.0.0.0", "9391"
+		}, ""},
+		"http, a host no certificate can name": {func(cmd *RunCommand) {
+			cmd.Kubernetes.StepEnvelopeURL = "http://web_main.cicd.svc:8080/runtime/v1/step-envelope"
+		}, ""},
 		"no TLS port, no collision":  {func(cmd *RunCommand) { cmd.TLSBindPort = 0 }, ""},
 		"another TLS port is no bar": {func(cmd *RunCommand) { cmd.TLSBindPort = 443 }, ""},
 	} {
@@ -151,6 +161,57 @@ func TestTheRuntimeIsHandedTheTrustAnchorOnlyForAnHTTPSStepEnvelopeURL(t *testin
 	unnameable := stepChannelCommand(t, "https://*.cicd.svc:8444/runtime/v1/step-envelope")
 	if _, err := unnameable.assembleJetbridgeConfig(); err == nil || !strings.Contains(err.Error(), "--kubernetes-step-envelope-url") {
 		t.Errorf("a host no certificate can name: %v, want a refusal naming the flag", err)
+	}
+}
+
+// A web whose step envelope URL is plain HTTP sends no step pod to the
+// listener, so nothing about the listener keeps it from starting: with a host
+// no certificate can name, or no session signing key at all, it starts as it
+// did before there was a step channel. It does not listen, and says why.
+func TestAWebOnAPlainHTTPStepEnvelopeURLStartsWithoutAListenerItCannotCertify(t *testing.T) {
+	unnameable := stepChannelCommand(t, "http://web_main.cicd.svc:8080/runtime/v1/step-envelope")
+	keyless := stepChannelCommand(t, httpEnvelopeURL)
+	keyless.Auth.AuthFlags.SigningKey = nil
+	for name, cmd := range map[string]*RunCommand{"a host no certificate can name": unnameable, "no session signing key": keyless} {
+		t.Run(name, func(t *testing.T) {
+			if err := cmd.validateK8sRuntime(); err != nil {
+				t.Fatalf("refused at startup: %v", err)
+			}
+			if config, err := cmd.assembleJetbridgeConfig(); err != nil || config.StepChannelCA != "" {
+				t.Fatalf("the runtime was handed %q (%v), want no anchor and no error", config.StepChannelCA, err)
+			}
+			cmd.BindIP = flag.IP{IP: net.IPv4(127, 0, 0, 1)}
+			cmd.Kubernetes.StepChannelBindPort = freePort(t)
+			logger := lagertest.NewTestLogger("web")
+			runner, err := cmd.stepChannelServer(logger)
+			if err != nil {
+				t.Fatalf("the web would not start: %v", err)
+			}
+			process := ifrit.Background(runner)
+			select {
+			case <-process.Ready():
+			case err := <-process.Wait():
+				t.Fatalf("the member ended: %v", err)
+			case <-time.After(5 * time.Second):
+				t.Fatal("the member never became ready, and the web would not either")
+			}
+			if conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", cmd.Kubernetes.StepChannelBindPort), time.Second); err == nil {
+				conn.Close()
+				t.Error("something listens on the step channel's port")
+			}
+			if logged := string(logger.Buffer().Contents()); !strings.Contains(logged, "step-channel-not-listening") || strings.Contains(logged, "step-channel-listening") {
+				t.Errorf("the web did not say that it is not listening, and why: %s", logged)
+			}
+			process.Signal(os.Interrupt)
+			select {
+			case err := <-process.Wait():
+				if err != nil {
+					t.Errorf("stopped with %v", err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("the member did not stop when the web was told to")
+			}
+		})
 	}
 }
 
@@ -474,9 +535,12 @@ func TestTheStepChannelListenerFailsOnAHeldPortAndDrainsWhenStopped(t *testing.T
 	address, process, _ := listeningStepChannel(t, cmd)
 	envelope := "https://" + net.JoinHostPort(stepHost, "8444") + jetbridge.StepEnvelopePath
 
+	// Made here and not in the goroutine: a client that cannot be made
+	// fails the test where it can.
+	pod := stepPod(t, []byte(anchor), address, nil)
 	answered := make(chan string, 1)
 	go func() {
-		response, err := stepPod(t, []byte(anchor), address, nil).Get(envelope)
+		response, err := pod.Get(envelope)
 		if err != nil {
 			answered <- err.Error()
 			return
@@ -485,7 +549,13 @@ func TestTheStepChannelListenerFailsOnAHeldPortAndDrainsWhenStopped(t *testing.T
 		body, _ := io.ReadAll(response.Body)
 		answered <- string(body)
 	}()
-	<-entered
+	select {
+	case <-entered:
+	case got := <-answered:
+		t.Fatalf("the request never reached its handler: %s", got)
+	case <-time.After(10 * time.Second):
+		t.Fatal("the request never reached its handler")
+	}
 	process.Signal(os.Interrupt)
 	select {
 	case err := <-process.Wait():
