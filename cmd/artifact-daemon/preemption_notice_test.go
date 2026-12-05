@@ -2,8 +2,11 @@ package main
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -12,53 +15,174 @@ import (
 	"code.cloudfoundry.org/lager/v3/lagertest"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	apiruntime "k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
+)
+
+const (
+	testLabel          = "concourse.dev/artifact-cache"
+	testTerminateTaint = "cloud.google.com/impending-node-termination"
 )
 
 // gceMetadataDouble answers as the GCE metadata server does: only to a
-// request that carries Metadata-Flavor: Google, and with that header on its
-// own answer.
+// request that carries Metadata-Flavor: Google, with that header and an ETag
+// on its answer, and holding a wait_for_change request open until the value
+// changes or its timeout_sec runs out.
 type gceMetadataDouble struct {
 	*httptest.Server
-	mu     sync.Mutex
-	values map[string]string
-	asked  atomic.Int32
+	mu      sync.Mutex
+	values  map[string]string
+	version map[string]int
+	changed chan struct{}
+	asked   map[string]int
+	held    map[string]int
+	// failHeld makes this many held reads fail with a 503.
+	failHeld int
+	// holds is whether wait_for_change is honoured; a server that answers
+	// 400 to it does not.
+	holds bool
 }
 
 func newGCEMetadataDouble(t *testing.T) *gceMetadataDouble {
 	t.Helper()
-	double := &gceMetadataDouble{values: map[string]string{
-		"/computeMetadata/v1/instance/preempted":         "FALSE",
-		"/computeMetadata/v1/instance/maintenance-event": "NONE",
-	}}
+	double := &gceMetadataDouble{
+		values: map[string]string{
+			"/computeMetadata/v1/instance/preempted":         "FALSE",
+			"/computeMetadata/v1/instance/maintenance-event": "NONE",
+		},
+		version: map[string]int{}, asked: map[string]int{}, held: map[string]int{},
+		changed: make(chan struct{}), holds: true,
+	}
 	double.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		double.asked.Add(1)
 		if r.Header.Get("Metadata-Flavor") != "Google" {
 			w.WriteHeader(http.StatusForbidden)
 			return
 		}
+		path := r.URL.Path
 		double.mu.Lock()
-		value, ok := double.values[r.URL.Path]
+		double.asked[path]++
+		waiting := r.URL.Query().Get("wait_for_change") == "true"
+		if waiting {
+			double.held[path]++
+			if !double.holds {
+				double.mu.Unlock()
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			if double.failHeld > 0 {
+				double.failHeld--
+				double.mu.Unlock()
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+		}
+		for waiting {
+			if _, served := double.values[path]; !served || r.URL.Query().Get("last_etag") != strconv.Itoa(double.version[path]) {
+				break
+			}
+			changed := double.changed
+			double.mu.Unlock()
+			select {
+			case <-changed:
+			case <-r.Context().Done():
+				return
+			case <-time.After(2 * time.Second):
+				waiting = false
+			}
+			double.mu.Lock()
+		}
+		value, served := double.values[path]
+		etag := strconv.Itoa(double.version[path])
 		double.mu.Unlock()
-		if !ok {
+		if !served {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
 		w.Header().Set("Metadata-Flavor", "Google")
+		w.Header().Set("ETag", etag)
 		_, _ = w.Write([]byte(value))
 	}))
-	t.Cleanup(double.Close)
+	t.Cleanup(func() {
+		double.CloseClientConnections()
+		double.Close()
+	})
 	return double
 }
 
 func (d *gceMetadataDouble) set(key, value string) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	d.values["/computeMetadata/v1/instance/"+key] = value
+	path := "/computeMetadata/v1/instance/" + key
+	d.values[path] = value
+	d.version[path]++
+	close(d.changed)
+	d.changed = make(chan struct{})
+}
+
+func (d *gceMetadataDouble) unserve(key string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	delete(d.values, "/computeMetadata/v1/instance/"+key)
+}
+
+func (d *gceMetadataDouble) requests(key string) (asked, held int) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	path := "/computeMetadata/v1/instance/" + key
+	return d.asked[path], d.held[path]
 }
 
 func testGCEMetadata(url string) *GCEMetadata {
-	return &GCEMetadata{BaseURL: url, Client: &http.Client{Timeout: 2 * time.Second}, Interval: 10 * time.Millisecond}
+	return &GCEMetadata{BaseURL: url, Client: &http.Client{}, Interval: 10 * time.Millisecond, MaxBackoff: 40 * time.Millisecond}
+}
+
+// reports records what a source reported, in order.
+type reports struct {
+	mu   sync.Mutex
+	said []string
+}
+
+func (r *reports) report(source string, active bool, why string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.said = append(r.said, fmt.Sprintf("%s=%v", source, active))
+}
+
+// last is what source last reported: "true", "false", or "" for nothing yet.
+func (r *reports) last(source string) string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for i := len(r.said) - 1; i >= 0; i-- {
+		if len(r.said[i]) > len(source) && r.said[i][:len(source)+1] == source+"=" {
+			return r.said[i][len(source)+1:]
+		}
+	}
+	return ""
+}
+
+func eventually(t *testing.T, what string, ok func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !ok() {
+		if time.Now().After(deadline) {
+			t.Fatalf("never: %s", what)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func watchGCE(t *testing.T, metadata *GCEMetadata) *reports {
+	t.Helper()
+	said := &reports{}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		metadata.Watch(ctx, lagertest.NewTestLogger("gce"), said.report)
+	}()
+	t.Cleanup(func() { cancel(); <-done })
+	return said
 }
 
 func TestGCEMetadata_IsDetectedOnlyWhereTheMetadataServerAnswersAsGoogles(t *testing.T) {
@@ -85,95 +209,128 @@ func TestGCEMetadata_IsDetectedOnlyWhereTheMetadataServerAnswersAsGoogles(t *tes
 		t.Errorf("detection off GCE took %s", took)
 	}
 
-	// A metadata server that does not serve the key (one that proxies a
-	// subset) is no source of notice either.
+	// GKE's metadata server, which a pod behind Workload Identity reaches,
+	// serves a short list of keys and answers 404 for the rest.
 	partial := newGCEMetadataDouble(t)
-	partial.mu.Lock()
-	delete(partial.values, "/computeMetadata/v1/instance/preempted")
-	partial.mu.Unlock()
+	partial.unserve("preempted")
 	if testGCEMetadata(partial.URL).Detect(ctx) {
 		t.Error("a metadata server without instance/preempted was detected")
 	}
 }
 
-func awaitNotice(t *testing.T, metadata *GCEMetadata) (string, bool) {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	return metadata.AwaitNotice(ctx, lagertest.NewTestLogger("gce"))
+func TestGCEMetadata_ReportsPreemptionWhenTheInstanceIsPreempted(t *testing.T) {
+	double := newGCEMetadataDouble(t)
+	said := watchGCE(t, testGCEMetadata(double.URL))
+	eventually(t, "the watch reports that the instance is not preempted", func() bool { return said.last(gcePreemptedSource) == "false" })
+	double.set("preempted", "TRUE")
+	eventually(t, "the watch reports the preemption", func() bool { return said.last(gcePreemptedSource) == "true" })
 }
 
-func TestGCEMetadata_GivesNoticeWhenTheInstanceIsPreempted(t *testing.T) {
+// A live migration moves the machine and is no notice; a termination is, and
+// it is taken back when the event is over or was called off.
+func TestGCEMetadata_ReportsAHostMaintenanceTerminationAndItsEnd(t *testing.T) {
 	double := newGCEMetadataDouble(t)
-	go func() {
-		for double.asked.Load() < 4 {
-			time.Sleep(time.Millisecond)
-		}
-		double.set("preempted", "TRUE")
-	}()
-	source, noticed := awaitNotice(t, testGCEMetadata(double.URL))
-	if !noticed || source != "GCE metadata instance/preempted is TRUE" {
-		t.Fatalf("notice = %q, %v", source, noticed)
-	}
-}
-
-func TestGCEMetadata_GivesNoticeWhenHostMaintenanceWillTerminateTheInstance(t *testing.T) {
-	double := newGCEMetadataDouble(t)
-	double.set("maintenance-event", "TERMINATE_ON_HOST_MAINTENANCE")
-	source, noticed := awaitNotice(t, testGCEMetadata(double.URL))
-	if !noticed || source != "GCE metadata instance/maintenance-event is TERMINATE_ON_HOST_MAINTENANCE" {
-		t.Fatalf("notice = %q, %v", source, noticed)
-	}
-}
-
-func TestGCEMetadata_ALiveMigrationIsNoNotice(t *testing.T) {
-	double := newGCEMetadataDouble(t)
+	said := watchGCE(t, testGCEMetadata(double.URL))
 	double.set("maintenance-event", "MIGRATE_ON_HOST_MAINTENANCE")
-	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
-	defer cancel()
-	if source, noticed := testGCEMetadata(double.URL).AwaitNotice(ctx, lagertest.NewTestLogger("gce")); noticed {
-		t.Fatalf("notice = %q, want none: the machine is moved, not taken", source)
-	}
+	eventually(t, "the watch has read the migration", func() bool {
+		asked, _ := double.requests("maintenance-event")
+		return asked >= 3 && said.last(gceMaintenanceSource) == "false"
+	})
+	double.set("maintenance-event", "TERMINATE_ON_HOST_MAINTENANCE")
+	eventually(t, "the watch reports the termination", func() bool { return said.last(gceMaintenanceSource) == "true" })
+	double.set("maintenance-event", "NONE")
+	eventually(t, "the watch reports that the termination is over", func() bool { return said.last(gceMaintenanceSource) == "false" })
 }
 
-// A metadata server that stops answering mid-watch is asked again; it is not
-// a notice and does not end the watch.
-func TestGCEMetadata_AFailedReadIsNoNotice(t *testing.T) {
+// The watch holds a request open rather than asking in a loop, goes back to
+// holding after a held read failed, and stops asking for a key the server
+// does not serve.
+func TestGCEMetadata_HoldsItsReadsAndGoesBackToHoldingAfterAFailure(t *testing.T) {
 	double := newGCEMetadataDouble(t)
-	metadata := testGCEMetadata(double.URL)
-	double.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
-	defer cancel()
-	if source, noticed := metadata.AwaitNotice(ctx, lagertest.NewTestLogger("gce")); noticed {
-		t.Fatalf("notice = %q, want none", source)
+	double.mu.Lock()
+	double.failHeld = 1
+	double.mu.Unlock()
+	double.unserve("maintenance-event")
+	said := watchGCE(t, testGCEMetadata(double.URL))
+
+	eventually(t, "a held read after the failed one", func() bool { _, held := double.requests("preempted"); return held >= 2 })
+	time.Sleep(300 * time.Millisecond)
+	asked, held := double.requests("preempted")
+	if asked > 8 {
+		t.Errorf("instance/preempted was asked %d times (%d held) in a third of a second: the watch is polling, not holding", asked, held)
+	}
+	if asked, _ := double.requests("maintenance-event"); asked != 1 {
+		t.Errorf("a key that answered 404 was asked %d times, want once", asked)
+	}
+	// A failed read was no notice, and the watch still sees the change.
+	if said.last(gcePreemptedSource) == "true" {
+		t.Fatal("a failed read was reported as a preemption")
+	}
+	double.set("preempted", "TRUE")
+	eventually(t, "the watch reports the preemption", func() bool { return said.last(gcePreemptedSource) == "true" })
+}
+
+// A server that will not hold a request is asked plainly, at the watch's
+// interval, and still gives notice.
+func TestGCEMetadata_AsksPlainlyWhereTheServerWillNotHold(t *testing.T) {
+	double := newGCEMetadataDouble(t)
+	double.mu.Lock()
+	double.holds = false
+	double.mu.Unlock()
+	said := watchGCE(t, testGCEMetadata(double.URL))
+	eventually(t, "the watch gives up holding", func() bool { _, held := double.requests("preempted"); return held >= 3 })
+	double.set("preempted", "TRUE")
+	eventually(t, "the watch reports the preemption", func() bool { return said.last(gcePreemptedSource) == "true" })
+	if _, held := double.requests("preempted"); held > 4 {
+		t.Errorf("the watch asked to hold %d times of a server that refuses", held)
 	}
 }
 
-func TestNodeTerminationTaint_IsNoticeForTheDaemonsOwnNode(t *testing.T) {
+func setTaints(t *testing.T, client *fake.Clientset, name string, taints ...corev1.Taint) {
+	t.Helper()
+	node, err := client.CoreV1().Nodes().Get(context.Background(), name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	node.Spec.Taints = taints
+	if _, err := client.CoreV1().Nodes().Update(context.Background(), node, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+var terminateTaint = corev1.Taint{Key: testTerminateTaint, Effect: corev1.TaintEffectNoSchedule}
+
+func TestNodeTaint_ReportsTheTerminationTaintOnTheDaemonsOwnNodeAndItsRemoval(t *testing.T) {
 	client := fake.NewSimpleClientset(
 		&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "mine"}},
-		&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "other"},
-			Spec: corev1.NodeSpec{Taints: []corev1.Taint{{Key: "cloud.google.com/impending-node-termination", Effect: corev1.TaintEffectNoSchedule}}}},
+		&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "other"}, Spec: corev1.NodeSpec{Taints: []corev1.Taint{terminateTaint}}},
 	)
-	taints := &NodeTaintNotice{Client: client, Node: "mine", Interval: 10 * time.Millisecond}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
-	if source, noticed := taints.AwaitNotice(ctx, lagertest.NewTestLogger("taint")); noticed {
-		t.Fatalf("notice = %q for a node with no termination taint", source)
-	}
-	cancel()
-
-	go func() {
-		time.Sleep(50 * time.Millisecond)
-		node, _ := client.CoreV1().Nodes().Get(context.Background(), "mine", metav1.GetOptions{})
-		node.Spec.Taints = []corev1.Taint{{Key: "cloud.google.com/impending-node-termination", Effect: corev1.TaintEffectNoSchedule}}
-		_, _ = client.CoreV1().Nodes().Update(context.Background(), node, metav1.UpdateOptions{})
-	}()
-	ctx, cancel = context.WithTimeout(context.Background(), 5*time.Second)
+	said := &reports{}
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	source, noticed := taints.AwaitNotice(ctx, lagertest.NewTestLogger("taint"))
-	if !noticed || source != "node mine carries the taint cloud.google.com/impending-node-termination" {
-		t.Fatalf("notice = %q, %v", source, noticed)
+	go (&NodeTaintNotice{Client: client, Node: "mine", Interval: 10 * time.Millisecond}).Watch(ctx, lagertest.NewTestLogger("taint"), said.report)
+
+	eventually(t, "the watch reports no taint on its own node", func() bool { return said.last(nodeTaintSource) == "false" })
+	setTaints(t, client, "mine", terminateTaint)
+	eventually(t, "the watch reports the taint", func() bool { return said.last(nodeTaintSource) == "true" })
+	setTaints(t, client, "mine")
+	eventually(t, "the watch reports the taint gone", func() bool { return said.last(nodeTaintSource) == "false" })
+}
+
+// Every daemon in a cluster reads its node. The reads are spread, not struck
+// together on the interval.
+func TestNodeTaint_SpreadsItsReads(t *testing.T) {
+	watch := &NodeTaintNotice{Interval: 10 * time.Second}
+	seen := map[time.Duration]bool{}
+	for range 50 {
+		pause := watch.pause()
+		if pause < 8*time.Second || pause > 12*time.Second {
+			t.Fatalf("pause = %s, want within a fifth of the interval", pause)
+		}
+		seen[pause] = true
+	}
+	if len(seen) < 10 {
+		t.Errorf("50 pauses took %d distinct values: they are not spread", len(seen))
 	}
 }
 
@@ -190,62 +347,163 @@ func (e *evacuatorDouble) Evacuate(ctx context.Context) EvacuationResult {
 	return EvacuationResult{Mirrored: 2}
 }
 
-func TestOnNotice_TheDaemonWithdrawsItsNodeSaysSoOnItAndMirrorsWhatIsUnmirrored(t *testing.T) {
-	client := fake.NewSimpleClientset(&corev1.Node{ObjectMeta: metav1.ObjectMeta{
-		Name:   "mine",
-		Labels: map[string]string{"concourse.dev/artifact-cache": "ready", "kubernetes.io/hostname": "mine"},
-	}})
-	logger := lagertest.NewTestLogger("notice")
-	evacuator := &evacuatorDouble{}
-	handler := &NoticeHandler{
-		Logger:  logger,
-		Labeler: NewNodeLabeler(logger, client, "mine", "concourse.dev/artifact-cache"),
-		Mirror:  evacuator,
-		Window:  20 * time.Second,
-	}
-	before := time.Now().Add(-time.Second)
-	handler.Notice("a test")
-	// A second source saying the same is not a second notice.
-	handler.Notice("another")
-	handler.Wait()
+func labelledNode(name string) *corev1.Node {
+	return &corev1.Node{ObjectMeta: metav1.ObjectMeta{
+		Name: name, Labels: map[string]string{testLabel: "ready", "kubernetes.io/hostname": name},
+	}}
+}
 
-	node, err := client.CoreV1().Nodes().Get(context.Background(), "mine", metav1.GetOptions{})
+func testHandler(client *fake.Clientset, node string, evacuator Evacuator) *NoticeHandler {
+	logger := lagertest.NewTestLogger("notice")
+	return &NoticeHandler{
+		Logger: logger, Labeler: NewNodeLabeler(logger, client, node, testLabel), Mirror: evacuator,
+		Window: 2 * time.Second, RetryDelay: 5 * time.Millisecond, Refresh: time.Hour,
+	}
+}
+
+func nodeState(t *testing.T, client *fake.Clientset, name string) (labelled bool, notice string) {
+	t.Helper()
+	node, err := client.CoreV1().Nodes().Get(context.Background(), name, metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, labelled := node.Labels["concourse.dev/artifact-cache"]; labelled {
+	_, labelled = node.Labels[testLabel]
+	return labelled, node.Annotations[PreemptionNoticeAnnotation]
+}
+
+func TestOnNotice_TheDaemonWithdrawsItsNodeSaysSoOnItAndMirrorsWhatIsUnmirrored(t *testing.T) {
+	client := fake.NewSimpleClientset(labelledNode("mine"))
+	evacuator := &evacuatorDouble{}
+	handler := testHandler(client, "mine", evacuator)
+	defer handler.Close()
+	before := time.Now().Add(-time.Second)
+	handler.Report("a", true, "a test")
+	// A second source saying the same is not a second notice.
+	handler.Report("b", true, "another")
+	handler.Wait()
+
+	labelled, notice := nodeState(t, client, "mine")
+	if labelled {
 		t.Error("the node still carries the artifact-cache ready label: a new step can land on it")
 	}
+	node, _ := client.CoreV1().Nodes().Get(context.Background(), "mine", metav1.GetOptions{})
 	if node.Labels["kubernetes.io/hostname"] != "mine" {
 		t.Error("a label that is not the daemon's was removed")
 	}
-	at, err := time.Parse(time.RFC3339, node.Annotations[PreemptionNoticeAnnotation])
+	at, err := time.Parse(time.RFC3339, notice)
 	if err != nil || at.Before(before) || at.After(time.Now().Add(time.Second)) {
-		t.Errorf("the node's notice annotation = %q (%v), want the time of the notice", node.Annotations[PreemptionNoticeAnnotation], err)
+		t.Errorf("the node's notice annotation = %q (%v), want the time of the notice", notice, err)
 	}
 	if evacuator.calls.Load() != 1 {
 		t.Errorf("the mirror was evacuated %d times, want once", evacuator.calls.Load())
 	}
-	if window := time.Duration(evacuator.window.Load()); window <= 0 || window > 20*time.Second {
+	if window := time.Duration(evacuator.window.Load()); window <= 0 || window > 2*time.Second {
 		t.Errorf("the evacuation was given %s, want it bounded by the notice window", window)
+	}
+}
+
+// A notice holds only while a source gives it. A taint that is lifted, or a
+// maintenance event that ends, puts the node back.
+func TestOnNotice_TheNodeIsPutBackWhenEverySourceHasTakenItsNoticeBack(t *testing.T) {
+	client := fake.NewSimpleClientset(labelledNode("mine"))
+	evacuator := &evacuatorDouble{}
+	handler := testHandler(client, "mine", evacuator)
+	defer handler.Close()
+
+	handler.Report("a", true, "a test")
+	handler.Report("b", true, "another")
+	handler.Wait()
+	handler.Report("a", false, "")
+	handler.Wait()
+	if labelled, notice := nodeState(t, client, "mine"); labelled || notice == "" {
+		t.Fatalf("labelled = %v, notice = %q while one source still gives notice", labelled, notice)
+	}
+
+	handler.Report("b", false, "")
+	handler.Wait()
+	if labelled, notice := nodeState(t, client, "mine"); !labelled || notice != "" {
+		t.Fatalf("labelled = %v, notice = %q after every source took its notice back; want the node ready with no notice", labelled, notice)
+	}
+	if handler.Noticed() {
+		t.Error("the handler still holds a notice")
+	}
+
+	// And a later notice is a notice again.
+	handler.Report("a", true, "again")
+	handler.Wait()
+	if labelled, notice := nodeState(t, client, "mine"); labelled || notice == "" {
+		t.Fatalf("labelled = %v, notice = %q after a second notice", labelled, notice)
+	}
+	if evacuator.calls.Load() != 2 {
+		t.Errorf("the mirror was evacuated %d times, want once per notice", evacuator.calls.Load())
 	}
 }
 
 // The evacuation does not wait on the API server: a node that cannot be
 // patched is still evacuated.
 func TestOnNotice_AnUnpatchableNodeDoesNotStopTheEvacuation(t *testing.T) {
-	logger := lagertest.NewTestLogger("notice")
 	evacuator := &evacuatorDouble{}
-	handler := &NoticeHandler{
-		Logger:  logger,
-		Labeler: NewNodeLabeler(logger, fake.NewSimpleClientset(), "missing", "concourse.dev/artifact-cache"),
-		Mirror:  evacuator,
-		Window:  time.Second,
+	handler := testHandler(fake.NewSimpleClientset(), "missing", evacuator)
+	handler.Window = 100 * time.Millisecond
+	defer handler.Close()
+	evacuated := make(chan struct{})
+	go func() {
+		for evacuator.calls.Load() == 0 {
+			time.Sleep(time.Millisecond)
+		}
+		close(evacuated)
+	}()
+	handler.Report("a", true, "a test")
+	select {
+	case <-evacuated:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the mirror was never evacuated")
 	}
-	handler.Notice("a test")
 	handler.Wait()
-	if evacuator.calls.Load() != 1 {
-		t.Errorf("the mirror was evacuated %d times, want once", evacuator.calls.Load())
+}
+
+func TestOnNotice_AWithdrawalThatFailsIsTriedAgainWithinTheWindow(t *testing.T) {
+	client := fake.NewSimpleClientset(labelledNode("mine"))
+	var failures atomic.Int32
+	failures.Store(3)
+	client.PrependReactor("patch", "nodes", func(k8stesting.Action) (bool, apiruntime.Object, error) {
+		if failures.Add(-1) >= 0 {
+			return true, nil, errors.New("the API server is busy")
+		}
+		return false, nil, nil
+	})
+	handler := testHandler(client, "mine", &evacuatorDouble{})
+	defer handler.Close()
+	handler.Report("a", true, "a test")
+	handler.Wait()
+	if labelled, notice := nodeState(t, client, "mine"); labelled || notice == "" {
+		t.Fatalf("labelled = %v, notice = %q; want the node withdrawn once the patch got through", labelled, notice)
+	}
+}
+
+// While a notice holds, its time on the Node is kept fresh, so that a notice
+// given long ahead is still believed when the node goes.
+func TestOnNotice_TheNoticeIsWrittenAgainWhileItHolds(t *testing.T) {
+	client := fake.NewSimpleClientset(labelledNode("mine"))
+	var patches atomic.Int32
+	client.PrependReactor("patch", "nodes", func(k8stesting.Action) (bool, apiruntime.Object, error) {
+		patches.Add(1)
+		return false, nil, nil
+	})
+	handler := testHandler(client, "mine", &evacuatorDouble{})
+	handler.Refresh = 20 * time.Millisecond
+	defer handler.Close()
+	handler.Report("a", true, "a test")
+	eventually(t, "the notice is written again", func() bool { return patches.Load() >= 3 })
+	handler.Report("a", false, "")
+	handler.Wait()
+	settled := patches.Load()
+	time.Sleep(100 * time.Millisecond)
+	if patches.Load() != settled {
+		t.Error("the notice was written again after it was taken back")
+	}
+	if labelled, notice := nodeState(t, client, "mine"); !labelled || notice != "" {
+		t.Fatalf("labelled = %v, notice = %q", labelled, notice)
 	}
 }
 
@@ -256,7 +514,7 @@ func TestNodeLabeler_AddLabelClearsANoticeLeftOnTheNode(t *testing.T) {
 		Name:        "mine",
 		Annotations: map[string]string{PreemptionNoticeAnnotation: "2026-12-05T10:00:00Z", "other": "kept"},
 	}})
-	labeler := NewNodeLabeler(lagertest.NewTestLogger("labeler"), client, "mine", "concourse.dev/artifact-cache")
+	labeler := NewNodeLabeler(lagertest.NewTestLogger("labeler"), client, "mine", testLabel)
 	if err := labeler.AddLabel(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -264,7 +522,226 @@ func TestNodeLabeler_AddLabelClearsANoticeLeftOnTheNode(t *testing.T) {
 	if _, noticed := node.Annotations[PreemptionNoticeAnnotation]; noticed {
 		t.Error("the notice of an earlier machine is still on the node")
 	}
-	if node.Annotations["other"] != "kept" || node.Labels["concourse.dev/artifact-cache"] != "ready" {
+	if node.Annotations["other"] != "kept" || node.Labels[testLabel] != "ready" {
 		t.Errorf("node = %+v", node.ObjectMeta)
 	}
+}
+
+// ---------------------------------------------------------------------------
+// The wiring main.go uses
+// ---------------------------------------------------------------------------
+
+func startNotice(t *testing.T, client *fake.Clientset, mode string, metadata *GCEMetadata, evacuator Evacuator) (*PreemptionNotice, error) {
+	t.Helper()
+	logger := lagertest.NewTestLogger("wiring")
+	notice, err := StartPreemptionNotice(context.Background(), PreemptionNoticeConfig{
+		Logger: logger, Client: client, Node: "mine", Labeler: NewNodeLabeler(logger, client, "mine", testLabel),
+		GCEMode: mode, Metadata: metadata, TaintInterval: 10 * time.Millisecond,
+		Window: 2 * time.Second, RetryDelay: 5 * time.Millisecond, DetectDelay: 5 * time.Millisecond,
+	})
+	if err == nil {
+		notice.SetMirror(evacuator)
+		t.Cleanup(notice.Close)
+	}
+	return notice, err
+}
+
+func TestStart_ANodeWithNoNoticeIsLabelledAndWatched(t *testing.T) {
+	client := fake.NewSimpleClientset(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "mine"}})
+	double := newGCEMetadataDouble(t)
+	evacuator := &evacuatorDouble{}
+	if _, err := startNotice(t, client, "auto", testGCEMetadata(double.URL), evacuator); err != nil {
+		t.Fatal(err)
+	}
+	if labelled, notice := nodeState(t, client, "mine"); !labelled || notice != "" {
+		t.Fatalf("labelled = %v, notice = %q at start; want the node ready", labelled, notice)
+	}
+
+	// The taint watch runs.
+	setTaints(t, client, "mine", terminateTaint)
+	eventually(t, "the taint withdraws the node", func() bool { labelled, notice := nodeState(t, client, "mine"); return !labelled && notice != "" })
+	setTaints(t, client, "mine")
+	eventually(t, "the taint's removal puts the node back", func() bool { labelled, notice := nodeState(t, client, "mine"); return labelled && notice == "" })
+
+	// The metadata watch runs.
+	double.set("preempted", "TRUE")
+	eventually(t, "the preemption withdraws the node", func() bool { labelled, notice := nodeState(t, client, "mine"); return !labelled && notice != "" })
+	eventually(t, "the mirror is evacuated on each notice", func() bool { return evacuator.calls.Load() == 2 })
+}
+
+// A machine recreated under its old name can find the taint still on its
+// Node for a moment. The daemon does not advertise the node while the taint
+// is there, and does once it is gone.
+func TestStart_ADaemonThatStartsUnderTheTaintHoldsTheNodeBackUntilItIsLifted(t *testing.T) {
+	client := fake.NewSimpleClientset(&corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "mine"}, Spec: corev1.NodeSpec{Taints: []corev1.Taint{terminateTaint}},
+	})
+	if _, err := startNotice(t, client, "off", nil, &evacuatorDouble{}); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the node is marked and not advertised", func() bool { labelled, notice := nodeState(t, client, "mine"); return !labelled && notice != "" })
+	time.Sleep(50 * time.Millisecond)
+	if labelled, _ := nodeState(t, client, "mine"); labelled {
+		t.Fatal("the node was advertised while it still carried the termination taint")
+	}
+	setTaints(t, client, "mine")
+	eventually(t, "the node is advertised once the taint is lifted", func() bool { labelled, notice := nodeState(t, client, "mine"); return labelled && notice == "" })
+}
+
+// A daemon restarted inside its machine's last seconds does not advertise the
+// node again.
+func TestStart_ADaemonThatStartsOnAPreemptedMachineDoesNotAdvertiseIt(t *testing.T) {
+	client := fake.NewSimpleClientset(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "mine"}})
+	var labelled atomic.Bool
+	client.PrependReactor("patch", "nodes", func(action k8stesting.Action) (bool, apiruntime.Object, error) {
+		if patch := string(action.(k8stesting.PatchAction).GetPatch()); contains(patch, `"`+testLabel+`":"ready"`) {
+			labelled.Store(true)
+		}
+		return false, nil, nil
+	})
+	double := newGCEMetadataDouble(t)
+	double.set("preempted", "TRUE")
+	if _, err := startNotice(t, client, "auto", testGCEMetadata(double.URL), &evacuatorDouble{}); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the node carries the notice", func() bool { _, notice := nodeState(t, client, "mine"); return notice != "" })
+	if labelled.Load() {
+		t.Error("the node was advertised on a machine that is being preempted")
+	}
+}
+
+func TestStart_GCEPreemptionNoticeOffNeverAsksTheMetadataServer(t *testing.T) {
+	client := fake.NewSimpleClientset(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "mine"}})
+	double := newGCEMetadataDouble(t)
+	double.set("preempted", "TRUE")
+	if _, err := startNotice(t, client, "off", testGCEMetadata(double.URL), &evacuatorDouble{}); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if asked, _ := double.requests("preempted"); asked != 0 {
+		t.Errorf("the metadata server was asked %d times with the watch off", asked)
+	}
+	if labelled, notice := nodeState(t, client, "mine"); !labelled || notice != "" {
+		t.Errorf("labelled = %v, notice = %q; want the node ready: nothing was watched", labelled, notice)
+	}
+}
+
+func TestStart_AnUnknownGCEPreemptionNoticeModeIsRefusedBeforeTheNodeIsLabelled(t *testing.T) {
+	client := fake.NewSimpleClientset(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "mine"}})
+	if _, err := startNotice(t, client, "sometimes", nil, nil); err == nil {
+		t.Fatal("an unknown --gce-preemption-notice was accepted")
+	}
+	if labelled, _ := nodeState(t, client, "mine"); labelled {
+		t.Error("the node was labelled by a daemon that refused its flags")
+	}
+}
+
+// Off Compute Engine nothing answers: the daemon labels its node and goes on.
+func TestStart_OffGCETheNodeIsLabelledAndOnlyTheTaintIsWatched(t *testing.T) {
+	client := fake.NewSimpleClientset(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "mine"}})
+	gone := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	gone.Close()
+	if _, err := startNotice(t, client, "auto", testGCEMetadata(gone.URL), &evacuatorDouble{}); err != nil {
+		t.Fatal(err)
+	}
+	if labelled, _ := nodeState(t, client, "mine"); !labelled {
+		t.Fatal("the node was not labelled off GCE")
+	}
+	setTaints(t, client, "mine", terminateTaint)
+	eventually(t, "the taint still withdraws the node", func() bool { labelled, _ := nodeState(t, client, "mine"); return !labelled })
+}
+
+func shuttingDownNode(name string) *corev1.Node {
+	node := labelledNode(name)
+	node.Status.Conditions = []corev1.NodeCondition{{
+		Type: corev1.NodeReady, Status: corev1.ConditionFalse, Reason: "KubeletNotReady", Message: "node is shutting down",
+	}}
+	return node
+}
+
+// SIGTERM reaches the daemon when its node shuts down and when its DaemonSet
+// is rolled. Only the first is a notice, and the Node says which it is.
+func TestStop_ADaemonStoppedWhileItsNodeShutsDownSaysSoOnTheNode(t *testing.T) {
+	client := fake.NewSimpleClientset(shuttingDownNode("mine"))
+	evacuator := &evacuatorDouble{}
+	notice, err := startNotice(t, client, "off", nil, evacuator)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	notice.Stopping(ctx)
+	if labelled, said := nodeState(t, client, "mine"); labelled || said == "" {
+		t.Fatalf("labelled = %v, notice = %q; want the node marked as being taken", labelled, said)
+	}
+	if evacuator.calls.Load() != 1 {
+		t.Errorf("the mirror was evacuated %d times, want once", evacuator.calls.Load())
+	}
+}
+
+func TestStop_ADaemonStoppedByARolloutSaysNothingOnTheNode(t *testing.T) {
+	node := labelledNode("mine")
+	node.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue, Reason: "KubeletReady"}}
+	client := fake.NewSimpleClientset(node)
+	notice, err := startNotice(t, client, "off", nil, &evacuatorDouble{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	started := time.Now()
+	notice.Stopping(ctx)
+	if _, said := nodeState(t, client, "mine"); said != "" {
+		t.Fatalf("notice = %q on a node that is not shutting down: a rollout marked it as being taken", said)
+	}
+	if took := time.Since(started); took > 3*time.Second {
+		t.Errorf("a rollout's stop waited %s on the node", took)
+	}
+}
+
+// A stopping daemon does not put its node back: the taint going while the
+// daemon stops is no reason to advertise a node whose daemon is leaving.
+func TestStop_AStoppedDaemonNoLongerPutsItsNodeBack(t *testing.T) {
+	client := fake.NewSimpleClientset(&corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "mine"}, Spec: corev1.NodeSpec{Taints: []corev1.Taint{terminateTaint}},
+	})
+	notice, err := startNotice(t, client, "off", nil, &evacuatorDouble{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the node carries the notice", func() bool { _, said := nodeState(t, client, "mine"); return said != "" })
+	notice.Stopping(context.Background())
+	setTaints(t, client, "mine")
+	time.Sleep(100 * time.Millisecond)
+	if labelled, _ := nodeState(t, client, "mine"); labelled {
+		t.Error("a stopping daemon advertised its node")
+	}
+}
+
+// drainMirror is what main does with the mirror when the daemon is told to
+// stop: what failed before is tried once more.
+func TestDrainMirror_TriesAgainWhatFailedBeforeItStops(t *testing.T) {
+	peer := newEvacuationPeer(t)
+	mirror := newEvacuationMirror(t, peer, 2, "h-1/out")
+	peer.refuse.Store(true)
+	mirror.Trigger(context.Background(), "h-1/out")
+	eventually(t, "the refused mirror settles as failed", func() bool { return mirrorFailed(mirror, "h-1/out") })
+	peer.refuse.Store(false)
+
+	drainMirror(context.Background(), lagertest.NewTestLogger("drain"), mirror)
+	if peer.got("h-1/out") != 1 {
+		t.Errorf("the output whose mirror had failed reached the peer %d times, want once", peer.got("h-1/out"))
+	}
+	if mirror.pool.Submit(func() {}) {
+		t.Error("the mirror still takes work after it was drained")
+	}
+}
+
+func contains(s, sub string) bool {
+	for i := 0; i+len(sub) <= len(s); i++ {
+		if s[i:i+len(sub)] == sub {
+			return true
+		}
+	}
+	return false
 }
