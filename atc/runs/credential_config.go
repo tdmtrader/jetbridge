@@ -3,24 +3,29 @@ package runs
 import (
 	"context"
 	"fmt"
-	"io"
 	"regexp"
 	"time"
 
 	"github.com/concourse/concourse/hangar/executioncontrol"
 )
 
-// SessionTransport addresses a previously admitted execution. It creates no
-// worker and receives credentials only after the Run commits its one-use claim.
-type SessionTransport interface {
-	ExecBoundSession(context.Context, string, executioncontrol.Acknowledgement, time.Duration, []string, io.Reader, io.Writer) error
+// CredentialTransport delivers an already-claimed credential to the Pod and
+// process the retained start names, on the node of that name. It creates no
+// worker, and is called only after the Run has committed its one-use claim.
+//
+// nil means the worker acknowledged readiness for runID and the Pod was still
+// that Pod afterwards. The Pod is given at most lifetime from its start. The
+// credential is the caller's: a transport keeps no reference to it once it
+// returns, and puts it in no error, log line or Kubernetes object.
+type CredentialTransport interface {
+	DeliverCredential(ctx context.Context, node string, start executioncontrol.Acknowledgement,
+		runID int, lifetime time.Duration, credential []byte) error
 }
 
 // CredentialHandoffConfig is trusted startup configuration, never request data.
 type CredentialHandoffConfig struct {
-	Source         SessionTransport
-	Helper, Socket string
-	Lifetime       time.Duration
+	Transport CredentialTransport
+	Lifetime  time.Duration
 	// WorkerImages are the only images a credential may be delivered into,
 	// each a digest-qualified reference (repository@sha256:...). The Run's
 	// snapshotted result producer must declare exactly docker:///<pin> as its

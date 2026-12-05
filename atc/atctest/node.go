@@ -21,7 +21,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -50,17 +49,17 @@ const (
 // Run client and the web node, not the adapters that produce the answers:
 // jetbridge.OutputDrain and OutputSource.ExecBoundSession run against a real
 // API server (envtest) in the Brine features bound-session and
-// hangar-recovery. This harness does not prove kubelet termination or exec
-// stdin delivery. The answers:
+// hangar-recovery. This harness does not prove kubelet termination or the
+// delivery of a credential into a Pod. The answers:
 //   - which node serves the output plane and under what name (node
 //     resolution for uploads, result reads and captures):
 //     always this one;
 //   - that the producing Pod's containers have all terminated before its step
 //     directory is sealed: the harness declares it, through the daemon's
 //     standalone --pod-terminations-dir, once its producer has exited;
-//   - the kubelet exec that carries a credential stream into the producing
-//     Pod's helper (runs.SessionTransport): the bytes are received and the
-//     helper's acknowledgement is answered, or refused on demand.
+//   - the transport that carries a credential into the producing Pod
+//     (runs.CredentialTransport): the bytes are received and the worker's
+//     readiness is acknowledged, or the delivery is refused on demand.
 //
 // Everything the web node decides about those answers -- authorization,
 // claims, readiness, seals, publication -- is production code.
@@ -82,8 +81,11 @@ type node struct {
 	mu        sync.Mutex
 	delivered map[int][]byte
 	attempts  map[int]int
-	// refused reports whether the kubelet exec into a Run's producer fails.
+	// refused reports whether the delivery into a Run's producer fails.
 	refused func(runID int) bool
+	// watching, when set, is called inside each delivery with the credential
+	// exactly as the transport was handed it.
+	watching func(runID int, credential []byte)
 }
 
 func startNode(conn db.DbConn) (n *node, err error) {
@@ -227,39 +229,33 @@ func (n *node) terminate(pod executioncontrol.PodUID) error {
 	return os.WriteFile(filepath.Join(n.terminations, string(pod)), nil, 0o600)
 }
 
-// ExecBoundSession stands for the kubelet exec into the producing Pod: the
-// helper receives the credential stream and acknowledges readiness for its
-// Run, exactly as jb-review-worker auth-handoff prints it. For a team given to
-// RefuseDelivery the exec fails after the stream was sent.
-func (n *node) ExecBoundSession(_ context.Context, node string, start executioncontrol.Acknowledgement, _ time.Duration, command []string, stdin io.Reader, stdout io.Writer) error {
+// DeliverCredential stands for the credential transport into the producing
+// Pod (runs.CredentialTransport): the worker receives the credential and
+// acknowledges readiness for its Run. For a team given to RefuseDelivery the
+// delivery fails after the credential was sent. What is kept is a copy: the
+// credential itself is the Run's, which clears it.
+func (n *node) DeliverCredential(_ context.Context, node string, start executioncontrol.Acknowledgement, runID int, _ time.Duration, credential []byte) error {
 	if node != nodeName || start.NodeUID != n.uid || start.Kind != executioncontrol.AcknowledgementStart {
 		return errors.New("no such producing Pod on this node")
 	}
-	runID := 0
-	for i, arg := range command {
-		if arg == "--run-id" && i+1 < len(command) {
-			runID, _ = strconv.Atoi(command[i+1])
-		}
-	}
-	if len(command) < 2 || command[1] != "auth-handoff" || runID < 1 {
-		return fmt.Errorf("unexpected session command %v", command)
-	}
-	data, err := io.ReadAll(stdin)
-	if err != nil {
-		return err
+	if runID < 1 {
+		return fmt.Errorf("unexpected Run %d", runID)
 	}
 	refused := n.refused(runID)
 	n.mu.Lock()
 	n.attempts[runID]++
 	if !refused {
-		n.delivered[runID] = data
+		n.delivered[runID] = append([]byte(nil), credential...)
 	}
+	watching := n.watching
 	n.mu.Unlock()
-	if refused {
-		return errors.New("the exec stream was severed")
+	if watching != nil {
+		watching(runID, credential)
 	}
-	_, err = fmt.Fprintf(stdout, "{\"run_id\":%d,\"status\":\"ready\"}\n", runID)
-	return err
+	if refused {
+		return errors.New("the delivery was severed")
+	}
+	return nil
 }
 
 // hold plays the producing Pod's capture control init: it presents the

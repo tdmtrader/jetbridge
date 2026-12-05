@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/concourse/concourse/atc"
@@ -91,5 +92,50 @@ func TestARunIsDrivenToAPublishedResult(t *testing.T) {
 	}
 	if files["result.json"] != `{"ok":true}` {
 		t.Fatalf("the served result is not what the producer published: %v", files)
+	}
+}
+
+// The one-use claim is committed before the transport is handed anything, and
+// the credential the transport was handed is cleared once the handoff returns:
+// a transport that fails has still spent the claim, and nothing it kept a
+// reference to holds the credential afterwards.
+func TestACredentialIsClaimedBeforeItIsDeliveredAndClearedAfter(t *testing.T) {
+	p := atctest.Get(t)
+	team := p.NewTeam(t)
+	p.Install(t, team, "work", producerTemplate("outcome"))
+	run := p.Admit(t, team, "work")
+	client := p.Client(t)
+	session := p.URL + "/api/v2/teams/" + team + "/pipelines/work/runs/" + strconv.Itoa(run.Number) + "/credentials/outcome"
+	p.Start(t, team, "work", run.Number, "outcome")
+
+	const credential = `{"synthetic":"owner-auth"}`
+	var handed []byte
+	var during atc.RunCredentialSession
+	var seen string
+	p.WatchDeliveries(t, func(runID int, delivered []byte) {
+		if runID != run.ID {
+			return
+		}
+		handed, seen = delivered, string(delivered)
+		get(t, client, session, &during)
+	})
+
+	response, err := client.Post(session, "application/json", strings.NewReader(credential))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	var after atc.RunCredentialSession
+	if response.StatusCode != http.StatusOK || json.NewDecoder(response.Body).Decode(&after) != nil || after.Status != "ready" {
+		t.Fatalf("the handoff: HTTP %d, %+v", response.StatusCode, after)
+	}
+	if seen != credential {
+		t.Fatalf("the transport was handed %q", seen)
+	}
+	if during.Status != "claimed" {
+		t.Fatalf("the session was %q while the transport held the credential; the claim must be committed first", during.Status)
+	}
+	if len(handed) != len(credential) || strings.Trim(string(handed), "\x00") != "" {
+		t.Fatalf("the credential the transport was handed was not cleared: %q", handed)
 	}
 }

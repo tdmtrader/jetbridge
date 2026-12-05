@@ -236,7 +236,11 @@ func exerciseRunCredential(in RunOutputRuntime, mode string, rec *brine.Recorder
 	case "a tag-only pin":
 		pins = []string{strings.SplitN(brineCredentialWorkerImage, "@", 2)[0] + ":latest"}
 	}
-	port.SetCredentialHandoffConfig(runs.CredentialHandoffConfig{Source: source, Helper: change.Binaries.Worker, Socket: socket, Lifetime: time.Minute, WorkerImages: pins})
+	transport, err := jetbridge.NewExecCredentialTransport(source, change.Binaries.Worker, socket)
+	if err != nil {
+		return err
+	}
+	port.SetCredentialHandoffConfig(runs.CredentialHandoffConfig{Transport: transport, Lifetime: time.Minute, WorkerImages: pins})
 	if httpAuth != nil {
 		err = exerciseCredentialHTTP(in, httpAuth, basePort, strings.TrimPrefix(mode, "HTTP "), rec)
 		_ = worker.Process.Signal(os.Interrupt)

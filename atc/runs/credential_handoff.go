@@ -1,14 +1,10 @@
 package runs
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
-	"path/filepath"
-	"strconv"
 	"time"
 
 	"github.com/concourse/concourse/atc"
@@ -88,7 +84,7 @@ func (a *admitter) HandoffCredentials(ctx context.Context, ref TemplateRef, prin
 		return target.RunCredentialSession, err
 	}
 	config := a.credentialHandoff
-	if config.Source == nil || !filepath.IsAbs(config.Helper) || !filepath.IsAbs(config.Socket) || config.Lifetime <= 0 || config.Lifetime > 32*time.Minute {
+	if config.Transport == nil || config.Lifetime <= 0 || config.Lifetime > 32*time.Minute {
 		return target.RunCredentialSession, ErrCredentialDelivery
 	}
 	data, err := io.ReadAll(io.LimitReader(input, 65537))
@@ -100,12 +96,8 @@ func (a *admitter) HandoffCredentials(ctx context.Context, ref TemplateRef, prin
 	if err != nil || !target.ClaimedNow {
 		return target.RunCredentialSession, err
 	}
-	var response credentialResponse
-	command := []string{config.Helper, "auth-handoff", "--socket", config.Socket, "--run-id", strconv.Itoa(target.RunID)}
-	if err = config.Source.ExecBoundSession(ctx, target.NodeName, *target.Start, config.Lifetime, command, bytes.NewReader(data), &response); err != nil {
-		return target.RunCredentialSession, ErrCredentialDelivery
-	}
-	if string(response.data) != fmt.Sprintf("{\"run_id\":%d,\"status\":\"ready\"}\n", target.RunID) {
+	// The claim is spent from here: a delivery that fails is never retried.
+	if err = config.Transport.DeliverCredential(ctx, target.NodeName, *target.Start, target.RunID, config.Lifetime, data); err != nil {
 		return target.RunCredentialSession, ErrCredentialDelivery
 	}
 	// A disconnected caller does not erase an observed worker acknowledgement.
@@ -125,14 +117,4 @@ func (a *admitter) HandoffCredentials(ctx context.Context, ref TemplateRef, prin
 	}
 	target.Status = "ready"
 	return target.RunCredentialSession, nil
-}
-
-type credentialResponse struct{ data []byte }
-
-func (w *credentialResponse) Write(p []byte) (int, error) {
-	if len(w.data)+len(p) > 128 {
-		return 0, io.ErrShortWrite
-	}
-	w.data = append(w.data, p...)
-	return len(p), nil
 }
