@@ -846,6 +846,18 @@ var _ = Describe("An exact execution on the job step runtime", func() {
 			_, err := harness.Client.RecordStart(ctx, identity, pod, "supervisor-v1:/tmp/jb-exact-elsewhere")
 			Expect(err).ToNot(HaveOccurred())
 		}),
+		// A runtime switch whose leftover is already gone: the exec runtime
+		// started the execution in a pause pod, and that pod was deleted
+		// before the job web came to the step. The job web finds nothing of
+		// the other runtime's under the step's name, so it makes a step Job.
+		// The ledger still holds the start, for the pod that is gone, and
+		// that is the fence: the Job's pod is served no envelope, its command
+		// does not run, the step errors, and the execution stays as it was,
+		// open, for a Run's cancellation to judge.
+		Entry("executing in a pause pod the exec runtime started and that is gone", func(executioncontrol.PodUID) {
+			_, err := harness.Client.RecordStart(ctx, identity, "uid-pause-pod-that-is-gone", "supervisor-v1:/tmp/jb-exact-elsewhere")
+			Expect(err).ToNot(HaveOccurred())
+		}),
 		Entry("finished", func(pod executioncontrol.PodUID) {
 			_, err := harness.Client.RecordStart(ctx, identity, pod, "supervisor-v1:/tmp/jb-exact-elsewhere")
 			Expect(err).ToNot(HaveOccurred())
