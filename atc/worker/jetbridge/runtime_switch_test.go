@@ -30,7 +30,7 @@ import (
 // exec'd or deleted for it (runtime_switch.go). Each direction is one web on
 // one runtime meeting what a web on the other left: a pause pod of the
 // step's name, or a step Job of it with its pod.
-var _ = Describe("a step in flight when the step runtime changes", func() {
+var _ = Describe("a step the other step runtime started", func() {
 	const (
 		handle = "switched-handle"
 		jobUID = types.UID("left-job-uid")
@@ -43,6 +43,13 @@ var _ = Describe("a step in flight when the step runtime changes", func() {
 
 		witnessMu sync.Mutex
 		witnesses []executioncontrol.Acknowledgement
+
+		// backend is the storage backend the next web's containers get; a
+		// step Job's answer is read through it.
+		backend StorageBackend
+		// listing is the process's memory of a Role that cannot list step
+		// Jobs, shared by the next web's containers.
+		listing *StepJobListing
 	)
 	executionID := executioncontrol.ExecutionID(fmt.Sprintf("%08x-cccc-4ccc-8ccc-cccccccccccc", os.Getpid()))
 	identity := executioncontrol.Identity{ExecutionID: executionID, Fence: 1}
@@ -57,6 +64,7 @@ var _ = Describe("a step in flight when the step runtime changes", func() {
 		})
 		executor = &countingExecutor{}
 		witnesses = nil
+		backend, listing = nil, nil
 	})
 
 	// web is a web on one step runtime with a step of one kind, exact or not.
@@ -76,8 +84,9 @@ var _ = Describe("a step in flight when the step runtime changes", func() {
 			transport = executor
 		}
 		metadata := db.ContainerMetadata{Type: kind, PipelineName: "p", JobName: "j", BuildName: "1", StepName: "s"}
-		container := newContainer(handle, metadata, spec, nil, clientset, config, "worker", transport, nil, nil, stepPodIdentities{}, false, false)
+		container := newContainer(handle, metadata, spec, nil, clientset, config, "worker", transport, nil, backend, stepPodIdentities{}, false, false)
 		container.envelopes = NewStepEnvelopes()
+		container.stepJobListing = listing
 		if exact {
 			container.outputControls = staticOutputControls{control: harness.Client}
 			container.recordWitness = func(_ context.Context, witness executioncontrol.Acknowledgement) error {
@@ -125,13 +134,47 @@ var _ = Describe("a step in flight when the step runtime changes", func() {
 
 	// attachOrRun is what the engine does with a step it finds in a build it
 	// resumes: attach, and run when there is nothing to attach to.
-	attachOrRun := func(container *Container) error {
+	// stdout is what the last attachOrRun's step was handed on its stdout.
+	var stdout *bytes.Buffer
+	resume := func(container *Container) (runtime.Process, error) {
 		if _, err := container.Attach(ctx, handle, runtime.ProcessIO{}); err == nil {
-			return errors.New("Attach answered for a step the other runtime started")
+			return nil, errors.New("Attach answered for a step the other runtime started")
 		}
-		_, err := container.Run(ctx, runtime.ProcessSpec{ID: handle, Path: "/bin/sh", Args: []string{"-c", "true"}},
-			runtime.ProcessIO{Stdout: &bytes.Buffer{}, Stderr: &bytes.Buffer{}})
+		stdout = &bytes.Buffer{}
+		return container.Run(ctx, runtime.ProcessSpec{ID: handle, Path: "/bin/sh", Args: []string{"-c", "true"}},
+			runtime.ProcessIO{Stdout: stdout, Stderr: &bytes.Buffer{}})
+	}
+	attachOrRun := func(container *Container) error {
+		process, err := resume(container)
+		if err == nil && process != nil {
+			return errors.New("the step was answered")
+		}
 		return err
+	}
+	// reported is the exit a step that finished under the other runtime is
+	// answered with: no error, nothing to wait for.
+	reported := func(container *Container) int {
+		GinkgoHelper()
+		process, err := resume(container)
+		Expect(err).ToNot(HaveOccurred())
+		result, err := process.Wait(ctx)
+		Expect(err).ToNot(HaveOccurred())
+		return result.ExitStatus
+	}
+	// annotateLeftPod writes on the other runtime's pod of the step.
+	leftPodOf := func(d string, container *Container) string {
+		if d == StepRuntimeJob {
+			return container.podName + "-abcde"
+		}
+		return container.podName
+	}
+	updateLeftPod := func(name string, change func(*corev1.Pod)) {
+		GinkgoHelper()
+		pod, err := clientset.CoreV1().Pods("test-ns").Get(ctx, name, metav1.GetOptions{})
+		Expect(err).ToNot(HaveOccurred())
+		change(pod)
+		_, err = clientset.CoreV1().Pods("test-ns").Update(ctx, pod, metav1.UpdateOptions{})
+		Expect(err).ToNot(HaveOccurred())
 	}
 	// untouched is the cluster after the refusal: nothing written since the
 	// leftover was made, and nothing exec'd.
@@ -178,7 +221,34 @@ var _ = Describe("a step in flight when the step runtime changes", func() {
 					Expect(writesSince(mark)).To(BeEmpty())
 					Expect(executor.calls.Load()).To(BeZero())
 				})
+
+				It(fmt.Sprintf("reports an ordinary %s that had finished under the %s runtime from the exit status on its pod", kind, d.madeBy), func() {
+					container := web(d.thisWeb, kind, false)
+					d.leave(container.podName)
+					updateLeftPod(leftPodOf(d.madeBy, container), func(pod *corev1.Pod) {
+						pod.Annotations = map[string]string{exitStatusAnnotationKey: "2", resourceResultAnnotationKey: `{"version":{"ref":"v1"}}`}
+					})
+					mark := len(clientset.Actions())
+
+					Expect(reported(container)).To(Equal(2))
+					properties, err := container.Properties()
+					Expect(err).ToNot(HaveOccurred())
+					Expect(properties).To(HaveKeyWithValue(resourceResultPropertyName, `{"version":{"ref":"v1"}}`),
+						"the result the finished step left beside its exit status was not kept")
+					Expect(writesSince(mark)).To(BeEmpty())
+					Expect(executor.calls.Load()).To(BeZero())
+				})
 			}
+
+			It("refuses an ordinary step whose exit status is not a number", func() {
+				container := web(d.thisWeb, db.ContainerTypeTask, false)
+				d.leave(container.podName)
+				updateLeftPod(leftPodOf(d.madeBy, container), func(pod *corev1.Pod) {
+					pod.Annotations = map[string]string{exitStatusAnnotationKey: "done"}
+				})
+				var refusal *otherRuntimeStepError
+				Expect(errors.As(attachOrRun(container), &refusal)).To(BeTrue())
+			})
 
 			Describe("an exact execution", func() {
 				var (
@@ -236,18 +306,173 @@ var _ = Describe("a step in flight when the step runtime changes", func() {
 					Expect(classification()).To(Equal(executioncontrol.ClassificationNeverStarted))
 				})
 
-				It("retains in the Run an outcome the node already holds, so the execution is closed", func() {
-					setUp(db.ContainerTypeTask)
+				for _, kind := range []db.ContainerType{db.ContainerTypeTask, db.ContainerTypeGet} {
+					It(fmt.Sprintf("reports a finished %s from the outcome the node holds, which the Run retains", kind), func() {
+						setUp(kind)
+						_, err := harness.Client.RecordStart(ctx, identity, leftPod, d.process)
+						Expect(err).ToNot(HaveOccurred())
+						outcome, err := harness.Client.RecordOutcome(ctx, identity, executioncontrol.AcknowledgementFinish, executioncontrol.ExitOutcome{ExitCode: 3})
+						Expect(err).ToNot(HaveOccurred())
+
+						Expect(reported(container)).To(Equal(3))
+						Expect(witnesses).To(ConsistOf(outcome))
+						Expect(stdout.String()).To(BeEmpty(), "a failed command was handed an answer")
+						Expect(writesSince(mark)).To(BeEmpty())
+						Expect(executor.calls.Load()).To(BeZero())
+					})
+				}
+
+				It("hands a get that had succeeded its answer where this web can read it, and errors it with its outcome recorded where it cannot", func() {
+					answers := &answerDaemon{log: &eventLog{}, key: stepAnswerKey(handle)}
+					answers.hold(resourceAnswer)
+					backend = answers.backend(clientset)
+					setUp(db.ContainerTypeGet)
 					_, err := harness.Client.RecordStart(ctx, identity, leftPod, d.process)
 					Expect(err).ToNot(HaveOccurred())
-					outcome, err := harness.Client.RecordOutcome(ctx, identity, executioncontrol.AcknowledgementFinish, executioncontrol.ExitOutcome{ExitCode: 3})
+					outcome, err := harness.Client.RecordOutcome(ctx, identity, executioncontrol.AcknowledgementFinish, executioncontrol.ExitOutcome{ExitCode: 0})
 					Expect(err).ToNot(HaveOccurred())
 
-					err = refused()
-					Expect(err).ToNot(MatchError(ErrExactOutcomeUnresolved))
-					Expect(err).To(MatchError(ContainSubstring("exit 3")))
+					if d.madeBy == StepRuntimeJob {
+						// A step Job's answer is in the answer directory, which
+						// the artifact daemon serves to either runtime's web.
+						Expect(reported(container)).To(Equal(0))
+						Expect(stdout.String()).To(Equal(resourceAnswer))
+					} else {
+						// A pause pod's is in its exit journal, and only an exec
+						// reads that.
+						_, err := resume(container)
+						Expect(err).To(MatchError(errExactAnswerUnread))
+						Expect(errors.Is(err, ErrExactOutcomeUnresolved)).To(BeFalse(), "a recorded outcome was reported unresolved: %v", err)
+						Expect(stdout.String()).To(BeEmpty())
+						Expect(answers.reads()).To(BeZero())
+					}
 					Expect(witnesses).To(ConsistOf(outcome))
+					Expect(writesSince(mark)).To(BeEmpty())
+					Expect(executor.calls.Load()).To(BeZero())
 				})
+
+				if d.madeBy == StepRuntimeJob {
+					// The outcome of a step Job's command is on its pod, in the
+					// API: the exec runtime's web reads it as a Run's recovery
+					// does, and closes an execution that had ended.
+					endLeftPod := func(exit int32, record string, change func(*corev1.Pod)) {
+						GinkgoHelper()
+						updateLeftPod(leftPodOf(d.madeBy, container), func(pod *corev1.Pod) {
+							pod.Status.Phase = corev1.PodSucceeded
+							if exit != 0 {
+								pod.Status.Phase = corev1.PodFailed
+							}
+							pod.Status.ContainerStatuses = []corev1.ContainerStatus{{
+								Name:  mainContainerName,
+								State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: exit, Message: record}},
+							}}
+							if change != nil {
+								change(pod)
+							}
+						})
+						mark = len(clientset.Actions())
+					}
+					closedWith := func() int {
+						GinkgoHelper()
+						classified, err := harness.Client.Classify(ctx, identity)
+						Expect(err).ToNot(HaveOccurred())
+						Expect(closedOutcome(classified)).To(BeTrue(), "the execution is %s", classified.Classification)
+						return classified.Acknowledgement.Outcome.ExitCode
+					}
+
+					It("closes and reports an execution whose command had ended, from the launcher's record on its pod", func() {
+						setUp(db.ContainerTypeTask)
+						start, err := harness.Client.RecordStart(ctx, identity, leftPod, d.process)
+						Expect(err).ToNot(HaveOccurred())
+						endLeftPod(5, `{"exit":5}`, nil)
+
+						Expect(reported(container)).To(Equal(5))
+						Expect(closedWith()).To(Equal(5))
+						Expect(witnesses).To(HaveLen(2))
+						Expect(witnesses[0]).To(Equal(start), "the Run did not retain the start before the outcome was recorded")
+						Expect(witnesses[1].Kind).To(Equal(executioncontrol.AcknowledgementFinish))
+						Expect(writesSince(mark)).To(BeEmpty())
+						Expect(executor.calls.Load()).To(BeZero())
+					})
+
+					It("closes an execution whose command was stopped with its pod, and reports the interruption", func() {
+						setUp(db.ContainerTypeTask)
+						_, err := harness.Client.RecordStart(ctx, identity, leftPod, d.process)
+						Expect(err).ToNot(HaveOccurred())
+						endLeftPod(0, `{"exit":0,"stopped_by":15}`, func(pod *corev1.Pod) { pod.Status.Reason = "Evicted" })
+
+						_, err = resume(container)
+						interruption, interrupted := runtime.InterruptionOf(err)
+						Expect(interrupted).To(BeTrue(), "the step's error is not an interruption: %v", err)
+						Expect(interruption.Reason).To(Equal(runtime.InterruptionEvicted))
+						Expect(closedWith()).To(Equal(143))
+					})
+
+					It("reports the interruption a web noted on the Job of a closed execution whose pod is gone", func() {
+						setUp(db.ContainerTypeTask)
+						_, err := harness.Client.RecordStart(ctx, identity, leftPod, d.process)
+						Expect(err).ToNot(HaveOccurred())
+						_, err = harness.Client.RecordOutcome(ctx, identity, executioncontrol.AcknowledgementFinish, executioncontrol.ExitOutcome{ExitCode: 143})
+						Expect(err).ToNot(HaveOccurred())
+						Expect(noteInterruptionOnJob(ctx, clientset, "test-ns", container.podName, jobUID,
+							runtime.Interruption{Reason: runtime.InterruptionNodeLost, Pod: "lost-pod", Node: "node-1", CommandStarted: true})).To(Succeed())
+						Expect(clientset.CoreV1().Pods("test-ns").Delete(ctx, leftPodOf(d.madeBy, container), metav1.DeleteOptions{})).To(Succeed())
+						// With no pod, the node asked is the one the Run bound.
+						container.containerSpec.ExecutionControl.Node = &runtime.ExecutionNode{Name: "node-1", UID: executioncontrol.NodeUID(harnessNodeUID)}
+
+						_, err = resume(container)
+						interruption, interrupted := runtime.InterruptionOf(err)
+						Expect(interrupted).To(BeTrue(), "the step's error is not an interruption: %v", err)
+						Expect(interruption.Reason).To(Equal(runtime.InterruptionNodeLost))
+						Expect(interruption.Pod).To(Equal("lost-pod"))
+					})
+
+					DescribeTable("leaves unresolved, and writes nothing for, an execution whose ended command proves nothing",
+						func(exit int32, record string, startedAs executioncontrol.ProcessIdentity) {
+							setUp(db.ContainerTypeTask)
+							_, err := harness.Client.RecordStart(ctx, identity, leftPod, startedAs)
+							Expect(err).ToNot(HaveOccurred())
+							endLeftPod(exit, record, nil)
+
+							Expect(refused()).To(MatchError(ErrExactOutcomeUnresolved))
+							Expect(classification()).To(Equal(executioncontrol.ClassificationExecuting))
+							Expect(witnesses).To(BeEmpty())
+						},
+						Entry("the launcher left no record", int32(137), "", jobProcessIdentity(jobUID)),
+						Entry("the launcher's record disagrees with the exit", int32(1), `{"exit":0}`, jobProcessIdentity(jobUID)),
+						Entry("the start names another Job", int32(0), `{"exit":0}`, jobProcessIdentity("another-job-uid")),
+					)
+
+					It("answers a finished capture-selected task from its capture node's outcome at Attach, the same result", func() {
+						setUp(db.ContainerTypeTask)
+						container.containerSpec.ExecutionControl.Capture = &runtime.DurableOutputCapture{
+							Node: "node-1", NodeUID: executioncontrol.NodeUID(harnessNodeUID),
+						}
+						_, err := harness.Client.RecordStart(ctx, identity, leftPod, d.process)
+						Expect(err).ToNot(HaveOccurred())
+						_, err = harness.Client.RecordOutcome(ctx, identity, executioncontrol.AcknowledgementFinish, executioncontrol.ExitOutcome{ExitCode: 4})
+						Expect(err).ToNot(HaveOccurred())
+
+						// Attach's released-capture recovery (process_control.go)
+						// answers before Run is reached; the rule defers to it.
+						process, err := container.Attach(ctx, handle, runtime.ProcessIO{})
+						Expect(err).ToNot(HaveOccurred())
+						result, err := process.Wait(ctx)
+						Expect(err).ToNot(HaveOccurred())
+						Expect(result.ExitStatus).To(Equal(4))
+						// That path gives back a pause pod of the step's name, and
+						// there is none: the Job and its pod are as they were.
+						Expect(writesSince(mark)).To(Or(BeEmpty(), ConsistOf("delete pods")))
+						_, err = clientset.CoreV1().Pods("test-ns").Get(ctx, leftPodOf(d.madeBy, container), metav1.GetOptions{})
+						Expect(err).ToNot(HaveOccurred(), "the step Job's pod was deleted")
+						_, err = clientset.BatchV1().Jobs("test-ns").Get(ctx, container.podName, metav1.GetOptions{})
+						Expect(err).ToNot(HaveOccurred(), "the step Job was deleted")
+						Expect(executor.calls.Load()).To(BeZero())
+
+						// And Run, were it reached, says the same.
+						Expect(reported(web(d.thisWeb, db.ContainerTypeTask, true))).To(Equal(4))
+					})
+				}
 
 				It("leaves unresolved an execution whose outcome the Run could not retain", func() {
 					setUp(db.ContainerTypeTask)
@@ -342,6 +567,21 @@ var _ = Describe("a step in flight when the step runtime changes", func() {
 		pods, listErr := clientset.CoreV1().Pods("test-ns").List(ctx, metav1.ListOptions{})
 		Expect(listErr).ToNot(HaveOccurred())
 		Expect(pods.Items).To(BeEmpty())
+	})
+
+	It("under exec, asks a Role that cannot list step Jobs once for the whole process", func() {
+		listing = &StepJobListing{}
+		lists := 0
+		clientset.PrependReactor("list", "jobs", func(k8stesting.Action) (bool, k8sruntime.Object, error) {
+			lists++
+			return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "batch", Resource: "jobs"}, "", errors.New("no list"))
+		})
+		for range 3 {
+			container := web(StepRuntimeExec, db.ContainerTypeTask, false)
+			_, err := container.Run(ctx, runtime.ProcessSpec{Path: "/bin/sh"}, runtime.ProcessIO{Stdout: &bytes.Buffer{}, Stderr: &bytes.Buffer{}})
+			Expect(err).ToNot(HaveOccurred())
+		}
+		Expect(lists).To(Equal(1))
 	})
 
 	It("under exec, runs the step when its Role cannot list step Jobs: such a deployment made none", func() {

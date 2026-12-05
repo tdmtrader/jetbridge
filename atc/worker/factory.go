@@ -52,6 +52,9 @@ type DefaultFactory struct {
 	// K8sStepEnvelopes is the job step runtime's envelope store, shared with
 	// the web's step envelope handler.
 	K8sStepEnvelopes *jetbridge.StepEnvelopes
+	// K8sStepJobListing is the process's memory of a Role that cannot list
+	// step Jobs, shared by every worker it builds.
+	K8sStepJobListing *jetbridge.StepJobListing
 }
 
 func (f DefaultFactory) NewWorker(logger lager.Logger, dbWorker db.Worker) runtime.Worker {
@@ -70,5 +73,6 @@ func (f DefaultFactory) newK8sWorker(dbWorker db.Worker) *jetbridge.Worker {
 		StepPodPipelines:  f.K8sStepPodPipelines,
 		StepEnvelopes:     f.K8sStepEnvelopes,
 		TaskCaches:        f.DB.TaskCacheFactory,
+		StepJobListing:    f.K8sStepJobListing,
 	})
 }

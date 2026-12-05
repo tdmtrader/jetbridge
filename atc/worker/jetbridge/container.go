@@ -107,6 +107,9 @@ type Container struct {
 	// envelopes is where the job step runtime registers a step's envelope
 	// for its pod to fetch. Nil on the exec runtime.
 	envelopes *StepEnvelopes
+	// stepJobListing is the process's memory of a Role that cannot list step
+	// Jobs (runtime_switch.go). Nil asks every time.
+	stepJobListing *StepJobListing
 
 	// excludedNodes are the nodes a repeat's pod is kept off: the nodes that
 	// took the step's earlier runs (prepareRepeat). Empty for a first run.
@@ -277,8 +280,9 @@ func (c *Container) Run(ctx context.Context, spec runtime.ProcessSpec, io runtim
 	// runtime, and is not this web's to run beside (runtime_switch.go). A
 	// looked-up container makes no pod, so it has nothing to refuse.
 	if !c.lookedUp {
-		if err = c.refuseJobRuntimeStep(ctx); err != nil {
-			return nil, err
+		var finished runtime.Process
+		if finished, err = c.jobRuntimeStep(ctx, processID, io); finished != nil || err != nil {
+			return finished, err
 		}
 	}
 
@@ -654,9 +658,16 @@ func (c *Container) createPod(ctx context.Context, processSpec runtime.ProcessSp
 	return c.createStepPod(ctx, pod)
 }
 
-// pauseCommand is the shell command used by pause pods. It sleeps
-// indefinitely and exits cleanly on SIGTERM so the pod can be stopped.
+// pauseCommand is the shell command used by pause pods. It sleeps for
+// pausePodLifetime and exits cleanly on SIGTERM so the pod can be stopped.
 const pauseCommand = "trap 'exit 0' TERM; sleep 86400 & wait"
+
+// pausePodLifetime is how long a pause pod can be exec'd into: its sleep.
+// After it the pause container has exited, nothing execs into the pod, and
+// an exit journal in it is never read again. A step is over long before
+// that; a pause pod the job step runtime's web was left with is not
+// (runtime_switch.go), and its exact execution can be closed only until then.
+const pausePodLifetime = 86400 * time.Second
 
 // createPausePod creates a Pod that runs indefinitely (pause mode) so that
 // Process.Wait can exec the real command via the PodExecutor with full

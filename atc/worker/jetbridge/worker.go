@@ -33,6 +33,7 @@ type Worker struct {
 	outputControls    OutputControlResolver
 	executionPreparer ExecutionPreparer
 	stepEnvelopes     *StepEnvelopes
+	stepJobListing    *StepJobListing
 	taskCaches        db.TaskCacheFactory
 
 	// identities resolves which ServiceAccount a container's pods run as.
@@ -85,6 +86,10 @@ type WorkerDeps struct {
 	// container mounts; the row's id is part of the cache's node directory
 	// (stableCacheKey), so deleting the row empties the cache everywhere.
 	TaskCaches db.TaskCacheFactory
+	// StepJobListing is shared by every worker of the process, so a Role
+	// that cannot list step Jobs is met once (runtime_switch.go). Nil asks
+	// before every exec-runtime step.
+	StepJobListing *StepJobListing
 }
 
 // NewWorker creates a Worker backed by the given Kubernetes clientset, with
@@ -119,6 +124,7 @@ func NewWorker(dbWorker db.Worker, clientset kubernetes.Interface, config Config
 		executionPreparer: deps.ExecutionPreparer,
 		stepEnvelopes:     deps.StepEnvelopes,
 		taskCaches:        deps.TaskCaches,
+		stepJobListing:    deps.StepJobListing,
 		identities: stepPodIdentities{
 			grants:         config.StepPodGrants,
 			builds:         deps.StepPodBuilds,
@@ -214,6 +220,7 @@ func (w *Worker) FindOrCreateContainer(
 		container.taskCacheIDs = taskCacheIDs
 		container.outputControls = w.outputControls
 		container.envelopes = w.stepEnvelopes
+		container.stepJobListing = w.stepJobListing
 		w.bindStartCheck(container, owner)
 		// A step run again after an interruption: what its lost run left is
 		// removed before anything is attached to (interruption_repeat.go).
@@ -238,6 +245,7 @@ func (w *Worker) FindOrCreateContainer(
 	container.taskCacheIDs = taskCacheIDs
 	container.outputControls = w.outputControls
 	container.envelopes = w.stepEnvelopes
+	container.stepJobListing = w.stepJobListing
 	w.bindStartCheck(container, owner)
 	if err := container.prepareRepeat(ctx); err != nil {
 		return nil, nil, err

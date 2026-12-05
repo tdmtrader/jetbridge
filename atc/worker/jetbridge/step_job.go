@@ -680,14 +680,14 @@ func lagerData(c *Container) map[string]any {
 // only once it has passed re-admission, so a pod still waiting for its
 // envelope starts nothing the privilege gate refuses.
 func (c *Container) runAsJob(ctx context.Context, spec runtime.ProcessSpec, pio runtime.ProcessIO) (runtime.Process, error) {
-	// A pause pod of this step's name was made by a web on the exec step
-	// runtime, and is not this web's to run beside (runtime_switch.go).
-	if err := c.refuseExecRuntimeStep(ctx); err != nil {
-		return nil, err
-	}
 	processID := c.handle
 	if spec.ID != "" {
 		processID = spec.ID
+	}
+	// A pause pod of this step's name was made by a web on the exec step
+	// runtime, and is not this web's to run beside (runtime_switch.go).
+	if finished, err := c.execRuntimeStep(ctx, processID, pio); finished != nil || err != nil {
+		return finished, err
 	}
 	var stdin []byte
 	if pio.Stdin != nil {
