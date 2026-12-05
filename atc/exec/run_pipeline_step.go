@@ -158,6 +158,9 @@ func (step *RunPipelineStep) run(ctx context.Context, state RunState, delegate R
 	var (
 		spentAll func()
 		followed string
+		// inPlace counts and says, once the port has answered with a run,
+		// that it is one admitted in place of an interrupted one.
+		inPlace func()
 	)
 	for readmission := 0; ; readmission++ {
 		admitted, err := step.admitter.AdmitChildRun(ctx, ChildRunRequest{
@@ -183,7 +186,12 @@ func (step *RunPipelineStep) run(ctx context.Context, state RunState, delegate R
 			// A later attempt of the step already has its run: this attempt
 			// is over, and is being run again by a web that restarted.
 			// Nothing is admitted for it beside that run. The step fails,
-			// so the later attempt is come to and attaches to its own.
+			// so that the later attempt is come to and attaches to its
+			// own. `attempts:` does not always come to it: it makes no
+			// further attempt when the build already says a lost run may
+			// be alive, or when the pods of this attempt are not known
+			// dead, and the later attempt's run is then followed by no
+			// step (ADR-0017 records it as not closed).
 			fmt.Fprintf(stderr, "a later attempt of this step already has its run; no run is admitted for this attempt\n")
 			delegate.Finished(logger, false)
 
@@ -258,6 +266,11 @@ func (step *RunPipelineStep) run(ctx context.Context, state RunState, delegate R
 			return false, err
 		}
 
+		if inPlace != nil {
+			inPlace()
+			inPlace = nil
+		}
+
 		verb := "admitted"
 		if admitted.Replayed {
 			// A rerun of this build, or a second web node tracking it, arrives
@@ -326,12 +339,18 @@ func (step *RunPipelineStep) run(ctx context.Context, state RunState, delegate R
 			spent := shared.spent(step.planID, readmission)
 			why := step.notReadmitted(*lost)
 			if why == "" && spent < atc.InterruptedRunReadmissions {
-				shared.admitted(step.planID)
-				fmt.Fprintf(stdout, "run #%d was lost with %s; admitting another run in its place (%d of %d)\n",
-					admitted.Number, runLostWith(*lost), spent+1, atc.InterruptedRunReadmissions)
-				logger.Info("readmitting-interrupted-child-run", lager.Data{
-					"run": admitted.RunID, "interruption": lost, "readmission": spent + 1,
-				})
+				// Counted and said once the port has admitted it, or found
+				// it: the port may hold the call for an earlier attempt's
+				// run, or admit nothing because a later attempt has its own.
+				number, runID, with := admitted.Number, admitted.RunID, runLostWith(*lost)
+				inPlace = func() {
+					shared.admitted(step.planID)
+					fmt.Fprintf(stdout, "run #%d was lost with %s; admitting another run in its place (%d of %d)\n",
+						number, with, spent+1, atc.InterruptedRunReadmissions)
+					logger.Info("readmitting-interrupted-child-run", lager.Data{
+						"run": runID, "interruption": lost, "readmission": spent + 1,
+					})
+				}
 				continue
 			}
 			if why == "" {

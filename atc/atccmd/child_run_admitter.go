@@ -139,6 +139,24 @@ func (a childRunAdmitter) ObserveChildRun(ctx context.Context, req exec.ChildRun
 	}, nil
 }
 
+func (a childRunAdmitter) ChildRunsOfBuild(ctx context.Context, req exec.BuildChildRunsRequest) ([]exec.ChildRunStatus, error) {
+	statuses, err := a.service.RunsOfBuild(ctx, req.BuildID, req.Principal)
+	if err != nil {
+		return nil, err
+	}
+	children := make([]exec.ChildRunStatus, len(statuses))
+	for i, status := range statuses {
+		children[i] = exec.ChildRunStatus{
+			RunID:                 status.Run.ID,
+			Number:                status.Run.Number,
+			Status:                status.Status,
+			CancellationRequested: status.CancellationRequested,
+			Interruption:          status.Interruption,
+		}
+	}
+	return children, nil
+}
+
 func (a childRunAdmitter) CancelChildRun(ctx context.Context, req exec.ChildRunCancellation) error {
 	return a.service.Cancel(ctx, req.RunID, req.Principal, req.Reason)
 }

@@ -312,6 +312,55 @@ func (s *Service) Observe(ctx context.Context, runID int, principal runs.Princip
 	return s.admitter.ObserveRun(ctx, runID, principal)
 }
 
+// RunsOfBuild reads the last run of every call the build made, in the order
+// the calls were first made, through the port and as the principal. It is
+// what a build has by way of child runs whatever its plan reached this time:
+// the calls are this package's record, written with each admission. A build
+// that made no call has none, and the port is not asked.
+func (s *Service) RunsOfBuild(ctx context.Context, buildID int, principal runs.Principal) ([]runs.RunStatus, error) {
+	runIDs, err := s.lastRuns(ctx, buildID)
+	if err != nil {
+		return nil, err
+	}
+	statuses := make([]runs.RunStatus, 0, len(runIDs))
+	for _, runID := range runIDs {
+		status, err := s.admitter.ObserveRun(ctx, runID, principal)
+		if err != nil {
+			return nil, err
+		}
+		statuses = append(statuses, status)
+	}
+	return statuses, nil
+}
+
+func (s *Service) lastRuns(ctx context.Context, buildID int) ([]int, error) {
+	tx, err := s.admitter.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	rows, err := tx.QueryContext(ctx, `
+		SELECT DISTINCT ON (c.id) i.run_id FROM composition_calls c
+		JOIN composition_iterations i ON i.call_id = c.id
+		WHERE c.build_id = $1
+		ORDER BY c.id, i.ordinal DESC
+	`, buildID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var runIDs []int
+	for rows.Next() {
+		var runID int
+		if err := rows.Scan(&runID); err != nil {
+			return nil, err
+		}
+		runIDs = append(runIDs, runID)
+	}
+	return runIDs, rows.Err()
+}
+
 // Cancel asks the port to stop a child run. It is nil for a run already being
 // cancelled or already finished, as the port is.
 func (s *Service) Cancel(ctx context.Context, runID int, principal runs.Principal, reason string) error {

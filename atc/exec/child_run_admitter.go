@@ -120,6 +120,23 @@ type ChildRunObservation struct {
 	Principal runs.Principal
 }
 
+// BuildChildRuns reads what a build has by way of child runs, from the
+// port's own record of the build's calls: the last run of each. The engine
+// asks it as a build finishes, because what its steps left with it in memory
+// (LostRuns.StoppedChildRuns) ends with the web, and a plan run again does
+// not always reach the step that would leave it again. The web's adapter
+// over the composition service is the one implementation.
+type BuildChildRuns interface {
+	ChildRunsOfBuild(context.Context, BuildChildRunsRequest) ([]ChildRunStatus, error)
+}
+
+// BuildChildRunsRequest is a build asking after its own child runs, as
+// itself.
+type BuildChildRunsRequest struct {
+	BuildID   int
+	Principal runs.Principal
+}
+
 // ChildRunStatus is a child run's status as the step reads it: running until
 // the run publishes a terminal status, then that status for good.
 // CancellationRequested says a stop has been asked for while the run may

@@ -26,16 +26,16 @@ type attemptsPort struct {
 	// ends is how the run of each readmission of each attempt ends.
 	ends map[atc.PlanID][]exec.ChildRunStatus
 
-	// superseded is the attempts a later attempt already has a run for: the
-	// port admits nothing for them.
-	superseded map[atc.PlanID]bool
+	// superseded is the attempts a later attempt already has a run for, and
+	// how many runs each has of its own: the port admits no more for them.
+	superseded map[atc.PlanID]int
 
 	admitted []string
 	runs     []exec.ChildRunStatus
 }
 
 func (p *attemptsPort) AdmitChildRun(_ context.Context, request exec.ChildRunRequest) (exec.ChildRun, error) {
-	if p.superseded[request.PlanID] && len(request.Before) > 0 {
+	if has, over := p.superseded[request.PlanID]; over && request.Readmission >= has && len(request.Before) > 0 {
 		return exec.ChildRun{Superseded: true}, nil
 	}
 	if request.ReattachOnly {
@@ -123,7 +123,7 @@ var _ = Describe("attempts over a waited run_pipeline step", func() {
 	// and attaches to its own.
 	Context("when the port says a later attempt of the step already has a run", func() {
 		BeforeEach(func() {
-			port.superseded = map[atc.PlanID]bool{"first": true}
+			port.superseded = map[atc.PlanID]int{"first": 0}
 			port.ends["first"] = []exec.ChildRunStatus{succeeded}
 			port.ends["second"] = []exec.ChildRunStatus{succeeded}
 		})
@@ -133,6 +133,24 @@ var _ = Describe("attempts over a waited run_pipeline step", func() {
 			Expect(stepOk).To(BeTrue())
 			Expect(port.admitted).To(Equal([]string{"second"}))
 			Expect(lostRuns.MayBeAlive()).To(BeFalse())
+		})
+	})
+
+	// The earlier attempt, run again, has its interrupted Run and asks for
+	// one in its place; the port admits none. Nothing was admitted, so
+	// nothing is counted against the step: the later attempt has the two it
+	// always had.
+	Context("when the port says so of a run in place of the earlier attempt's interrupted one", func() {
+		BeforeEach(func() {
+			port.superseded = map[atc.PlanID]int{"first": 1}
+			port.ends["first"] = []exec.ChildRunStatus{interrupted()}
+			port.ends["second"] = []exec.ChildRunStatus{interrupted(), interrupted(), succeeded}
+		})
+
+		It("counts nothing for the run that was not admitted", func() {
+			Expect(stepErr).NotTo(HaveOccurred())
+			Expect(port.admitted).To(Equal([]string{"first", "second", "second", "second"}))
+			Expect(stepOk).To(BeTrue())
 		})
 	})
 
