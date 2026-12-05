@@ -437,7 +437,6 @@ var _ = Describe("An exact execution on the job step runtime", func() {
 				},
 			}, nil, clientset, config, "worker", nil, nil, nil, stepPodIdentities{}, false, false)
 			web.envelopes = NewStepEnvelopes()
-			web.routeExactExecutionsToJobRuntime()
 			web.outputControls = staticOutputControls{control: ordered}
 			web.recordWitness = func(_ context.Context, witness executioncontrol.Acknowledgement) error {
 				witnessMu.Lock()

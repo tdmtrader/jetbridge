@@ -315,7 +315,6 @@ func TestLiveJobRuntimeExactTask(t *testing.T) {
 		deps.OutputControls = controls
 		deps.ExecutionPreparer = preparer
 	})
-	worker.RouteExactExecutionsToJobRuntimeForTesting()
 	namespace := liveTestNamespace()
 
 	handle := "live-job-exact-" + time.Now().Format("150405")
@@ -432,7 +431,6 @@ func TestLiveJobRuntimeExactTaskStop(t *testing.T) {
 		deps.OutputControls = controls
 		deps.ExecutionPreparer = preparer
 	})
-	worker.RouteExactExecutionsToJobRuntimeForTesting()
 	namespace := liveTestNamespace()
 
 	handle := "live-job-exact-stop-" + time.Now().Format("150405")
@@ -585,7 +583,6 @@ func (f *liveExactJobFixture) web(t *testing.T, preparer *exactExecutionPreparer
 		deps.OutputControls = f.controls
 		deps.ExecutionPreparer = preparer
 	})
-	worker.RouteExactExecutionsToJobRuntimeForTesting()
 	return worker
 }
 

@@ -88,7 +88,6 @@ func TestAnExactExecutionTheGateNoLongerAdmitsIsLeftWhereItIs(t *testing.T) {
 		container := newContainer("exact-job-handle", metadata, exactSpec(), nil, clientset, config, "worker",
 			nil, nil, nil, identities, true, false)
 		container.envelopes = NewStepEnvelopes()
-		container.routeExactExecutionsToJobRuntime()
 		container.outputControls = staticOutputControls{}
 		suspended := true
 		job := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: container.podName, Namespace: "test-ns", UID: "exact-job"},
@@ -124,7 +123,6 @@ func TestAnExactExecutionTheGateNoLongerAdmitsIsLeftWhereItIs(t *testing.T) {
 		container := newContainer("exact-foreign-handle", metadata, exactSpec(), nil, clientset, config, "worker",
 			nil, nil, nil, identities, true, false)
 		container.envelopes = NewStepEnvelopes()
-		container.routeExactExecutionsToJobRuntime()
 		container.outputControls = staticOutputControls{}
 		suspended := true
 		job := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: container.podName, Namespace: "test-ns", UID: "foreign-job",
@@ -158,7 +156,6 @@ func TestAnExactExecutionTheGateNoLongerAdmitsIsLeftWhereItIs(t *testing.T) {
 		container := newContainer("exact-waiting-handle", metadata, exactSpec(), nil, clientset, config, "worker",
 			nil, nil, nil, identities, true, false)
 		container.envelopes = NewStepEnvelopes()
-		container.routeExactExecutionsToJobRuntime()
 		container.outputControls = staticOutputControls{}
 		running := false
 		job := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: container.podName, Namespace: "test-ns", UID: "exact-waiting-job"},

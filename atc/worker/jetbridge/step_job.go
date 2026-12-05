@@ -92,21 +92,19 @@ const (
 
 // exactExecution reports whether this container's step is a Run-owned exact
 // execution: admitted under an execution control envelope on a worker whose
-// output plane is reachable. Such a step still runs on the exec runtime,
-// unless a test routed exact executions to the job runtime (jobRuntime).
+// output plane is reachable. It runs on whichever step runtime the web is
+// configured with (jobRuntime); what differs under the job runtime is in
+// exact_job_wait.go.
 func (c *Container) exactExecution() bool {
 	return c.containerSpec.ExecutionControl != nil && c.outputControls != nil
 }
 
-// jobRuntime reports whether this container runs its step as a Job.
-//
-// An exact execution does only where exactExecutionsOnJobRuntime is set, and
-// then whatever its kind: a task, check, get or put. That gate is read here
-// and nowhere else -- everything past it asks exactExecution -- and only a
-// test binary can set it: nothing in this package does, and the setters live
-// in _test files (exact_job_routing_test.go, live_exact_controls_test.go).
+// jobRuntime reports whether this container runs its step as a Job: every
+// step the web starts under the job step runtime does, an ordinary step and a
+// Run-owned exact execution of any kind alike. A looked-up container is the
+// exception: it is a pod someone else started, reached for fly intercept.
 func (c *Container) jobRuntime() bool {
-	return c.config.StepRuntime == StepRuntimeJob && !c.lookedUp && (!c.exactExecution() || c.exactExecutionsOnJobRuntime)
+	return c.config.StepRuntime == StepRuntimeJob && !c.lookedUp
 }
 
 // answerComesWithOutcome reports whether this container's step is an exact
