@@ -580,6 +580,14 @@ func (b *inMemoryCheckBuild) IsAbortedInDB() (bool, error) {
 // on its interval.
 func (b *inMemoryCheckBuild) NoteLostRunMayBeAlive() error { return nil }
 
+// EndedRunExecutionPlans is empty: a check has no exact execution.
+func (b *inMemoryCheckBuild) EndedRunExecutionPlans() (map[atc.PlanID]bool, error) {
+	return nil, nil
+}
+
+// OfPipelineRun is false: a check is of no run.
+func (b *inMemoryCheckBuild) OfPipelineRun() bool { return false }
+
 // LostRunMayBeAlive is false, as nothing is recorded.
 func (b *inMemoryCheckBuild) LostRunMayBeAlive() (bool, error) { return false, nil }
 
