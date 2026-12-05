@@ -22,7 +22,10 @@
 //     whole tree and not just its leader;
 //   - exit with the command's exit code (128+signal when it died by signal)
 //     and leave a one-line JSON record in the container's termination
-//     message for web to read back.
+//     message for web to read back. The record names, as stopped_by, the
+//     first termination signal the launcher forwarded before the command's
+//     exit was collected: a command that traps the signal and exits 0 was
+//     still told to stop, and only the launcher knows it.
 //
 // Exit codes 125, 126 and 127 are reserved for the launcher's own failures,
 // in the convention of docker run and the POSIX shells: 127 when the command

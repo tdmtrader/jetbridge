@@ -839,8 +839,49 @@ func TestSIGTERMIsForwardedToTheChild(t *testing.T) {
 	if code := waitExit(t, cmd, 5*time.Second); code != 3 {
 		t.Fatalf("launcher exit = %d, want 3 (the child's trap)", code)
 	}
-	if msg := readTermination(t, termPath); msg.Exit != 3 {
-		t.Fatalf("termination message = %+v", msg)
+	if msg := readTermination(t, termPath); msg.Exit != 3 || msg.StoppedBy != int(syscall.SIGTERM) {
+		t.Fatalf("termination message = %+v, want exit 3 and stopped_by SIGTERM", msg)
+	}
+}
+
+// A command that traps the pod's termination signal and exits 0 leaves an
+// exit no different from a command that finished. Only the launcher knows it
+// was told to stop, and the record says so; the exit stays the command's own.
+func TestACommandStoppedBySIGTERMThatExitsZeroIsRecordedAsStopped(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no SIGTERM on windows")
+	}
+	ready := filepath.Join(t.TempDir(), "ready")
+	termPath := filepath.Join(t.TempDir(), "term")
+	cmd := startHelper(t,
+		"--termination-message", termPath,
+		"--kill-grace", "10s",
+		"--", "sh", "-c", `trap "exit 0" TERM; touch "$0"; sleep 30 & wait`, ready)
+	waitForFile(t, ready)
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	if code := waitExit(t, cmd, 5*time.Second); code != 0 {
+		t.Fatalf("launcher exit = %d, want the command's own 0", code)
+	}
+	if msg := readTermination(t, termPath); msg.Exit != 0 || msg.StoppedBy != int(syscall.SIGTERM) {
+		t.Fatalf("termination message = %+v, want exit 0 and stopped_by SIGTERM", msg)
+	}
+}
+
+// A command nothing signalled is not marked: the field is absent from its
+// record, as it is from a launcher that predates it.
+func TestACommandThatEndsOfItsOwnAccordIsNotRecordedAsStopped(t *testing.T) {
+	termPath := filepath.Join(t.TempDir(), "term")
+	if code := Run([]string{"--termination-message", termPath, "--", "sh", "-c", "exit 0"}, nil, io.Discard, io.Discard); code != 0 {
+		t.Fatalf("exit = %d", code)
+	}
+	raw, err := os.ReadFile(termPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "stopped_by") {
+		t.Fatalf("record = %s: a command nothing signalled is marked stopped", raw)
 	}
 }
 

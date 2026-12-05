@@ -265,6 +265,14 @@ var _ = Describe("An exact execution on the job step runtime", func() {
 		return string(body)
 	}
 
+	// stoppedRecord is the launcher's record of a command it forwarded the
+	// pod's termination signal to before the command exited.
+	stoppedRecord := func(exit int) string {
+		body, err := json.Marshal(map[string]any{"exit": exit, "started_at": time.Now(), "finished_at": time.Now(), "stdout_bytes": 0, "stopped_by": 15})
+		Expect(err).ToNot(HaveOccurred())
+		return string(body)
+	}
+
 	classify := func() executioncontrol.ClassifyResult {
 		result, err := harness.Client.Classify(ctx, identity)
 		Expect(err).ToNot(HaveOccurred())
@@ -1019,6 +1027,91 @@ var _ = Describe("An exact execution on the job step runtime", func() {
 			Expect(finished.err).ToNot(HaveOccurred())
 			Expect(finished.result.ExitStatus).To(Equal(143))
 		})
+
+		// A command that traps the stop's signal and exits 0 looks, by its
+		// exit, like one that finished. The launcher's record says it was
+		// stopped first, and it is never recorded as a success
+		// (stoppedCommandExit): the step's own stop and a Run's recovery
+		// record the same exit, so neither is refused by the ledger.
+		awaitDeadline := func() {
+			GinkgoHelper()
+			Eventually(func() *int64 {
+				pod, err := clientset.CoreV1().Pods("test-ns").Get(ctx, mainPod, metav1.GetOptions{})
+				Expect(err).ToNot(HaveOccurred())
+				return pod.Spec.ActiveDeadlineSeconds
+			}, 10*time.Second, 20*time.Millisecond).ShouldNot(BeNil(), "the stop never reached the pod")
+		}
+
+		It("never records a stopped command that exited 0 as a success, for the step that stopped it or a Run's recovery after", func() {
+			waitCtx, abort := context.WithCancel(ctx)
+			defer abort()
+			_, done := startWith(waitCtx)
+			Expect(fetch("tok-main")).To(Equal(http.StatusOK))
+			start := recorded()[0]
+
+			abort()
+			awaitDeadline()
+			terminatePod(mainPod, 0, stoppedRecord(0))
+			var finished waited
+			Eventually(done, 15*time.Second).Should(Receive(&finished))
+			Expect(finished.err).ToNot(HaveOccurred())
+			Expect(finished.result.ExitStatus).To(Equal(143))
+			closed := classify()
+			Expect(closed.Acknowledgement.Outcome.ExitCode).To(Equal(143))
+			Expect(closed.Acknowledgement.Outcome.Successful()).To(BeFalse(), "a stopped command is a successful finish to the capture coordinator")
+
+			recovered, err := outputSource().RecoverExecutionOutcome(ctx, "node-1", start)
+			Expect(err).ToNot(HaveOccurred(), "a Run's recovery read the stopped command differently")
+			Expect(recovered.Acknowledgement.Outcome.ExitCode).To(Equal(143))
+		})
+
+		It("never records a stopped command that exited 0 as a success when a Run's recovery records it first", func() {
+			done := start()
+			Expect(fetch("tok-main")).To(Equal(http.StatusOK))
+			start := recorded()[0]
+			source := outputSource()
+			Expect(source.InterruptExecution(ctx, "node-1", start)).To(Succeed())
+			awaitDeadline()
+			endPod(mainPod, 0, stoppedRecord(0))
+
+			recovered, err := source.RecoverExecutionOutcome(ctx, "node-1", start)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(recovered.Classification).To(Equal(executioncontrol.ClassificationAuthoritativeFinish))
+			Expect(recovered.Acknowledgement.Outcome.ExitCode).To(Equal(143))
+			Expect(recovered.Acknowledgement.Outcome.Successful()).To(BeFalse())
+
+			var finished waited
+			Eventually(done, 15*time.Second).Should(Receive(&finished))
+			Expect(finished.err).ToNot(HaveOccurred(), "the step's own Wait read the stopped command differently")
+			Expect(finished.result.ExitStatus).To(Equal(143))
+		})
+
+		DescribeTable("reads the exit of a command off the launcher's record",
+			func(record map[string]any, mainExit int32, want int, unresolved bool) {
+				body, err := json.Marshal(record)
+				Expect(err).ToNot(HaveOccurred())
+				pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "p"}, Status: corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{
+					Name:  mainContainerName,
+					State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: mainExit, Message: string(body)}},
+				}}}}
+				exit, undelivered, err := jobPodExit(pod)
+				if unresolved {
+					Expect(err).To(MatchError(ErrExactOutcomeUnresolved))
+					return
+				}
+				Expect(err).ToNot(HaveOccurred())
+				Expect(undelivered).To(BeFalse())
+				Expect(exit).To(Equal(want))
+			},
+			Entry("a command nothing stopped keeps its 0", map[string]any{"exit": 0}, int32(0), 0, false),
+			Entry("a launcher that predates the field says nothing of a stop: its 0 is a 0", map[string]any{"exit": 0, "stdout_bytes": 3}, int32(0), 0, false),
+			Entry("a command stopped by SIGTERM that exited 0 is 143", map[string]any{"exit": 0, "stopped_by": 15}, int32(0), 143, false),
+			Entry("a command stopped by SIGINT that exited 0 is 130", map[string]any{"exit": 0, "stopped_by": 2}, int32(0), 130, false),
+			Entry("a stopped command's own failure is kept", map[string]any{"exit": 3, "stopped_by": 15}, int32(3), 3, false),
+			Entry("a stopped command the signal ended is kept", map[string]any{"exit": 143, "stopped_by": 15}, int32(143), 143, false),
+			Entry("a record naming no real signal proves nothing", map[string]any{"exit": 0, "stopped_by": 4000}, int32(0), 0, true),
+			Entry("a record naming a negative signal proves nothing", map[string]any{"exit": 0, "stopped_by": -1}, int32(0), 0, true),
+		)
 
 		It("serves no launcher retry once the node holds a stop, though the pod is not stopped yet", func() {
 			done := start()

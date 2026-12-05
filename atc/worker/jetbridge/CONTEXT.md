@@ -162,6 +162,9 @@ The static binary a step Job's pod runs as its main container's entrypoint:
 it fetches the step envelope, runs the command in its own process group,
 forwards the pod's termination signal to that group, writes a resource
 command's answer to the answer directory and exits with the command's code.
+Its record in the container's termination message says whether it forwarded
+that signal before the command exited: an exact execution's command that was
+told to stop is never recorded as a success, whatever it exited with.
 The launcher init copies it from the jetbridge image into an emptyDir.
 _Avoid_: entrypoint, emissary, wrapper, supervisor (that is the exec
 runtime's in-pod script)
@@ -191,10 +194,10 @@ _Avoid_: env secret, credential secret, secret env
 Under the `job` step runtime, the directory on the node's artifact host
 path, `steps/<handle>/answer`, where the launcher writes a check, get or
 put's stdout, and the web reads it back through the artifact daemon. The
-container log is the command's stderr. The web reads it only for a command
-that exited 0, and for an exact execution only after its outcome is recorded;
-an answer it cannot read then errors the step and leaves the outcome as
-recorded.
+container log is the command's stderr. The web reads it whole, only for a
+command that exited 0, and for an exact execution only after its outcome is
+recorded; an answer it still cannot read after asking again for a short while
+errors the step and leaves the outcome as recorded.
 _Avoid_: result file, stdout file
 
 **Pause pod**:
