@@ -34,6 +34,7 @@ func (s *ExecutionStarter) PrepareContainer(ctx context.Context, owner db.Contai
 	}
 	var owned, found bool
 	var existing db.RunExecutionAdmission
+	var lost *db.LostRunExecution
 	err := s.transaction(ctx, func(tx db.Tx) error {
 		_, yes, err := s.Factory.RunExecutionOwner(ctx, tx, buildID)
 		owned = yes
@@ -41,10 +42,21 @@ func (s *ExecutionStarter) PrepareContainer(ctx context.Context, owner db.Contai
 			return err
 		}
 		existing, found, err = s.Factory.RunExecution(ctx, tx, buildID, planID)
+		if err != nil || !found {
+			return err
+		}
+		lost, err = s.Factory.LostRunExecution(ctx, tx, buildID, planID)
 		return err
 	})
 	if err != nil || !owned {
 		return spec, err
+	}
+	if lost != nil {
+		// The step is being run again, by a web that restarted or by the
+		// tracker, and its execution was closed as lost. It is never run
+		// again: the step ends by the interruption the closure records,
+		// before any node is asked and before any pod is made.
+		return spec, LostExecutionError(*lost)
 	}
 	if !isBuild || teamID != spec.TeamID || (metadata.BuildID != 0 && metadata.BuildID != buildID) || metadata.Type != spec.Type || s.Source == nil {
 		return spec, atc.ErrRunResultsUnavailable
@@ -79,6 +91,16 @@ func (s *ExecutionStarter) PrepareContainer(ctx context.Context, owner db.Contai
 	}
 	control, err := s.Source.BaseRuntimeControl(ctx, req.NodeName, req.NodeUID, admission.Identity)
 	if err != nil {
+		if found && nodeIsGone(err) {
+			// A step run again whose execution was admitted on a node that
+			// no longer exists: whatever it did there, it cannot be attached
+			// to. The step ends by the loss of the node, and if its
+			// execution is still open the build's finish asks whether it is
+			// lost (LostExecutions).
+			return spec, runtime.NewInterruptionError(runtime.Interruption{
+				Reason: runtime.InterruptionNodeLost, Node: req.NodeName, CommandStarted: true,
+			}, fmt.Errorf("the node its exact execution was admitted on is gone: %w", err))
+		}
 		return spec, err
 	}
 	if control == nil {
@@ -178,4 +200,22 @@ func (s *ExecutionStarter) transaction(ctx context.Context, f func(db.Tx) error)
 		return err
 	}
 	return tx.Commit()
+}
+
+// LostExecutionError is the error of a step whose exact execution is closed
+// as lost: the interruption the closure records. When the execution's pod was
+// not shown dead the error also says the lost run may be alive, which keeps
+// anything from being run in its place.
+func LostExecutionError(lost db.LostRunExecution) error {
+	interruption := runtime.Interruption{
+		Reason: runtime.InterruptionReason(lost.Interruption.Reason), Pod: lost.Interruption.Pod,
+		Node: lost.Interruption.Node, CommandStarted: lost.Interruption.CommandStarted,
+	}
+	if !lost.PodKnownDead {
+		return runtime.NewInterruptionError(interruption, fmt.Errorf(
+			"%w: its exact execution is recorded lost, and its pod was not shown to have ended (%s)",
+			runtime.ErrEarlierRunMayBeAlive, lost.Ledger))
+	}
+	return runtime.NewInterruptionError(interruption, fmt.Errorf(
+		"its exact execution is recorded lost and is never run again (%s)", lost.Ledger))
 }
