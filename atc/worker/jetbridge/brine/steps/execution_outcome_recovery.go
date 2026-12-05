@@ -58,7 +58,14 @@ func (e lostOutcomeExecutor) ExecInPod(ctx context.Context, namespace, pod, cont
 	return err
 }
 
+// The fault is the world's doing, not the exec's: it runs to its end whatever
+// becomes of the context the runtime gave the exec. The runtime watches the
+// Pod beside its exec and may end that context once it sees the Pod deleted;
+// a "replacement Pod" left half made, or a daemon crash that then never
+// happened, would be a different fault from the one the scenario names.
 func (e lostOutcomeExecutor) loseJournal(ctx context.Context, namespace, name string) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
 	switch e.fault {
 	case "", "ambiguous start":
 		return nil
