@@ -119,8 +119,9 @@ func (factory *coreStepFactory) GetStep(
 	return exec.LogError(factory.repeatInterrupted(getStep, db.ContainerTypeGet, plan.Get.NoRepeatOnNodeLoss, delegateFactory), delegateFactory)
 }
 
-// repeatInterrupted makes a task, a get or a check one that is run again in
-// place when an interruption takes its pod (exec.RepeatInterruptedStep).
+// repeatInterrupted makes a task, a get, a put or a check one that is run
+// again in place when an interruption takes its pod
+// (exec.RepeatInterruptedStep).
 //
 // It goes directly around the step and inside LogError, and so inside each
 // attempt of `attempts:`. Inside LogError, because an interrupted run that is
@@ -167,9 +168,7 @@ func (factory *coreStepFactory) PutStep(
 		factory.defaultPutTimeout,
 	)
 
-	// Never exec.RepeatInterrupted: a put is not run again in place.
-	putStep = exec.LogError(putStep, delegateFactory)
-	return putStep
+	return exec.LogError(factory.repeatInterrupted(putStep, db.ContainerTypePut, plan.Put.NoRepeatOnNodeLoss, delegateFactory), delegateFactory)
 }
 
 func (factory *coreStepFactory) CheckStep(

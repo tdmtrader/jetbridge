@@ -318,14 +318,21 @@ var _ = Describe("PutStep", func() {
 		})
 	})
 
-	// A put has side effects and is never run again in place. A repeat a
-	// context carries is not handed to its container.
-	Context("when the context says a step is being run again after an interruption", func() {
+	// A put is run again in place like any other step: the repeat its
+	// context carries reaches its container, and the runtime makes that a new
+	// pod kept off the lost nodes.
+	Context("when the context says the step is being run again after an interruption", func() {
 		BeforeEach(func() {
 			ctx = runtime.WithRepeat(ctx, runtime.Repeat{Number: 1, LostNodes: []string{"spot-1"}})
 		})
 
-		It("does not make the put's container a repeat", func() {
+		It("makes the put's container a repeat that names the lost nodes", func() {
+			Expect(chosenContainer.Spec.Repeat).To(Equal(&runtime.Repeat{Number: 1, LostNodes: []string{"spot-1"}}))
+		})
+	})
+
+	Context("on the put's first run", func() {
+		It("does not make its container a repeat", func() {
 			Expect(chosenContainer.Spec.Repeat).To(BeNil())
 		})
 	})

@@ -325,8 +325,7 @@ type ContainerSpec struct {
 	Sidecars []atc.SidecarConfig
 
 	// Repeat is set when the step is being run again in place after an
-	// interruption (repeat.go). Nil for a step's first run, and always nil
-	// for a put.
+	// interruption (repeat.go). Nil for a step's first run.
 	Repeat *Repeat
 }
 

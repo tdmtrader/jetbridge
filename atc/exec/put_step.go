@@ -163,6 +163,7 @@ func (step *PutStep) run(ctx context.Context, state RunState, delegate PutDelega
 	}
 
 	containerSpec := runtime.ContainerSpec{
+		Repeat:    runtime.RepeatFrom(ctx),
 		TeamID:    step.metadata.TeamID,
 		TeamName:  step.metadata.TeamName,
 		ImageSpec: imageSpec,
