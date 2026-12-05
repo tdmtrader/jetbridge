@@ -111,7 +111,13 @@ func liveContainerDefaults() corev1.ResourceRequirements {
 
 // Shared live runtime setup and observation for tasks and interception.
 func newLiveRuntimeWorker(database JetbridgeDB, rec *brine.Recorder, podLimits ...int64) (WorkerReady, error) {
-	ctx, cancel := context.WithTimeout(execLogger("live-runtime"), 90*time.Second)
+	return newLiveRuntimeWorkerWithin(database, rec, 90*time.Second, podLimits...)
+}
+
+// newLiveRuntimeWorkerWithin is newLiveRuntimeWorker for a scenario that
+// outlasts ninety seconds: its context ends after within.
+func newLiveRuntimeWorkerWithin(database JetbridgeDB, rec *brine.Recorder, within time.Duration, podLimits ...int64) (WorkerReady, error) {
+	ctx, cancel := context.WithTimeout(execLogger("live-runtime"), within)
 	rec.RegisterDisposer(cancel)
 	cluster, err := newLiveKubernetes(ctx, rec, podLimits...)
 	if err != nil {

@@ -85,6 +85,27 @@ the approved nodes that are Ready, schedulable and carry a ready artifact cache,
 runs the tier when there are two, and prints that it did not run otherwise.
 Run it by hand from `live-multinode/` with the live tier's environment.
 
+### Node-loss tier
+
+`live-node-loss/.brine` runs a job's build through the production engine and
+takes its step pod away: a task whose pod is removed or deleted mid-command
+is run again on another node, a task that loses its pod three times ends its
+build errored and the build is rerun, a put whose pod is lost is run again
+and publishes once, and a pod that is being deleted and does not end is left
+alone, with nothing run beside it (that scenario waits out the two minutes).
+It deletes only pods the build made in the scenario's own namespace.
+
+It is `discover: false` and CI does not run it: the live tier's service
+account may not list `batch` Jobs, which a repeat's setup requires (the
+manifest's header says what to grant and how to enrol the tier). Run it by
+hand, with a context that has the web's permissions:
+
+```sh
+go build -o .build/brine-adapter-jetbridge ./cmd/brine-adapter-jetbridge
+(cd live-node-loss && BRINE_KUBE_CONTEXT=your-authorized-test-context \
+  brine run --no-engine --mode sync --format brief)
+```
+
 ## Disposable-kubelet tier
 
 Scenarios that need a real kubelet *and* the Hangar output plane on its node
