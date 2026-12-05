@@ -33,13 +33,16 @@ const (
 	// RunCredentialPath is where a Run's result producer asks the web for its
 	// credential under the job step runtime, and RunCredentialReadyPath where
 	// it acknowledges having staged it. The web serves them beside
-	// StepEnvelopePath; a pod is told the first as RunCredentialURLEnv.
+	// StepEnvelopePath; a pod learns the first from RunCredentialURLEnv.
 	RunCredentialPath      = "/runtime/v1/run-credential"
 	RunCredentialReadyPath = RunCredentialPath + "/ready"
 
-	// RunCredentialURLEnv and StepTokenFileEnv are the variables the job step
-	// runtime sets on an exact task's main container: where its command asks
-	// for a Run credential, and the file holding the pod's step token.
+	// RunCredentialURLEnv and StepTokenFileEnv name the variables by which an
+	// exact task's main container is told where its command asks for a Run
+	// credential, and which file holds the pod's step token. Setting them is
+	// the job step runtime's, where it builds a step Job's pod, and is not
+	// done in this file: these routes are served whether or not any pod has
+	// been told of them.
 	RunCredentialURLEnv = "JETBRIDGE_RUN_CREDENTIAL_URL"
 	StepTokenFileEnv    = "JETBRIDGE_STEP_TOKEN_FILE"
 

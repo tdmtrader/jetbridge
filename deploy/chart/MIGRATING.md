@@ -527,20 +527,44 @@ pods, on the port and under the rules the step envelope route already has.
 
 **Pin a worker image that has the pull wherever Run producers run as step
 Jobs.** A Run's result producer in a step Job's pod cannot be exec'd into, so
-its worker asks the web for the owner's credential
+there its worker asks the web for the owner's credential
 ([ADR-0017](../../docs/adr/0017-a-step-jobs-producer-pulls-its-run-credential.md)).
-A `jb-review-worker` image built before this never asks: its handoff fails
-after 30 seconds, the submission reports an undelivered credential and the
-web logs `run-credential-not-delivered` with the reason. Build the worker
-image from this release or later and replace the digest in
-`web.runCredentialWorkerImages`; the templates need no edit, and the new
-image works under `exec` unchanged. The new pin is needed wherever a Run's
-producers run as step Jobs; pinning it before that is safe.
+A `jb-review-worker` image built before this never asks: the handoff is
+refused after 30 seconds, before the Run's one-use claim is spent, the
+submission reports that nothing was claimed and the web logs
+`run-credential-not-ready` with the reason. Repeating it fails the same way
+on that image. Build the worker image from this release or later and replace
+the digest in `web.runCredentialWorkerImages`; the templates need no edit,
+and the new image works under `exec` unchanged. The new pin is needed
+wherever a Run's producers run as step Jobs; pinning it before that is safe.
 
-Two things to know before relying on it. The route is plain in-cluster HTTP,
-as the step envelope's is, so the credential and the pod's step token cross
-the pod network in clear, where exec carried the credential over TLS. And the
-credential waits for its pod in the memory of the one web replica that took
-the owner's request: with several web replicas the handoff succeeds with high
-probability rather than certainty, and one that misses fails and is
-submitted again.
+**A credential handoff can now answer 409.** Under either step runtime the
+web looks at the producer before it claims the Run's one delivery. A
+producer that is not there to receive (its execution ended, its pod is gone,
+or under the pull its pod is not asking this web) is refused with 409 and
+nothing is claimed, where the handoff used to claim and then fail with 503.
+`jb review` and `jb implement` say so and the same command retries. A client
+of the API that treats every non-200 from
+`POST .../runs/N/credentials/RESULT` as final should treat 409 as "not
+claimed, may be made again".
+
+Three things to know before relying on the pull. The route is plain
+in-cluster HTTP, as the step envelope's is, where exec carried the credential
+over verified TLS. That loses confidentiality: the credential and the pod's
+step token cross the pod network in clear, and a token read there can be
+replayed, for as long as the pod lives, to ask the web for that pod's
+credential. It also loses integrity: nothing proves the web to the worker,
+so whatever can answer in the web's place on that network can hand the worker
+a credential of its own and tell it ready, and the worker then opens a
+provider session under that account and sends the Run's inputs there, while
+the web records no readiness. Serving the step envelope URL over https,
+verified against a CA given to the pod, is the follow-up that closes both.
+And the credential waits for its pod in the memory of the one web replica
+that took the owner's request: with several web replicas the handoff
+succeeds with high probability rather than certainty, and one that misses
+is refused or fails and is made or submitted again.
+
+**The launcher no longer honours a proxy from the step's environment.** Its
+envelope fetch goes to `--kubernetes-step-envelope-url` directly. Step pods
+that could reach the web only through `HTTP_PROXY`/`HTTPS_PROXY` set in the
+step's environment cannot start under `job`.

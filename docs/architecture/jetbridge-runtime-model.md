@@ -449,18 +449,27 @@ the session lifetime, as its `activeDeadlineSeconds`, before a byte moves,
 and all of it is checked again afterwards; readiness is recorded only on the
 second check. The credential is never in a Kubernetes object.
 
+The Run's claim on the delivery is one-use, so the handoff first looks at
+that binding without writing anything (the start is inspected, not replayed;
+no pod is patched) and without having read the credential. A producer that
+fails the look is refused with the claim unspent and the handoff can be made
+again. The look grants nothing: the delivery makes every check itself.
+
 The start's process identity picks the transport. Into a pause pod the web
-execs the worker image's handoff helper with the credential on its stdin.
-A step Job's pod has no exec, so its producer pulls
-([ADR-0017](../adr/0017-a-step-jobs-producer-pulls-its-run-credential.md)):
-it polls the web with the pod's step token, the web's delivery waits for
-that first poll before it patches anything, offers the credential to the
-pod's next poll, and answers the producer's acknowledgement with the second
-check's verdict. The offer lives in the memory of the web that took the
-owner's request, so with several web replicas each of the producer's
-requests reaches it only with probability; a miss fails the handoff, which
-says so, and never misdelivers. A web without the side a start needs
-refuses by name.
+execs the worker image's handoff helper with the credential on its stdin. A
+step Job's pod has no exec, so its producer pulls
+([ADR-0017](../adr/0017-a-step-jobs-producer-pulls-its-run-credential.md)): it
+polls the web with the pod's step token, the look and the delivery each wait
+for the pod to be asking before anything is patched, the delivery offers the
+credential to the pod's next poll, and answers the producer's acknowledgement
+with the second check's verdict. The offer lives in the memory of the web that
+took the owner's request, so with several web replicas each of the producer's
+requests reaches it only with probability; a miss refuses or fails the
+handoff, which says so, and never misdelivers. The route is the step
+envelope's plain HTTP: the credential and the step token are readable on the
+pod network and nothing proves the web to the producer, so an answer can be
+substituted there (ADR-0017 says what that costs and what closes it). A web
+without the side a start needs refuses by name.
 
 A session deadline and a stop are the same field. A stop still cuts a pod
 that carries a session deadline, and a pod the deadline ended is Failed with

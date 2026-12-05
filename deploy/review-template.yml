@@ -3,9 +3,10 @@
 #
 # --auth-socket serves both step runtimes. In a pause pod (exec) the worker
 # listens on the socket for the helper the web execs. In a step Job's pod
-# (job) the runtime names a Run credential URL in the task's environment and
-# the same worker pulls the credential from the web; the socket is not made.
-# The pinned image must be one whose worker has the pull (ADR-0017).
+# (job) whose environment names a Run credential URL, the same worker pulls
+# the credential from the web; the socket is not made. Where producers run
+# as step Jobs the pinned image must be one whose worker has the pull
+# (ADR-0017).
 template: true
 jobs:
   - name: review

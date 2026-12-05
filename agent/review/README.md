@@ -315,20 +315,34 @@ overall timeout still bounds the session. The transport does not authorize a
 remote caller: the platform endpoint verifies the original invocation owner,
 current roles, Run and the node-acknowledged execution/Pod before claiming a single handoff.
 
-Under the web's `job` step runtime a producer's pod cannot be exec'd into, so
-there is no helper to run. The runtime sets `JETBRIDGE_RUN_CREDENTIAL_URL` and
-`JETBRIDGE_STEP_TOKEN_FILE` on the task's container, and a worker started with
-the same `--auth-socket` command line then pulls the credential instead of
-listening: it asks that URL, presenting the pod's step token, until the web
-offers it, stages it, verifies its installed Codex version, and acknowledges.
-It opens the session only if the web answers that the pod was still the Run's
-pod; on any other answer it destroys what it staged and exits. `--handoff-timeout`
-bounds the wait for the credential, and the error names what the web last
-said. The template is the same for both runtimes. **A worker image built
-before the pull never asks**: in a step Job's pod its handoff fails after 30
-seconds and the submission must be repeated on an image that has it, so a
-deployment that runs producers as step Jobs pins such an image. In-cluster the
-route is plain HTTP, so the credential crosses the pod network in clear
+A step Job's pod cannot be exec'd into, so where a Run's producers run as
+step Jobs (the web's `job` step runtime) there is no helper to run. On that
+runtime, once producers run that way, the task's container is given
+`JETBRIDGE_RUN_CREDENTIAL_URL` and `JETBRIDGE_STEP_TOKEN_FILE`. A worker
+started with the same `--auth-socket` command line that finds them pulls the
+credential instead of listening: it asks that URL, presenting the pod's step
+token, until the web offers it, stages it, verifies its installed Codex
+version, and acknowledges. It opens the session only if the web answers that
+the pod was still the Run's pod; on any other answer it destroys what it
+staged and exits. `--handoff-timeout` bounds the wait for the credential, and
+the error names what the web last said. The template is the same for both
+runtimes. **A worker image built before the pull never asks**: in a step
+Job's pod the web refuses the handoff after 30 seconds, before the Run's
+one-use claim is spent, and it is refused again until the pinned image has
+the pull, so a deployment that runs producers as step Jobs pins such an
+image.
+
+Before it claims the Run's one delivery, under either runtime, the web looks
+at the worker's pod. If the worker is not there to receive, the handoff is
+refused with nothing claimed, the client says so, and the same command makes
+it again.
+
+In-cluster the pull's route is plain HTTP, where exec carried the credential
+over verified TLS. The credential and the pod's step token cross the pod
+network in clear, and nothing proves the web to the worker: whatever can
+answer in the web's place there can hand the worker a credential of its own
+and tell it ready, and the worker then opens a provider session under that
+account with the Run's inputs. An https step envelope URL closes both
 ([ADR-0017](../../docs/adr/0017-a-step-jobs-producer-pulls-its-run-credential.md)).
 
 ## Inspection and findings
