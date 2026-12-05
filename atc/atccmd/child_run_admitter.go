@@ -88,6 +88,8 @@ func (a childRunAdmitter) AdmitChildRun(ctx context.Context, req exec.ChildRunRe
 		Principal: req.Principal,
 
 		InputDigest: req.InputDigest,
+
+		Readmission: req.Readmission,
 	})
 	if err != nil {
 		return exec.ChildRun{}, err
@@ -111,6 +113,7 @@ func (a childRunAdmitter) ObserveChildRun(ctx context.Context, req exec.ChildRun
 		Number:                status.Run.Number,
 		Status:                status.Status,
 		CancellationRequested: status.CancellationRequested,
+		Interruption:          status.Interruption,
 	}, nil
 }
 
