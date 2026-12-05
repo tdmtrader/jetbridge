@@ -150,6 +150,7 @@ the command from its own spec under the launcher. One value per web
 executions included: under `job` an exact execution is a step Job
 ([ADR-0018](../../../docs/adr/0018-under-the-job-step-runtime-an-exact-execution-is-a-step-job.md)).
 A step belongs to the step runtime that started it (see **Runtime switch**).
+Only a web on `exec` holds an exec transport; a web on `job` constructs none.
 `fly intercept` is the `exec` step runtime's: a web on `job` refuses it for
 every container, before a session starts and whichever runtime made the pod,
 and the operator debugs with `kubectl exec` under their own Kubernetes
@@ -166,10 +167,11 @@ which a step Job's ended command gets from its launcher record); any other
 step ends with an error naming the step runtime it belongs to. An exact
 execution left open keeps its Run running until it is closed: by the step
 runtime that started it, or by aborting its build, which closes a step Job's
-execution on either runtime and a pause pod's only on a web that holds the
-exec transport, within the 24 hours its pause container lives. A
-never-started one is closed by aborting its build on either. So builds are
-drained before the switch.
+execution on either runtime and a pause pod's only on a web on `exec`,
+which alone holds an exec transport, within the 24 hours its pause container
+lives. A
+one with no start recorded is closed by aborting its build on either. So
+builds are drained before the switch.
 _Avoid_: runtime migration, mixed mode
 
 **Step Job**:
@@ -230,8 +232,10 @@ the pod's step token, and the web's delivery, bound to the Run's retained
 start, answers that pod once it has held the pod to the session lifetime. The
 producer acknowledges having staged it and proceeds only on the web's answer
 that the pod was still the start's pod afterwards. The two meet in one web's
-memory, never in a Kubernetes object or a database. A pause pod is handed its
-credential by exec instead
+memory, never in a Kubernetes object or a database. It is the `job` step
+runtime's only transport: the runtime names the URL and the step token file
+in an exact task's container. A pause pod is handed its credential by exec,
+by a web on `exec`; a start the other step runtime made is refused by name
 ([ADR-0017](../../../docs/adr/0017-a-step-jobs-producer-pulls-its-run-credential.md)).
 _Avoid_: credential envelope, credential fetch, pull handoff
 
@@ -272,8 +276,9 @@ retries an end a dead web owed
 ([ADR-0014](../../../docs/adr/0014-a-finished-step-reserves-nothing.md)).
 An ordinary build's pause pod keeps running until its build ends. A `job`
 web makes no pause pod and marks none finished; one it finds under a step's
-name is the other step runtime's (**Runtime switch**), and its reaper still
-ends one that runtime left owed its end.
+name is the other step runtime's (**Runtime switch**), and with no exec
+transport its reaper ends none that runtime left owed its end: that pod
+reserves its requests until its build ends.
 
 **Pause-pod replacement**:
 Replacing a pause pod at most once if it dies before the step's command
@@ -377,8 +382,8 @@ Under the `exec` step runtime, the start and exit records an exact execution's i
 supervisor's for a task, the resource session's for a check, get or put. A
 resource session also journals the command's stdout and stderr, so a closed
 exec stream never reaches the command and a recovered outcome keeps the
-resource's answer. The node's start names where it is, so cancellation can interrupt and recover the
-command after the web is gone. Its start is claimed with one atomic creation,
+resource's answer. The node's start names where it is, so cancellation, from a web on `exec`, can interrupt and recover the
+command after the web that started it is gone. Its start is claimed with one atomic creation,
 so of any racing claimants exactly one owns it. Only in-pod scripts write it;
 recovery reads it and never runs the command again. A step Job has none:
 its witness is the launcher's record in the pod's terminated status, read
@@ -388,8 +393,8 @@ _Avoid_: outcome file
 **Undelivered start**:
 A node-acknowledged start whose command never ran. Under `exec` it never
 claimed its exit journal: the exec dial
-failed, or the node's answer was lost and nothing was sent. Whoever finds one
-closes it in the Pod by claiming the start and journaling the stopped exit
+failed, or the node's answer was lost and nothing was sent. Whoever finds one,
+on a web on `exec`, closes it in the Pod by claiming the start and journaling the stopped exit
 (143 for a task, 130 for a resource command). A delivery that claimed first
 is left alone; one that arrives after never runs its producer. Under `job`
 the launcher never received its step envelope and exited saying so; whoever

@@ -315,9 +315,9 @@ overall timeout still bounds the session. The transport does not authorize a
 remote caller: the platform endpoint verifies the original invocation owner,
 current roles, Run and the node-acknowledged execution/Pod before claiming a single handoff.
 
-A step Job's pod cannot be exec'd into, so where a Run's producers run as
-step Jobs (the web's `job` step runtime) there is no helper to run. On that
-runtime, once producers run that way, the task's container is given
+A step Job's pod cannot be exec'd into, so on the web's `job` step runtime,
+where every producer of a Run runs as a step Job, there is no helper to run.
+There the runtime gives the task's container
 `JETBRIDGE_RUN_CREDENTIAL_URL` and `JETBRIDGE_STEP_TOKEN_FILE`. A worker
 started with the same `--auth-socket` command line that finds them pulls the
 credential instead of listening: it asks that URL, presenting the pod's step
@@ -329,8 +329,7 @@ the error names what the web last said. The template is the same for both
 runtimes. **A worker image built before the pull never asks**: in a step
 Job's pod the web refuses the handoff after 30 seconds, before the Run's
 one-use claim is spent, and it is refused again until the pinned image has
-the pull, so a deployment that runs producers as step Jobs pins such an
-image.
+the pull, so a deployment on the `job` step runtime pins such an image.
 
 Before it claims the Run's one delivery, under either runtime, the web looks
 at the worker's pod. If the worker is not there to receive, the handoff is

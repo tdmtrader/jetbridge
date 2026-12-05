@@ -29,15 +29,18 @@ it, checks its provider and acknowledges; the web checks the pod again, and
 the answer to the acknowledgement is that verdict. Readiness is recorded for
 the Run only on it, and a worker told anything else destroys what it staged.
 
-Naming that URL in a step Job's container, and running a Run's producers as
-step Jobs at all, are the job step runtime's and are changes of their own.
-No producer pulls until both are in: until then a web on `job` serves the
-routes and nothing asks them.
+Under `job` every producer of a Run runs as a step Job
+([ADR-0018](0018-under-the-job-step-runtime-an-exact-execution-is-a-step-job.md)),
+and the runtime names that URL, and the file holding the step token, in an
+exact task's main container where it builds the step Job. A task param of
+either name is refused, so the command reads what the runtime set.
 
-The transport is chosen per start, from the start's process identity, not
-from the web's flag: a pause pod started before a switch to `job` is still
-handed its credential by exec, and a web without the side a start needs
-refuses by name. The exec transport is unchanged.
+A web has one transport, its step runtime's: exec under `exec`, the pull
+under `job`, where it holds no exec transport at all. The delivery still
+reads the start's process identity, and a start the other step runtime made
+(a pause pod met by a web on `job` after a runtime switch, or a step Job met
+by a web on `exec`) is refused by name, never tried the other way. The exec
+transport itself is unchanged.
 
 ## The look before the claim
 
@@ -122,7 +125,7 @@ which the handoff has never done.
   runtime's PID 1, which runs every step and knows nothing of Runs; and the
   envelope is fetched before the command starts, whereas the owner's handoff
   arrives after, bound to a start the node has recorded.
-- **The node's artifact daemon relays it.** The daemon would hold owners'
+- **The node's artifact daemon relays it.** The artifact daemon would hold owners'
   credentials and need `tokenreviews`, on every node, to serve one pod.
 - **Exec for the credential only.** It keeps `pods/exec` in the Role, which
   is what the `job` step runtime removes.
@@ -133,17 +136,18 @@ which the handoff has never done.
   step Job's pod: it listens on its socket and never asks. The handoff is
   refused within 30 seconds, before its claim, and the web's log names why;
   nothing is patched, offered or claimed. Making it again fails the same way
-  for as long as the image lacks the pull. A deployment that runs Run
-  producers as step Jobs pins a worker image that has it.
+  for as long as the image lacks the pull. A deployment on the `job` step
+  runtime pins a worker image that has it.
 - One image and one template serve both runtimes. Nothing in a template
   says which transport is used.
 - The session lifetime is still the pod's `activeDeadlineSeconds`, installed
   before a byte is offered. The delivery waits for the pod's first poll
   before installing it: a step Job's start gate refuses a pod that already
   has a deadline, and a pod that polls has passed that gate.
-- The web's Role, NetworkPolicy and flags are unchanged: a step Job's pod
-  already reaches the web and the web already creates TokenReviews and
-  patches pods.
+- The pull adds nothing to the web's Role, NetworkPolicy or flags: a step
+  Job's pod already reaches the web and the web already creates TokenReviews
+  and patches pods. It is what lets a web on `job` deliver a credential with
+  no exec.
 - The rendezvous is closed when the web is told to stop, which answers every
   request waiting in it and zeroes what it holds.
 - The web's servers set no timeouts, and the pull's routes sit outside web

@@ -83,9 +83,10 @@ This is what makes `fly intercept` work — the pause pod stays running after
 the command exits, and `fly intercept` execs a new shell into it.
 
 That is the `exec` step runtime, the default. Under
-`--kubernetes-step-runtime=job` a step's command is in its pod's spec (a
-Run-owned exact execution still runs on a pause pod through exec) and the web
-takes no intercept, into either kind of pod: `fly intercept` is refused before a session starts (see
+`--kubernetes-step-runtime=job` every step's command is in its pod's spec, a
+Run-owned exact execution's included, and the web execs into no pod: it holds
+no exec transport and takes no intercept, so `fly intercept` is refused
+before a session starts (see
 [fly intercept not working](#fly-intercept-not-working)).
 
 #### When the pause pod dies before the step starts

@@ -240,8 +240,8 @@ boundary, so restrict who holds that role on the team.
 The deployment switches are the review's: Run admission, both Hangar facets
 with `hangarOutput.webEnabled` (every Run needs the plane in service), the web-only
 `web.runInputSigningKeySecret`, and at least one credential pin. With no pin
-configured every credential handoff is refused. Where a Run's producers
-run as step Jobs (the web's `job` step runtime) the `author` task's worker
+configured every credential handoff is refused. On the web's `job` step
+runtime, where a Run's producers run as step Jobs, the `author` task's worker
 pulls its credential from the web instead of being handed it by exec; the
 template is unchanged and the worker image must be one that has the pull (see the review README and
 [ADR-0017](../../docs/adr/0017-a-step-jobs-producer-pulls-its-run-credential.md)).
