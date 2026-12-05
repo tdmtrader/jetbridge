@@ -3,6 +3,7 @@ package atccmd
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -93,14 +94,13 @@ func TestTheRunCredentialRoutesAreServedOnlyWhereACredentialIsPulled(t *testing.
 	logger := lagertest.NewTestLogger("routes")
 	admitter := runs.NewAdmitter(nil, nil, nil, nil, nil)
 	served := func(cmd *RunCommand) map[string]int {
-		routes := http.NewServeMux()
-		cmd.handleStepPodRoutes(routes)
-		// Over a real connection: the routes serve none they cannot bound.
-		server := httptest.NewServer(routes)
+		// Over a real connection, as the step channel's listener serves
+		// them: the routes serve none they cannot bound, and none without TLS.
+		server := httptest.NewTLSServer(cmd.stepChannelRoutes())
 		defer server.Close()
 		codes := map[string]int{}
 		for _, path := range []string{jetbridge.RunCredentialPath, jetbridge.RunCredentialReadyPath} {
-			response, err := http.Post(server.URL+path, "application/json", strings.NewReader(`{"run_id":7}`))
+			response, err := server.Client().Post(server.URL+path, "application/json", strings.NewReader(`{"run_id":7}`))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -174,7 +174,7 @@ func TestStoppingTheWebClosesItsRunCredentialRendezvous(t *testing.T) {
 		return true, review, nil
 	})
 	handler := &jetbridge.RunCredentialHandler{Logger: lagertest.NewTestLogger("stop"), Clientset: clientset, Namespace: "ci", Credentials: credentials}
-	server := httptest.NewServer(http.HandlerFunc(handler.ServePoll))
+	server := httptest.NewTLSServer(http.HandlerFunc(handler.ServePoll))
 	defer server.Close()
 	poll := func() (int, time.Duration) {
 		began := time.Now()
@@ -184,7 +184,7 @@ func TestStoppingTheWebClosesItsRunCredentialRendezvous(t *testing.T) {
 			return 0, 0
 		}
 		request.Header.Set("Authorization", "Bearer token")
-		response, err := http.DefaultClient.Do(request)
+		response, err := server.Client().Do(request)
 		if err != nil {
 			t.Error(err)
 			return 0, 0
@@ -225,49 +225,54 @@ func TestStoppingTheWebClosesItsRunCredentialRendezvous(t *testing.T) {
 	}
 }
 
-// The step pod routes bound their own connections, by deadlines set through
-// the response writer they are handed. Whatever the web wraps its routes in
-// must therefore pass a connection's deadlines through: a wrapper that hid
-// them would turn every Run credential request into a 503.
-func TestTheWebsHandlerChainPassesConnectionDeadlinesToTheStepPodRoutes(t *testing.T) {
-	cmd := jetbridgeCommand(t)
-	cmd.Kubernetes.StepRuntime, cmd.runAdmitter = jetbridge.StepRuntimeJob, runs.NewAdmitter(nil, nil, nil, nil, nil)
-	cmd.Kubernetes.LauncherImage = "registry.example/jetbridge:test"
-	credentials, err := cmd.runCredentialHandler(lagertest.NewTestLogger("chain"))
+// The step pod routes are the step channel listener's alone. The web's own
+// handler, which serves its HTTP port and its TLS port, answers every path
+// under theirs with a 404 that says where they are, whether or not this web
+// has the handlers: the web UI answers any path it does not know with its
+// page, and a step pod sent to the wrong port must not read that as an
+// answer.
+func TestTheWebsOwnHandlerServesNoStepPodRoute(t *testing.T) {
+	reached := make(chan string, 8)
+	stepRoute := func(name string) http.Handler {
+		return http.HandlerFunc(func(http.ResponseWriter, *http.Request) { reached <- name })
+	}
+	ui := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reached <- "the web UI"
+		w.Write([]byte("<html>"))
+	})
+	elsewhere := http.NotFoundHandler()
+
+	job := jetbridgeCommand(t)
+	job.Kubernetes.StepRuntime, job.runAdmitter = jetbridge.StepRuntimeJob, runs.NewAdmitter(nil, nil, nil, nil, nil)
+	job.Kubernetes.LauncherImage = "registry.example/jetbridge:test"
+	credentials, err := job.runCredentialHandler(lagertest.NewTestLogger("chain"))
 	if err != nil || credentials == nil {
 		t.Fatalf("the job step runtime built no handler (%v)", err)
 	}
-	cmd.runCredentialHTTPHandler = credentials
-	// In the envelope route's place, a handler that reports whether the
-	// writer it was handed takes a connection's deadlines.
-	probed := make(chan error, 1)
-	cmd.stepEnvelopeHTTPHandler = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		controller := http.NewResponseController(w)
-		deadline := time.Now().Add(time.Minute)
-		probed <- errors.Join(controller.SetReadDeadline(deadline), controller.SetWriteDeadline(deadline))
-	})
-	elsewhere := http.NotFoundHandler()
-	server := httptest.NewServer(cmd.constructHTTPHandler(lagertest.NewTestLogger("chain"), elsewhere, elsewhere, elsewhere, elsewhere, nil))
-	defer server.Close()
+	job.runCredentialHTTPHandler = credentials
+	job.stepEnvelopeHTTPHandler = stepRoute("the step envelope route")
 
-	response, err := http.Post(server.URL+jetbridge.StepEnvelopePath, "application/json", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	response.Body.Close()
-	if err := <-probed; err != nil {
-		t.Errorf("the envelope route's writer takes no deadline: %v", err)
-	}
-	// With no token the credential routes answer their own 401, which comes
-	// after their deadlines were set; 503 is a connection they could not bound.
-	for _, path := range []string{jetbridge.RunCredentialPath, jetbridge.RunCredentialReadyPath} {
-		response, err := http.Post(server.URL+path, "application/json", strings.NewReader(`{"run_id":7}`))
-		if err != nil {
-			t.Fatal(err)
+	for name, cmd := range map[string]*RunCommand{"job": job, "exec": {}} {
+		server := httptest.NewServer(cmd.constructHTTPHandler(lagertest.NewTestLogger("chain"), ui, elsewhere, elsewhere, elsewhere, nil))
+		for _, path := range []string{
+			jetbridge.StepEnvelopePath, jetbridge.RunCredentialPath, jetbridge.RunCredentialReadyPath,
+			"/runtime/v1/anything-else", "/runtime/",
+		} {
+			response, err := http.Post(server.URL+path, "application/json", strings.NewReader(`{"run_id":7}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			body, _ := io.ReadAll(response.Body)
+			response.Body.Close()
+			if response.StatusCode != http.StatusNotFound || !strings.Contains(string(body), "--kubernetes-step-channel-bind-port") {
+				t.Errorf("%s: POST %s on the web's own handler answered %d %q, want a 404 naming the step channel", name, path, response.StatusCode, body)
+			}
 		}
-		response.Body.Close()
-		if response.StatusCode != http.StatusUnauthorized {
-			t.Errorf("POST %s through the web's handler chain answered %d, want the route's own 401", path, response.StatusCode)
-		}
+		server.Close()
+	}
+	select {
+	case name := <-reached:
+		t.Errorf("a request for a step pod route on the web's own handler reached %s", name)
+	default:
 	}
 }

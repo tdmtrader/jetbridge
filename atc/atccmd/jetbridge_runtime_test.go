@@ -14,6 +14,7 @@ import (
 	"github.com/concourse/concourse/atc"
 	"github.com/concourse/concourse/atc/imageresolver"
 	"github.com/concourse/concourse/atc/worker/jetbridge"
+	"github.com/concourse/concourse/atc/worker/jetbridge/stepchannel"
 	"github.com/concourse/concourse/hangar"
 	"github.com/jessevdk/go-flags"
 )
@@ -61,6 +62,11 @@ func jetbridgeCommand(t *testing.T) *RunCommand {
 		t.Fatal(err)
 	}
 	cmd.Kubernetes.ArtifactDaemonResolveCapabilityKey = resolveKey
+	// --session-signing-key is required of every web. Under the job step
+	// runtime the step channel's trust anchor is derived from it, for the
+	// host step pods are sent to.
+	cmd.Auth.AuthFlags.SigningKey = sessionSigningKey(t)
+	cmd.Kubernetes.StepEnvelopeURL = httpsEnvelopeURL
 	return cmd
 }
 
@@ -144,8 +150,6 @@ func TestTheReaperSharesTheWorkersArtifactLocator(t *testing.T) {
 var jetbridgeConfigFieldsWithoutAFlag = map[string]string{
 	"StepTolerations": "web derives step tolerations from --kubernetes-preferred-step-node and " +
 		"--kubernetes-required-step-node; only the brine live fixture adds its own, to follow the taints of the node it pins",
-	"StepChannelCA": "the step channel trust anchor is derived from the session signing key, which every web replica mounts, " +
-		"so that no operator supplies it and no two replicas differ (docs/adr/0019)",
 }
 
 // Every flag the runtime reads reaches the one assembled Config, and every
@@ -178,7 +182,8 @@ func TestTheJetbridgeConfigIsAssembledFromTheFlags(t *testing.T) {
 		"--kubernetes-launcher-image", "registry.example/jetbridge:1",
 		"--kubernetes-web-pod-name", "concourse-web-0",
 		"--kubernetes-web-pod-namespace", "ci-web",
-		"--kubernetes-step-envelope-url", "http://web.ci.svc:8080/runtime/v1/step-envelope",
+		"--kubernetes-step-envelope-url", "https://web-step.ci.svc:8444/runtime/v1/step-envelope",
+		"--session-signing-key", sessionSigningKeyFile,
 		"--kubernetes-artifact-daemon-port", "7790",
 		"--kubernetes-artifact-daemon-host-path", "/var/lib/jb-artifacts",
 		"--kubernetes-artifact-daemon-resolve-capability-key", resolveKey,
@@ -215,6 +220,12 @@ func TestTheJetbridgeConfigIsAssembledFromTheFlags(t *testing.T) {
 	if err != nil {
 		t.Fatalf("assemble: %v", err)
 	}
+	// What a step Job is given to verify the web against: the anchor of the
+	// session signing key for the step envelope URL's host.
+	stepChannel, err := stepchannel.NewAuthority(sessionSigningKey(t).PrivateKey, "web-step.ci.svc")
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	resourceTypes := map[string]string{}
 	for name, image := range imageresolver.DefaultResourceTypeImages {
@@ -239,7 +250,8 @@ func TestTheJetbridgeConfigIsAssembledFromTheFlags(t *testing.T) {
 		StepRuntime:                        "job",
 		StepPrivilege:                      "granted",
 		LauncherImage:                      "registry.example/jetbridge:1",
-		StepEnvelopeURL:                    "http://web.ci.svc:8080/runtime/v1/step-envelope",
+		StepEnvelopeURL:                    "https://web-step.ci.svc:8444/runtime/v1/step-envelope",
+		StepChannelCA:                      string(stepChannel.AnchorPEM()),
 		ImageRegistry:                      &jetbridge.ImageRegistryConfig{SecretName: "registry-auth"},
 		ArtifactDaemonPort:                 7790,
 		ArtifactDaemonHostPath:             "/var/lib/jb-artifacts",

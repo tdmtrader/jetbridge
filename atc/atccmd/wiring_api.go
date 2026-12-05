@@ -36,7 +36,6 @@ import (
 	"github.com/concourse/concourse/atc/gc"
 	"github.com/concourse/concourse/atc/metric"
 	"github.com/concourse/concourse/atc/worker"
-	"github.com/concourse/concourse/atc/worker/jetbridge"
 	"github.com/concourse/concourse/atc/wrappa"
 	"github.com/concourse/concourse/skymarshal/dexserver"
 	"github.com/concourse/concourse/skymarshal/skycmd"
@@ -438,7 +437,9 @@ func (cmd *RunCommand) constructHTTPHandler(
 		}
 	}
 
-	cmd.handleStepPodRoutes(routes)
+	// The step pod routes are the step channel listener's alone
+	// (stepChannelRoutes).
+	routes.HandleFunc(stepPodRoutesPrefix, notOnTheStepChannel)
 
 	return wrappa.LoggerHandler{
 		Logger: logger,
@@ -738,25 +739,4 @@ func (cmd *RunCommand) isTLSEnabled() bool {
 
 func (cmd *RunCommand) isMTLSEnabled() bool {
 	return string(cmd.TLSCaCert) != ""
-}
-
-// handleStepPodRoutes registers the routes a step pod calls for itself under
-// the job step runtime. Their caller authenticates with its pod-bound
-// projected ServiceAccount token, not a Concourse session: each handler
-// verifies it with the cluster and sits outside the web auth wrapper.
-//
-// They are registered twice: on the step channel's own listener
-// (stepChannelRoutes), and on the web's plain handler, where a step Job built
-// with an http step envelope URL still asks.
-func (cmd *RunCommand) handleStepPodRoutes(routes *http.ServeMux) {
-	// A step pod's launcher fetching its step envelope.
-	if cmd.stepEnvelopeHTTPHandler != nil {
-		routes.Handle(jetbridge.StepEnvelopePath, cmd.stepEnvelopeHTTPHandler)
-	}
-	// An exact task's command asking for its Run's credential, and
-	// acknowledging it.
-	if handler := cmd.runCredentialHTTPHandler; handler != nil {
-		routes.HandleFunc(jetbridge.RunCredentialPath, handler.ServePoll)
-		routes.HandleFunc(jetbridge.RunCredentialReadyPath, handler.ServeReady)
-	}
 }
