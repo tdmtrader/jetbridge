@@ -327,8 +327,7 @@ func (b *engineBuild) finish(logger lager.Logger, err error, succeeded bool, fro
 		//
 		// An error whose typed cause is the loss of the step's pod with its
 		// node (runtime.InterruptionError) says so in the interruption's own
-		// words, and the event records what was lost. The build is errored
-		// like any other: nothing is run again here.
+		// words, and the event records what was lost.
 		message := err.Error()
 		var lost *event.Interruption
 		if interruption, said, ok := exec.InterruptionMessage(err); ok {
@@ -339,7 +338,21 @@ func (b *engineBuild) finish(logger lager.Logger, err error, succeeded bool, fro
 			b.saveErrorEvent(logger, message, lost)
 		}
 
-		b.saveStatus(logger, atc.StatusErrored)
+		// A build that nothing but an interruption ended is finished as
+		// one: the build records it and, where it is a job's build that is
+		// due one, its rerun is created with the status (ADR-0016). A build
+		// that also errored for another reason is errored like any other.
+		var ended *atc.BuildInterruption
+		if interruption, only := exec.EndedByInterruption(err); only {
+			ended = &atc.BuildInterruption{
+				Reason:         string(interruption.Reason),
+				Pod:            interruption.Pod,
+				Node:           interruption.Node,
+				CommandStarted: interruption.CommandStarted,
+			}
+		}
+
+		b.saveInterruptedStatus(logger, ended)
 		logger.Info("errored", lager.Data{"error": err.Error()})
 
 	} else if succeeded {
@@ -357,7 +370,17 @@ func (b *engineBuild) finish(logger lager.Logger, err error, succeeded bool, fro
 var runOutputPendingInterval = 2 * time.Second
 
 func (b *engineBuild) saveStatus(logger lager.Logger, status atc.BuildStatus) {
-	status, err := b.finishOverRunOutput(logger, status)
+	b.saveStatusEndedBy(logger, status, nil)
+}
+
+// saveInterruptedStatus finishes the build errored; ended is the interruption
+// that alone ended it, nil when something else did.
+func (b *engineBuild) saveInterruptedStatus(logger lager.Logger, ended *atc.BuildInterruption) {
+	b.saveStatusEndedBy(logger, atc.StatusErrored, ended)
+}
+
+func (b *engineBuild) saveStatusEndedBy(logger lager.Logger, status atc.BuildStatus, ended *atc.BuildInterruption) {
+	status, err := b.finishOverRunOutput(logger, status, ended)
 	if err != nil {
 		logger.Error("failed-to-finish-build", err)
 		return
@@ -399,9 +422,13 @@ func (b *engineBuild) saveStatus(logger lager.Logger, status atc.BuildStatus) {
 // build to the tracker, which runs the plan again.
 //
 // It returns the status the build finished with.
-func (b *engineBuild) finishOverRunOutput(logger lager.Logger, status atc.BuildStatus) (atc.BuildStatus, error) {
+//
+// ended is the interruption that alone ended the build, nil when something
+// else did. The build is finished by it only while its status is still
+// errored: one aborted while it waited is finished aborted.
+func (b *engineBuild) finishOverRunOutput(logger lager.Logger, status atc.BuildStatus, ended *atc.BuildInterruption) (atc.BuildStatus, error) {
 	for {
-		err := b.build.Finish(db.BuildStatus(status))
+		err := b.finishBuild(logger, status, ended)
 		if errors.Is(err, atc.ErrRunOutputLost) {
 			b.buildStepErrored(logger, err.Error())
 			status = atc.StatusErrored
@@ -426,6 +453,32 @@ func (b *engineBuild) finishOverRunOutput(logger lager.Logger, status atc.BuildS
 			status = atc.StatusAborted
 		}
 	}
+}
+
+// finishBuild writes the build's terminal status. A build ended by an
+// interruption is finished as one: the database records the interruption
+// and, in the same transaction, creates the rerun the build is due, so no
+// restart falls between the two. The build's log already says which, written
+// with the status; here it is logged and counted.
+func (b *engineBuild) finishBuild(logger lager.Logger, status atc.BuildStatus, ended *atc.BuildInterruption) error {
+	if ended == nil || status != atc.StatusErrored {
+		return b.build.Finish(db.BuildStatus(status))
+	}
+
+	rerun, err := b.build.FinishInterrupted(*ended)
+	if err != nil {
+		return err
+	}
+
+	if rerun.Build != nil {
+		logger.Info("rerun-for-interruption", lager.Data{
+			"interruption": ended, "rerun": rerun.Build.Name(), "rerun_id": rerun.Build.ID(),
+		})
+		metric.RecordBuildInterruptionRerun(context.Background(), ended.Reason)
+	} else {
+		logger.Info("not-rerun-for-interruption", lager.Data{"interruption": ended, "reason": rerun.NotRerun})
+	}
+	return nil
 }
 
 func (b *engineBuild) trackFinished(logger lager.Logger) {

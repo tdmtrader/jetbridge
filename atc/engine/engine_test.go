@@ -23,6 +23,7 @@ import (
 	"github.com/concourse/concourse/atc/exec"
 	"github.com/concourse/concourse/atc/runtime"
 	"github.com/concourse/concourse/vars"
+	"github.com/hashicorp/go-multierror"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -775,6 +776,119 @@ var _ = Describe("Engine", func() {
 									})
 								})
 
+							})
+
+							// A job's build that nothing but the loss of a step's pod
+							// ended is finished by that interruption: it records
+							// it and its rerun is created with the status.
+							Context("when the build's step was lost with its node", func() {
+								lost := runtime.Interruption{Reason: runtime.InterruptionPreempted, Pod: "task-abc", Node: "spot-1", CommandStarted: true}
+								interrupted := func() error {
+									return fmt.Errorf("run task: %w", runtime.NewInterruptionError(lost, errors.New("pod interrupted: preempted")))
+								}
+
+								pendingReruns := func() []db.Build {
+									GinkgoHelper()
+									job, found, err := realBuild.Job()
+									Expect(err).NotTo(HaveOccurred())
+									Expect(found).To(BeTrue())
+									pending, err := job.GetPendingBuilds()
+									Expect(err).NotTo(HaveOccurred())
+									return pending
+								}
+
+								Context("and nothing else went wrong", func() {
+									BeforeEach(func() {
+										fakeStep.RunReturns(false, interrupted())
+									})
+
+									It("errors the build, records the interruption on it and reruns it", func() {
+										waitGroup.Wait()
+										Expect(realBuild.Reload()).To(BeTrue())
+										Expect(realBuild.Status()).To(Equal(db.BuildStatusErrored))
+										Expect(realBuild.Interruption()).To(Equal(&atc.BuildInterruption{
+											Reason: "preempted", Pod: "task-abc", Node: "spot-1", CommandStarted: true,
+										}))
+
+										reruns := pendingReruns()
+										Expect(reruns).To(HaveLen(1))
+										Expect(reruns[0].Name()).To(Equal(realBuild.Name() + ".1"))
+										Expect(reruns[0].RerunOf()).To(Equal(realBuild.ID()))
+										Expect(reruns[0].InterruptedBuildID()).To(Equal(realBuild.ID()))
+									})
+								})
+
+								Context("and every step that errored was lost", func() {
+									BeforeEach(func() {
+										var all error
+										all = multierror.Append(all, interrupted())
+										all = multierror.Append(all, interrupted())
+										fakeStep.RunReturns(false, all)
+									})
+
+									It("reruns the build", func() {
+										waitGroup.Wait()
+										Expect(pendingReruns()).To(HaveLen(1))
+									})
+								})
+
+								Context("and another step errored for a reason of its own", func() {
+									BeforeEach(func() {
+										var mixed error
+										mixed = multierror.Append(mixed, interrupted())
+										mixed = multierror.Append(mixed, errors.New("nope"))
+										fakeStep.RunReturns(false, mixed)
+									})
+
+									It("errors the build as any other, records no interruption and reruns nothing", func() {
+										waitGroup.Wait()
+										Expect(realBuild.Reload()).To(BeTrue())
+										Expect(realBuild.Status()).To(Equal(db.BuildStatusErrored))
+										Expect(realBuild.Interruption()).To(BeNil())
+										Expect(pendingReruns()).To(BeEmpty())
+									})
+								})
+
+								// An abort that came with the loss: the step ends by
+								// its interruption, not by the cancelled context.
+								Context("and the build was aborted", func() {
+									BeforeEach(func() {
+										startRow := prepareRow
+										prepareRow = func() {
+											startRow()
+
+											abortHandle, found, err := fixture.BuildFactory.Build(realBuild.ID())
+											Expect(err).NotTo(HaveOccurred())
+											Expect(found).To(BeTrue())
+											Expect(abortHandle.MarkAsAborted()).To(Succeed())
+										}
+										fakeStep.RunReturns(false, interrupted())
+									})
+
+									It("reruns nothing", func() {
+										waitGroup.Wait()
+										Expect(realBuild.Reload()).To(BeTrue())
+										Expect(realBuild.IsRunning()).To(BeFalse())
+										Expect(pendingReruns()).To(BeEmpty())
+									})
+								})
+
+								Context("on a check build", func() {
+									BeforeEach(func() {
+										useCheckBuild()
+										fakeStep.RunReturns(false, interrupted())
+									})
+
+									It("errors the check, which runs again on its interval and not as a rerun", func() {
+										waitGroup.Wait()
+										Expect(realBuild.Reload()).To(BeTrue())
+										Expect(realBuild.Status()).To(Equal(db.BuildStatusErrored))
+										Expect(realBuild.Interruption()).To(Equal(&atc.BuildInterruption{
+											Reason: "preempted", Pod: "task-abc", Node: "spot-1", CommandStarted: true,
+										}))
+										Expect(realBuild.JobID()).To(BeZero())
+									})
+								})
 							})
 
 							Context("when the build finishes with cancelled error", func() {
