@@ -357,21 +357,27 @@ The chart has no value for it. It renders:
   web's `--kubernetes-step-channel-bind-port`, which the chart never passes;
   `web.tls.bindPort` and `metrics.port` may not be 8444 under `job`, and the
   render says so.
-- with `networkPolicy.enabled`, port 8444 beside 8080 in the rule that
-  admits step pods to the web, and with `networkPolicy.taskEgressTo` the
-  same two ports in the rule that lets step pods out to it.
+- with `networkPolicy.enabled`, a rule that admits step pods to the web on
+  8444, and with `networkPolicy.taskEgressTo` a rule that lets step pods out
+  to it on 8444. Neither names 8080: a task that calls the web's API from
+  inside the cluster needs an entry in `taskEgressTo` (`MIGRATING.md`, "What
+  a step pod can reach of the web after step 3").
 
 The chart sends every step pod there: the step envelope URL it gives the web
 is `https://<fullname>-web-step.<release namespace>.svc:8444/runtime/v1/step-envelope`,
 whatever `web.tls` and `service.httpPort` are, and the web stamps its trust
 anchor into each step Job so the pod verifies the web before it tells it a
-token. The web logs `step-channel-listening` at startup, with the address,
+token. The web serves those routes nowhere else, and refuses to start on
+`job` with a step envelope URL that is not https. It logs
+`step-channel-listening` at startup, with the address,
 the host its certificate names and the SHA-256 of its trust anchor; every
 replica logs the same anchor.
 
-Two things follow for an operator. **A web image from before the step
+Three things follow for an operator. **A web image from before the step
 channel must not run under this chart on `job`**: it does not listen on
-8444, and every step that needs an envelope fails. And **the session signing
+8444, and every step that needs an envelope fails. **This image must not
+run on `job` under a chart from before the step channel's https URL**: it
+refuses to start, naming the URL. And **the session signing
 key is now what step pods trust the web by**: rotate
 `secrets.signingKeySecret` only after a drain. `MIGRATING.md`, "The step
 channel over TLS", has the order to deploy in, the checks, and the rotation.

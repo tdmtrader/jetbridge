@@ -363,10 +363,14 @@ step Job ─▶ launcher init env JB_STEP_CA ─▶ /jb/step-ca.pem (main: read-
   (8444): TLS 1.3, HTTP/1.1, the three routes and nothing else, with its own
   timeouts. The web logs `step-channel-listening` with the address, the host
   and the anchor's SHA-256 when it is up. Under `exec` nothing listens.
-- **The anchor is stamped only for an https step envelope URL**, which is
-  what the chart renders: the listener's own Service. A step Job sent to a
-  plain-HTTP URL carries none and its pod verifies nothing; the web still
-  serves it the three routes on its own port.
+- **The routes are served there and nowhere else.** The web's own ports
+  answer 404 for them, and each route refuses a request that did not arrive
+  over TLS. With `networkPolicy.enabled` the chart's rules for step pods
+  name 8444 and not the web's 8080.
+- **Every step Job whose pod calls the web carries the anchor.** The step
+  envelope URL is https, at the listener's own Service on a chart
+  deployment: a web on `job` refuses to start with any other, and no step
+  Job is built for one or without an anchor.
 - **A certificate the pod's anchor does not accept ends the step at once**,
   by name: the launcher does not wait out its ten minutes, and a producer's
   handoff fails within its timeout naming the certificate. It happens to a
@@ -374,7 +378,7 @@ step Job ─▶ launcher init env JB_STEP_CA ─▶ /jb/step-ca.pem (main: read-
   host, changed, and that has not yet called the web. A step already running
   its command is unaffected.
 - **A web with a session signing key it generated for itself** cannot be on
-  an https step envelope URL: it refuses to start.
+  `job`: it refuses to start.
 
 ## Run credential delivery
 
@@ -406,13 +410,9 @@ with the second check's verdict. The offer lives in the memory of the web that
 took the owner's request, so with several web replicas each of the producer's
 requests reaches it only with probability; a miss refuses or fails the
 handoff, which says so, and never misdelivers. The route is the step
-channel's (above). Where the step envelope URL is https, as the chart
-renders it, the producer is given the trust anchor's file and tells its
-token, and takes a credential, only to and from a web the anchor vouches
-for. Where a web was started with a plain-HTTP URL, the credential and the
-step token are readable on the pod network and nothing proves the web to
-the producer, so an answer can be substituted there (ADR-0017 says what
-that costs). A start the other step runtime made, met after a runtime
+channel's (above): the producer is given the trust anchor's file and tells
+its token, and takes a credential, only to and from a web the anchor
+vouches for. A start the other step runtime made, met after a runtime
 switch, is refused by name.
 
 A session deadline and a stop are the same field. A stop still cuts a pod

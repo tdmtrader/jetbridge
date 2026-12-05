@@ -213,10 +213,10 @@ exited with, and one stopped because its pod was taken is recorded and
 reported as an **Interruption**.
 The launcher init is the same binary, run from the jetbridge image with no
 shell: it copies itself into an emptyDir main mounts read-only, writes the
-**Step channel trust anchor** beside it when the step was given one, and
-opens a resource step's answer directory. Given a trust anchor, the launcher
-accepts only a web that anchor vouches for; a certificate it does not accept
-ends the step at once, by name, and it follows no redirect.
+**Step channel trust anchor** beside it when the step calls the web, and
+opens a resource step's answer directory. The launcher accepts only a web
+its trust anchor vouches for; a certificate it does not accept ends the step
+at once, by name, and it follows no redirect.
 _Avoid_: entrypoint, emissary, wrapper, supervisor (that is the exec
 runtime's in-pod script)
 
@@ -251,11 +251,11 @@ them: the step envelope, and a Run's credential and its acknowledgement
 URL (`--kubernetes-step-envelope-url`); the Run credential URL is derived
 from it. Under the `job` step runtime the web serves the three on a TLS
 listener of its own (`--kubernetes-step-channel-bind-port`, 8444; TLS 1.3,
-those routes only), which a pod sent to an https step envelope URL reaches
-and verifies against its trust anchor; the chart sends every step pod there,
-at the listener's own Service. A pod sent to a plain-HTTP URL verifies
-nothing and is served the same routes on the web's own port, which a web
-started with such a URL still does
+those routes only) and nowhere else: its own port answers 404 for them, and
+each route refuses a request that did not arrive over TLS. The step envelope
+URL is https or the web does not start, every pod verifies the web against
+its trust anchor, and the chart sends step pods to the listener's own
+Service
 ([ADR-0019](../../../docs/adr/0019-the-step-channel-is-the-webs-own-tls-listener.md)).
 Under `exec` there is no step channel.
 _Avoid_: envelope channel, step API, launcher endpoint
@@ -264,8 +264,8 @@ _Avoid_: envelope channel, step API, launcher endpoint
 The CA certificate a step pod verifies the web against: derived by the web
 from its session signing key, the same bytes in every replica and after
 every restart, and vouching for one name only, the step envelope URL's host.
-The web stamps it into a step Job sent to an https step envelope URL, as the
-launcher init's `JB_STEP_CA`; the init writes it to `/jb/step-ca.pem`, which
+The web stamps it into every step Job whose pod calls it, as the launcher
+init's `JB_STEP_CA`; the init writes it to `/jb/step-ca.pem`, which
 the launcher (`--ca-file`) and an exact task's worker
 (`JETBRIDGE_STEP_CA_FILE`) read. It is in no Kubernetes object of its own
 and cannot change under a pod. A pod holds the anchor of the key its web had
@@ -281,10 +281,10 @@ start, answers that pod once it has held the pod to the session lifetime. The
 producer acknowledges having staged it and proceeds only on the web's answer
 that the pod was still the start's pod afterwards. The two meet in one web's
 memory, never in a Kubernetes object or a database. It is the `job` step
-runtime's only transport: the runtime names the URL and the step token file
-in an exact task's container, and the step channel trust anchor's file when
-the URL is https, so the producer tells its token and takes a credential
-only from a web that anchor vouches for. A pause pod is handed its credential by exec,
+runtime's only transport: the runtime names the URL, the step token file and
+the step channel trust anchor's file in an exact task's container, so the
+producer tells its token and takes a credential only from a web that anchor
+vouches for. A pause pod is handed its credential by exec,
 by a web on `exec`; a start the other step runtime made is refused by name
 ([ADR-0017](../../../docs/adr/0017-a-step-jobs-producer-pulls-its-run-credential.md)).
 _Avoid_: credential envelope, credential fetch, pull handoff
