@@ -222,7 +222,7 @@ func (p *execProcess) Wait(ctx context.Context) (result runtime.ProcessResult, r
 			// of its bytes. The path survives deletion and includes any final
 			// writes; consumers of a cancelled task expect partial output.
 			// RecordOutputs has no error result: the backend logs failures.
-			p.storageBackend.RecordOutputs(recordCtx, p.container.handle, p.runningNodeName, p.container.volumes, p.container.containerSpec)
+			p.storageBackend.RecordOutputs(recordCtx, p.container.handle, p.container.stepDirectory(), p.runningNodeName, p.container.volumes, p.container.containerSpec)
 		}
 	}()
 
@@ -894,7 +894,7 @@ func (p *execProcess) uploadOutputsToArtifactStore(ctx context.Context) error {
 		"type":    string(p.container.containerSpec.Type),
 	})
 	logger.Info("recording-daemonset-artifacts")
-	p.storageBackend.RecordOutputs(ctx, p.container.handle, nodeName, p.container.volumes, p.container.containerSpec)
+	p.storageBackend.RecordOutputs(ctx, p.container.handle, p.container.stepDirectory(), nodeName, p.container.volumes, p.container.containerSpec)
 	return nil
 }
 

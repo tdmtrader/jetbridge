@@ -30,7 +30,7 @@ type cancelledOutputBackend struct {
 	record func(context.Context, string, string, []*Volume, runtime.ContainerSpec)
 }
 
-func (b cancelledOutputBackend) RecordOutputs(ctx context.Context, handle, node string, volumes []*Volume, spec runtime.ContainerSpec) {
+func (b cancelledOutputBackend) RecordOutputs(ctx context.Context, handle, _, node string, volumes []*Volume, spec runtime.ContainerSpec) {
 	b.record(ctx, handle, node, volumes, spec)
 }
 
@@ -184,7 +184,7 @@ var _ = Describe("Recording abandoned output locations", func() {
 		backend.wire = wire
 		ctx, cancel := context.WithTimeout(context.WithValue(context.Background(), "output-test", "retained"), time.Second)
 		defer cancel()
-		backend.RecordOutputs(ctx, "task", "node-1", []*Volume{NewStubVolume("report", "worker", "/report")},
+		backend.RecordOutputs(ctx, "task", "task", "node-1", []*Volume{NewStubVolume("report", "worker", "/report")},
 			runtime.ContainerSpec{Type: db.ContainerTypeTask, Outputs: runtime.OutputPaths{"report": "/report"}})
 		Expect(transport.paths).To(Equal([]string{"/register", "/mirror"}))
 	})

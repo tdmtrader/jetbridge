@@ -509,8 +509,9 @@ func (r *Reaper) runningBuilds(logger lager.Logger) map[string]bool {
 }
 
 // cleanupDaemonSetArtifacts asks the artifact daemon to drop each destroyed
-// container's step directory, steps/<handle>, and retires the locator keys
-// recorded for it. Best-effort — failures are logged but don't block GC.
+// container's step directory, steps/<handle>, and the directory of each
+// repeat of it that recorded an output, and retires the locator keys recorded
+// for it. Best-effort — failures are logged but don't block GC.
 //
 // The Reaper is handed container handles and the locator is keyed by volume
 // handle ("<h>-dir", "<h>-input-N", "<h>-output-<name>"), so the step is found
@@ -560,8 +561,12 @@ func (r *Reaper) cleanupDaemonSetArtifacts(ctx context.Context, logger lager.Log
 
 		done := true
 		for _, node := range step.Nodes {
-			if !r.deleteStepDir(ctx, logger, handle, node) {
-				done = false
+			// steps/<handle>, and the directory of each repeat that recorded
+			// an output.
+			for _, directory := range step.Directories {
+				if !r.deleteStepDir(ctx, logger, directory, node) {
+					done = false
+				}
 			}
 		}
 		if done {

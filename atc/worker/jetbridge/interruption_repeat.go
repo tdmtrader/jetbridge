@@ -2,23 +2,28 @@ package jetbridge
 
 // A step run again in place after an interruption (runtime.Repeat).
 //
-// The step keeps its container, and so its handle, its Job or pod name and
-// its step directory. What the lost run left under those names is disposed of
-// here, before anything of the repeat is attached to or made, so the repeat
-// is a first run in every other respect: Attach finds nothing, Run makes a
-// new Job or pause pod, and the outputs recorded are the new run's. This is
-// the only path that removes a pod whose command had started so that the
-// command can be run again, and it is taken only for a container whose spec
-// carries a Repeat: a task, a get, a put or a check the engine decided to
-// repeat. It removes by force only a pod that is terminal
-// (awaitInterruptedPodDead), and it loosens nothing for
-// recreatePausePod, which still refuses once the exec transport has carried a
-// byte.
+// The step keeps its container, and so its handle and its Job or pod name.
+// What the lost run left under those names is disposed of here, before
+// anything of the repeat is attached to or made, so the repeat is a first run
+// in every other respect: Attach finds nothing, Run makes a new Job or pause
+// pod, and the outputs recorded are the new run's. This is the only path that
+// removes a pod whose command had started so that the command can be run
+// again, and it is taken only for a container whose spec carries a Repeat: a
+// task, a get, a put or a check the engine decided to repeat. It removes by
+// force only a pod that is terminal (awaitInterruptedPodDead), and it loosens
+// nothing for recreatePausePod, which still refuses once the exec transport
+// has carried a byte.
+//
+// The repeat does not keep the step directory. Each repeat writes a
+// directory of its own (repeatStepDirectory), so what an interrupted run left
+// on its node is under a name no later step is ever told to resolve, whether
+// or not it could be deleted.
 
 import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -62,6 +67,85 @@ const repeatIDLabelKey = "concourse.ci/interruption-repeat-id"
 // can shorten it.
 var interruptedRunGrace = 2 * time.Minute
 
+// stepDirectoryAnnotation names, on the Job and pod of a repeat, the step
+// directory that run writes: steps/<value> on its node. A first run's pod has
+// no such annotation; its step directory is named by its handle. A web that
+// finds the pod after a restart reads its directory here
+// (followStepDirectory), and so does the artifact daemon's sweeper, which
+// spares the directory of a pod still on its node
+// (cmd/artifact-daemon/outputplane: stepDirectoryAnnotation).
+const stepDirectoryAnnotation = "concourse.ci/step-directory"
+
+// repeatStepDirectoryInfix joins a handle and a repeat's ID into the name of
+// that repeat's step directory.
+const repeatStepDirectoryInfix = ".repeat-"
+
+// repeatStepDirectory is the name of the step directory of the repeat with
+// this ID: a sibling of the first run's steps/<handle>, never the same
+// directory as any other run's. The lost run's partial outputs stay under the
+// lost run's name, and only a run that finished files its outputs
+// (RecordOutputs), so a later step is told to resolve the finished run's
+// directory and no other.
+func repeatStepDirectory(handle, id string) string {
+	return handle + repeatStepDirectoryInfix + id
+}
+
+// validRepeatID reports whether id can name a step directory: it becomes part
+// of a path on a node.
+func validRepeatID(id string) bool {
+	if id == "" || len(id) > 64 {
+		return false
+	}
+	for _, r := range id {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '-', r == '_':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// isRepeatStepDirectory reports whether directory names the step directory of
+// a repeat of the container with this handle.
+func isRepeatStepDirectory(handle, directory string) bool {
+	id, ok := strings.CutPrefix(directory, handle+repeatStepDirectoryInfix)
+	return ok && validRepeatID(id)
+}
+
+// stepDirectory is the name, under steps/, of the directory this container's
+// run writes: the handle for a first run, a repeat's own for a repeat.
+func (c *Container) stepDirectory() string {
+	c.stepDirMu.RLock()
+	defer c.stepDirMu.RUnlock()
+	if c.stepDir != "" {
+		return c.stepDir
+	}
+	return c.handle
+}
+
+// followStepDirectory takes the step directory of a Job or pod this container
+// found rather than made, from its annotations. A web that restarted runs the
+// step with no Repeat and may find a repeat's pod still running: the outputs
+// are where that pod writes them. Only the directory of a repeat of this
+// container's own handle is taken; anything else leaves the directory as it
+// is.
+func (c *Container) followStepDirectory(annotations map[string]string) {
+	directory := annotations[stepDirectoryAnnotation]
+	c.stepDirMu.Lock()
+	defer c.stepDirMu.Unlock()
+	switch {
+	case directory == "":
+		// A first run's pod. A repeat keeps its own directory: it follows no
+		// pod but the one it made.
+		if c.containerSpec.Repeat == nil {
+			c.stepDir = ""
+		}
+	case isRepeatStepDirectory(c.handle, directory):
+		c.stepDir = directory
+	}
+}
+
 // interruptedRunRemoval bounds the wait for a dead pod removed outright to
 // leave the API.
 const interruptedRunRemoval = 30 * time.Second
@@ -70,8 +154,8 @@ const interruptedRunRemoval = 30 * time.Second
 // directory from a node's artifact daemon.
 const staleStepDirBudget = 5 * time.Second
 
-// prepareRepeat disposes of what the step's lost run left and decides which
-// nodes the repeat's pod is kept off. It does nothing for a first run. Every
+// prepareRepeat names the repeat's own step directory, disposes of what the
+// step's lost run left, and decides which nodes the repeat's pod is kept off. It does nothing for a first run. Every
 // error it returns but the refusal of an exact execution is a
 // runtime.ErrRepeatNotStarted: nothing of the repeat ran.
 func (c *Container) prepareRepeat(ctx context.Context) error {
@@ -82,13 +166,21 @@ func (c *Container) prepareRepeat(ctx context.Context) error {
 	if c.containerSpec.ExecutionControl != nil {
 		return fmt.Errorf("%w: the outcome of one lost with its node stays unresolved", runtime.ErrNeverRepeated)
 	}
+	if !validRepeatID(repeat.ID) {
+		return repeatNotStarted(fmt.Errorf("repeat %d has the ID %q, which cannot name a step directory of its own", repeat.Number, repeat.ID))
+	}
+	c.stepDirMu.Lock()
+	c.stepDir = repeatStepDirectory(c.handle, repeat.ID)
+	c.stepDirMu.Unlock()
 	logger := lagerctx.FromContext(ctx).Session("prepare-repeat", lager.Data{
 		"handle": c.handle, "repeat": repeat.Number, "repeat-id": repeat.ID, "lost-nodes": repeat.LostNodes,
+		"step-directory": repeatStepDirectory(c.handle, repeat.ID),
 	})
-	if err := c.discardInterruptedRun(ctx, logger); err != nil {
+	earlier, err := c.discardInterruptedRun(ctx, logger)
+	if err != nil {
 		return repeatNotStarted(err)
 	}
-	c.removeStaleStepDirs(ctx, logger)
+	c.removeStaleStepDirs(ctx, logger, earlier)
 	keepOff, err := c.nodesToKeepOff(ctx, logger)
 	if err != nil {
 		return repeatNotStarted(err)
@@ -113,8 +205,15 @@ func (c *Container) ownRepeat(labels map[string]string) bool {
 
 // discardInterruptedRun deletes the Job (job step runtime) or the pause pod
 // (exec step runtime) of the step's earlier run, by an ordinary deletion, and
-// waits until that run is known dead.
-func (c *Container) discardInterruptedRun(ctx context.Context, logger lager.Logger) error {
+// waits until that run is known dead. It returns the step directories of the
+// earlier repeats whose Job or pod was there to name one.
+func (c *Container) discardInterruptedRun(ctx context.Context, logger lager.Logger) ([]string, error) {
+	var earlier []string
+	noteDirectory := func(annotations map[string]string) {
+		if directory := annotations[stepDirectoryAnnotation]; isRepeatStepDirectory(c.handle, directory) {
+			earlier = append(earlier, directory)
+		}
+	}
 	pods := c.clientset.CoreV1().Pods(c.config.Namespace)
 
 	var left []corev1.Pod
@@ -123,18 +222,19 @@ func (c *Container) discardInterruptedRun(ctx context.Context, logger lager.Logg
 		switch {
 		case apierrors.IsNotFound(err):
 		case err != nil:
-			return fmt.Errorf("reading the step job of the earlier run: %w", err)
+			return nil, fmt.Errorf("reading the step job of the earlier run: %w", err)
 		case c.ownRepeat(job.Labels):
-			return nil
+			return nil, nil
 		default:
+			noteDirectory(job.Annotations)
 			logger.Info("deleting-interrupted-step-job", lager.Data{"job": job.Name, "uid": job.UID})
 			if err := deleteStepJob(ctx, c.clientset, c.config.Namespace, job.Name, job.UID); err != nil {
-				return err
+				return nil, err
 			}
 		}
 		listed, err := pods.List(ctx, metav1.ListOptions{LabelSelector: jobNameLabelKey + "=" + c.podName})
 		if err != nil {
-			return fmt.Errorf("listing the pods of the earlier run: %w", err)
+			return nil, fmt.Errorf("listing the pods of the earlier run: %w", err)
 		}
 		for _, pod := range listed.Items {
 			if !c.ownRepeat(pod.Labels) {
@@ -145,16 +245,17 @@ func (c *Container) discardInterruptedRun(ctx context.Context, logger lager.Logg
 		pod, err := pods.Get(ctx, c.podName, metav1.GetOptions{})
 		switch {
 		case apierrors.IsNotFound(err):
-			return nil
+			return nil, nil
 		case err != nil:
-			return fmt.Errorf("reading the pod of the earlier run: %w", err)
+			return nil, fmt.Errorf("reading the pod of the earlier run: %w", err)
 		case c.ownRepeat(pod.Labels):
-			return nil
+			return nil, nil
 		}
 		left = append(left, *pod)
 	}
 
 	for i := range left {
+		noteDirectory(left[i].Annotations)
 		// An ordinary deletion: the pod leaves the API only once its kubelet
 		// has confirmed its containers ended. A Job's pods are deleted this
 		// way by the Job's deletion; one the Job no longer owns is not.
@@ -163,14 +264,14 @@ func (c *Container) discardInterruptedRun(ctx context.Context, logger lager.Logg
 			uid := left[i].UID
 			err := pods.Delete(ctx, left[i].Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid}})
 			if err != nil && !apierrors.IsNotFound(err) && !apierrors.IsConflict(err) {
-				return fmt.Errorf("deleting pod %s of the earlier run: %w", left[i].Name, err)
+				return nil, fmt.Errorf("deleting pod %s of the earlier run: %w", left[i].Name, err)
 			}
 		}
 		if err := c.awaitInterruptedPodDead(ctx, logger, &left[i]); err != nil {
-			return err
+			return nil, err
 		}
 	}
-	return nil
+	return earlier, nil
 }
 
 // awaitInterruptedPodDead returns once one pod of the earlier run is known
@@ -258,24 +359,38 @@ func podTerminal(pod *corev1.Pod) bool {
 }
 
 // removeStaleStepDirs asks the artifact daemon of each lost node, if it still
-// answers, to delete the step's directory. The lost run may have written part
-// of an output there, and a daemon resolves a key from its own disk before it
-// asks a peer, so a later step landing on that node could otherwise be handed
-// the lost run's partial output. Best effort: a node that is gone has no
-// daemon to ask, and its directory goes with it or to the sweeper.
-func (c *Container) removeStaleStepDirs(ctx context.Context, logger lager.Logger) {
+// answers, to delete the step directories the earlier runs left there: the
+// first run's, and that of each earlier repeat whose pod was still there to
+// say so. Disk hygiene, and best effort. Nothing depends on it: the repeat
+// writes a directory of its own, so a directory left here is one no step is
+// told to resolve, and the node's sweeper removes it once its pod is gone and
+// it has not been read for the TTL.
+func (c *Container) removeStaleStepDirs(ctx context.Context, logger lager.Logger, earlier []string) {
 	backend, ok := c.storageBackend.(*DaemonSetBackend)
 	if !ok || backend == nil || backend.wire == nil || backend.nodeIPResolver == nil {
 		return
 	}
+	own := c.stepDirectory()
+	directories := []string{}
+	for _, directory := range append([]string{c.handle}, earlier...) {
+		if directory != own && !slices.Contains(directories, directory) {
+			directories = append(directories, directory)
+		}
+	}
 	for _, node := range c.containerSpec.Repeat.LostNodes {
 		removeCtx, cancel := context.WithTimeout(ctx, staleStepDirBudget)
 		host, err := daemonAddress(removeCtx, node, backend.daemonClient, backend.nodeIPResolver)
-		if err == nil {
-			err = backend.wire.Delete(removeCtx, host, artifactwire.StepsPrefix+c.handle)
+		for _, directory := range directories {
+			if err != nil {
+				break
+			}
+			err = backend.wire.Delete(removeCtx, host, artifactwire.StepsPrefix+directory)
+			if errors.Is(err, artifactwire.ErrNotFound) {
+				err = nil
+			}
 		}
 		cancel()
-		if err != nil && !errors.Is(err, artifactwire.ErrNotFound) {
+		if err != nil {
 			logger.Info("stale-step-directory-left", lager.Data{"node": node, "error": err.Error()})
 		}
 	}

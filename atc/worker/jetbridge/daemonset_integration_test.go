@@ -570,7 +570,7 @@ func TestDaemonSetMode_LocatorRecordCalledAfterUpload(t *testing.T) {
 
 	// recordOutputLocations should exist and record each output volume's
 	// artifact key → node name in the locator.
-	p.storageBackend.RecordOutputs(context.Background(), p.container.handle, "test-node-1", p.container.volumes, p.container.containerSpec)
+	p.storageBackend.RecordOutputs(context.Background(), p.container.handle, p.container.handle, "test-node-1", p.container.volumes, p.container.containerSpec)
 
 	// Verify the locator was populated for the output volume.
 	key := ArtifactKey(vol.Handle())
@@ -622,7 +622,7 @@ func TestDaemonSetMode_RecordOutputLocationsWithEmptyNodeName(t *testing.T) {
 	}
 
 	// Record with empty node name (simulates fetchPodNodeName failure).
-	p.storageBackend.RecordOutputs(context.Background(), p.container.handle, "", p.container.volumes, p.container.containerSpec)
+	p.storageBackend.RecordOutputs(context.Background(), p.container.handle, p.container.handle, "", p.container.volumes, p.container.containerSpec)
 
 	// Should still record the hostDir so downstream steps can locate it.
 	key := ArtifactKey(vol.Handle())
@@ -1275,7 +1275,7 @@ func TestDaemonSetMode_NoAliasRegistrationWithoutNodeName(t *testing.T) {
 
 	// Record with empty node name — should NOT attempt daemon registration
 	// (would fail with DNS error). This just verifies no panic.
-	p.storageBackend.RecordOutputs(context.Background(), p.container.handle, "", p.container.volumes, p.container.containerSpec)
+	p.storageBackend.RecordOutputs(context.Background(), p.container.handle, p.container.handle, "", p.container.volumes, p.container.containerSpec)
 
 	// Locator should still be populated.
 	key := ArtifactKey(vol.Handle())
@@ -1371,7 +1371,7 @@ func TestDaemonSetMode_CacheMissFlow(t *testing.T) {
 		container:      producer,
 		storageBackend: producer.storageBackend,
 	}
-	producerProcess.storageBackend.RecordOutputs(context.Background(), producerProcess.container.handle, "node-a", producerProcess.container.volumes, producerProcess.container.containerSpec)
+	producerProcess.storageBackend.RecordOutputs(context.Background(), producerProcess.container.handle, producerProcess.container.handle, "node-a", producerProcess.container.volumes, producerProcess.container.containerSpec)
 
 	// Verify the locator was populated.
 	key := ArtifactKey(producerVol.Handle())
@@ -1565,7 +1565,7 @@ func TestDaemonSetMode_ConcurrentBuildsShareCache(t *testing.T) {
 		storageBackend: NewDaemonSetBackend(cfg, locator, nil, nil),
 	}
 	p1 := &execProcess{id: "get-1", podName: "get-pod-1", config: cfg, container: producer, storageBackend: producer.storageBackend}
-	p1.storageBackend.RecordOutputs(context.Background(), p1.container.handle, "node-a", p1.container.volumes, p1.container.containerSpec)
+	p1.storageBackend.RecordOutputs(context.Background(), p1.container.handle, p1.container.handle, "node-a", p1.container.volumes, p1.container.containerSpec)
 
 	// Build 2 consumes the same volume via cache hit.
 	consumer1 := &Container{
@@ -1653,7 +1653,7 @@ func TestDaemonSetMode_OverlappingInputOutputRecordsInputVolume(t *testing.T) {
 		storageBackend: c.storageBackend,
 	}
 
-	p.storageBackend.RecordOutputs(context.Background(), p.container.handle, "node-a", p.container.volumes, p.container.containerSpec)
+	p.storageBackend.RecordOutputs(context.Background(), p.container.handle, p.container.handle, "node-a", p.container.volumes, p.container.containerSpec)
 
 	// The input volume should be recorded since it's the one actually
 	// mounted in the pod and the only volume created for this path.
@@ -1707,7 +1707,7 @@ func TestDaemonSetMode_ProducerModifierConsumerChain(t *testing.T) {
 		id: "producer", podName: "producer-pod", config: cfg, container: producerContainer,
 		storageBackend: producerContainer.storageBackend,
 	}
-	producerProcess.storageBackend.RecordOutputs(context.Background(), producerProcess.container.handle, "node-a", producerProcess.container.volumes, producerProcess.container.containerSpec)
+	producerProcess.storageBackend.RecordOutputs(context.Background(), producerProcess.container.handle, producerProcess.container.handle, "node-a", producerProcess.container.volumes, producerProcess.container.containerSpec)
 
 	// Verify producer recorded correctly
 	producerKey := ArtifactKey(producerVol.Handle())
@@ -1748,7 +1748,7 @@ func TestDaemonSetMode_ProducerModifierConsumerChain(t *testing.T) {
 	modifierProcess := &execProcess{
 		id: "modifier", podName: "modifier-pod", config: cfg, container: modifierContainer, storageBackend: modifierContainer.storageBackend,
 	}
-	modifierProcess.storageBackend.RecordOutputs(context.Background(), modifierProcess.container.handle, "node-a", modifierProcess.container.volumes, modifierProcess.container.containerSpec)
+	modifierProcess.storageBackend.RecordOutputs(context.Background(), modifierProcess.container.handle, modifierProcess.container.handle, "node-a", modifierProcess.container.volumes, modifierProcess.container.containerSpec)
 
 	// Step 3: Consumer tries to fetch modifier's output.
 	// registerOutputs (task_step.go) would register modifierInputVol as the
@@ -2114,7 +2114,7 @@ func TestDaemonSetMode_RecordOutputsPointsTheCapturedOutputAtItsStepDirectory(t 
 		}},
 	}))
 
-	backend.RecordOutputs(context.Background(), "capture-handle", "test-node",
+	backend.RecordOutputs(context.Background(), "capture-handle", "capture-handle", "test-node",
 		[]*Volume{captured, ordinary}, spec)
 
 	// The control: the unselected output is exactly where it always was.

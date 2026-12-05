@@ -19,7 +19,11 @@ import (
 // has a nil backend: validateK8sRuntime (atc/atccmd/run_flags.go) refuses a
 // web whose K8s runtime has no artifact daemon host path.
 type StorageBackend interface {
-	StepVolume(name, handle, subdir string) corev1.Volume
+	// StepVolume, BuildFetchInitContainers and BuildCleanupInitContainer are
+	// given the name of the run's step directory under steps/: the
+	// container's handle, or a repeat's own directory
+	// (Container.stepDirectory).
+	StepVolume(name, stepDirectory, subdir string) corev1.Volume
 
 	// CaptureStepVolume is the volume for a capture-selected output.
 	//
@@ -37,10 +41,12 @@ type StorageBackend interface {
 	// task_caches row, or 0 for none (stableCacheKey).
 	CacheVolume(name string, identity atc.TaskCacheIdentity, stepName, cachePath string, taskCacheID int) corev1.Volume
 	ArtifactStoreVolume(containerType db.ContainerType) *corev1.Volume
-	BuildFetchInitContainers(handle string, inputs []runtime.Input, podVolumes []corev1.Volume, mainMounts []corev1.VolumeMount) ([]corev1.Container, error)
-	BuildCleanupInitContainer(handle string, containerType db.ContainerType, reused bool) (*corev1.Container, error)
+	BuildFetchInitContainers(stepDirectory string, inputs []runtime.Input, podVolumes []corev1.Volume, mainMounts []corev1.VolumeMount) ([]corev1.Container, error)
+	BuildCleanupInitContainer(stepDirectory string, containerType db.ContainerType, reused bool) (*corev1.Container, error)
 	BuildAffinity(inputs []runtime.Input, control *runtime.ExecutionControl) *corev1.Affinity
-	RecordOutputs(ctx context.Context, handle, nodeName string, volumes []*Volume, spec runtime.ContainerSpec)
+	// RecordOutputs files the outputs a run left in steps/<stepDirectory> on
+	// nodeName, under the container handle the Reaper is later handed.
+	RecordOutputs(ctx context.Context, handle, stepDirectory, nodeName string, volumes []*Volume, spec runtime.ContainerSpec)
 	WrapVolumeForArtifact(key, handle, workerName string, dbVolume db.CreatedVolume) runtime.Volume
 	WrapVolumeForLookup(ctx context.Context, key, handle, workerName string, dbVolume db.CreatedVolume) runtime.Volume
 

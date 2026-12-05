@@ -150,7 +150,7 @@ func (p *jobProcess) Wait(ctx context.Context) (runtime.ProcessResult, error) {
 			// The backend logs recording failures, never replacing ctx.Err().
 			recordCtx, cancelRecord := context.WithTimeout(context.WithoutCancel(ctx), outputRecordBudget)
 			defer cancelRecord()
-			p.storageBackend.RecordOutputs(recordCtx, p.container.handle, pod.Spec.NodeName, p.container.volumes, p.container.containerSpec)
+			p.storageBackend.RecordOutputs(recordCtx, p.container.handle, p.container.stepDirectory(), pod.Spec.NodeName, p.container.volumes, p.container.containerSpec)
 		}
 	}()
 
@@ -225,7 +225,7 @@ func (p *jobProcess) Wait(ctx context.Context) (runtime.ProcessResult, error) {
 		lagerctx.FromContext(ctx).Session("record-output-locations", lager.Data{
 			"handle": p.container.handle, "pod": podName, "node": state.nodeName,
 		}).Info("recording-daemonset-artifacts")
-		p.storageBackend.RecordOutputs(recordCtx, p.container.handle, state.nodeName, p.container.volumes, p.container.containerSpec)
+		p.storageBackend.RecordOutputs(recordCtx, p.container.handle, p.container.stepDirectory(), state.nodeName, p.container.volumes, p.container.containerSpec)
 	}
 
 	exit := state.result.ExitStatus
@@ -588,7 +588,7 @@ func (p *jobProcess) readAnswer(ctx context.Context, nodeName string) error {
 	if err != nil {
 		return fmt.Errorf("resolving the node that holds the step's answer: %w", err)
 	}
-	body, err := backend.wire.StreamOut(ctx, host, stepAnswerKey(p.container.handle))
+	body, err := backend.wire.StreamOut(ctx, host, stepAnswerKey(p.container.stepDirectory()))
 	if err != nil {
 		if errors.Is(err, artifactwire.ErrNotFound) {
 			return fmt.Errorf("the resource command's answer was not found on node %s", nodeName)

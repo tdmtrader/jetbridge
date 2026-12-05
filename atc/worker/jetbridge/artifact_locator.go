@@ -4,6 +4,7 @@ import (
 	"maps"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 )
 
@@ -51,6 +52,10 @@ type StepArtifacts struct {
 	// Nodes are the distinct nodes those keys were recorded on; empty when
 	// none was known at recording time.
 	Nodes []string
+	// Directories are the step directories the keys were recorded in: the
+	// container's own, steps/<handle>, and that of each repeat of it that
+	// recorded an output. They are what reaping the container deletes.
+	Directories []string
 	// AliasedBy are alias keys -- resource caches -- that resolve into the
 	// step's directory. While any exists, the directory is not the step's
 	// alone to delete.
@@ -127,13 +132,22 @@ func (l *ArtifactLocator) Step(stepDir string) StepArtifacts {
 
 	var step StepArtifacts
 	nodes := map[string]struct{}{}
+	directories := map[string]struct{}{stepDir: {}}
 	for key := range l.stepKeys[stepDir] {
 		step.Keys = append(step.Keys, key)
 		if node := l.locations[key].NodeName; node != "" {
 			nodes[node] = struct{}{}
 		}
+		// A repeat's outputs are in the repeat's own directory, a sibling of
+		// steps/<handle>. A captured output's is the capture's, which is not
+		// the step's to delete.
+		if directory, _, _ := strings.Cut(l.locations[key].HostDir, "/"); isRepeatStepDirectory(stepDir, directory) {
+			directories[directory] = struct{}{}
+		}
 	}
 	step.Nodes = slices.Collect(maps.Keys(nodes))
+	step.Directories = slices.Collect(maps.Keys(directories))
+	sort.Strings(step.Directories)
 	step.AliasedBy = slices.Collect(maps.Keys(l.aliasesInto[stepDir]))
 	sort.Strings(step.Keys)
 	sort.Strings(step.Nodes)

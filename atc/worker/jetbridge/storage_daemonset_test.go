@@ -857,7 +857,7 @@ func TestDaemonSetBackend_RecordOutputs_RecordsInLocator(t *testing.T) {
 		Type:    db.ContainerTypeTask,
 	}
 
-	b.RecordOutputs(context.Background(), "container-handle", "node-1", volumes, spec)
+	b.RecordOutputs(context.Background(), "container-handle", "container-handle", "node-1", volumes, spec)
 
 	key := ArtifactKey("vol-handle-1")
 	loc, found := locator.Locate(key)
@@ -875,7 +875,7 @@ func TestDaemonSetBackend_RecordOutputs_RecordsInLocator(t *testing.T) {
 func TestDaemonSetBackend_RecordOutputs_NilLocatorIsNoop(t *testing.T) {
 	b := NewDaemonSetBackend(testDaemonConfig(), nil, nil, nil)
 	// Should not panic
-	b.RecordOutputs(context.Background(), "handle", "node", nil, runtime.ContainerSpec{})
+	b.RecordOutputs(context.Background(), "handle", "handle", "node", nil, runtime.ContainerSpec{})
 }
 
 // ---------------------------------------------------------------------------

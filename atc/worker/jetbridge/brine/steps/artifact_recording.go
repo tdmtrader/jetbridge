@@ -581,7 +581,7 @@ func artifactRecordDefinitions() []brine.StepDefinition {
 							in.Err = fmt.Errorf("recording panicked after mirror refusal: %v", failure)
 						}
 					}()
-					in.Backend.RecordOutputs(in.Ctx, in.Handle, in.NodeName, in.Volumes, in.producerSpec())
+					in.Backend.RecordOutputs(in.Ctx, in.Handle, in.Handle, in.NodeName, in.Volumes, in.producerSpec())
 				}); err != nil {
 					return in, err
 				}
@@ -603,7 +603,7 @@ func artifactRecordDefinitions() []brine.StepDefinition {
 					return in, err
 				}
 				if err := in.observeRecording("", func() {
-					in.Backend.RecordOutputs(in.Ctx, in.Handle, in.NodeName, in.Volumes, in.producerSpec())
+					in.Backend.RecordOutputs(in.Ctx, in.Handle, in.Handle, in.NodeName, in.Volumes, in.producerSpec())
 				}); err != nil {
 					return in, err
 				}

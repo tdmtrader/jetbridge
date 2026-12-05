@@ -132,7 +132,7 @@ func (rt daemonAddressTransport) RoundTrip(r *http.Request) (*http.Response, err
 }
 
 func (f *daemonAddressFixture) record() {
-	f.backend.RecordOutputs(context.Background(), "step", addressNode,
+	f.backend.RecordOutputs(context.Background(), "step", "step", addressNode,
 		[]*Volume{NewStubVolume("output-volume", "worker", "/tmp/output")},
 		runtime.ContainerSpec{Type: db.ContainerTypeTask, Outputs: runtime.OutputPaths{"result": "/tmp/output"}})
 }
