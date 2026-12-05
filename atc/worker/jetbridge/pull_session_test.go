@@ -347,6 +347,60 @@ var _ = Describe("a Run credential pulled by its producer", func() {
 		Expect(post(RunCredentialPath, `{"run_id":7}`).Code).To(Equal(http.StatusNoContent))
 	})
 
+	DescribeTable("judges the execution and the pod again once the pod has asked, and patches and offers nothing if either changed while it waited",
+		func(change func(), want error) {
+			start := jobStart()
+			pull.pollGrace = time.Minute
+			failed := make(chan error, 1)
+			go func() {
+				defer GinkgoRecover()
+				failed <- deliver(start)
+			}()
+			// The delivery has judged the target and is waiting for it to ask.
+			Eventually(func() bool {
+				store.mu.Lock()
+				defer store.mu.Unlock()
+				return store.pods["uid-"+producerPod] != nil
+			}, 5*time.Second, time.Millisecond).Should(BeTrue())
+			Consistently(failed, 50*time.Millisecond).ShouldNot(Receive())
+
+			change()
+			// The pod's last request reaches the web a moment later. It is
+			// recorded at the rendezvous directly because a pod that is gone
+			// has no token to ask with, and its earlier asking still counts.
+			_, err := store.take(ctx, "uid-"+producerPod, runID, 0)
+			Expect(err).To(MatchError(errNoCredentialOffer))
+
+			Eventually(failed, 5*time.Second).Should(Receive(MatchError(want)))
+			Expect(patches.Load()).To(BeZero(), "the delivery patched a pod it had stopped being able to vouch for")
+			_, err = store.take(ctx, "uid-"+producerPod, runID, 0)
+			Expect(err).To(MatchError(errNoCredentialOffer), "the delivery offered or tombstoned a credential")
+		},
+		Entry("the execution finished", func() {
+			_, err := harness.Client.RecordOutcome(ctx, identity, executioncontrol.AcknowledgementFinish, executioncontrol.ExitOutcome{ExitCode: 0})
+			Expect(err).ToNot(HaveOccurred())
+		}, output.ErrConflict),
+		Entry("the execution was stopped", func() {
+			_, err := harness.Client.RequestStop(ctx, identity)
+			Expect(err).ToNot(HaveOccurred())
+			_, err = harness.Client.RecordOutcome(ctx, identity, executioncontrol.AcknowledgementStop, executioncontrol.ExitOutcome{ExitCode: 143})
+			Expect(err).ToNot(HaveOccurred())
+		}, output.ErrConflict),
+		Entry("the pod's container was restarted", func() {
+			writePod(func(pod *corev1.Pod) {
+				pod.Status.ContainerStatuses[0].RestartCount = 1
+				pod.Status.ContainerStatuses[0].ContainerID = "containerd://second"
+			})
+		}, output.ErrUnresolved),
+		Entry("the pod's container was replaced", func() {
+			writePod(func(pod *corev1.Pod) { pod.Status.ContainerStatuses[0].ContainerID = "containerd://second" })
+		}, output.ErrConflict),
+		Entry("the pod began terminating", func() {
+			writePod(func(pod *corev1.Pod) { pod.DeletionTimestamp = &metav1.Time{Time: time.Now()} })
+		}, output.ErrUnresolved),
+		Entry("the pod was replaced", replacePod, output.ErrUnresolved),
+	)
+
 	It("counts a pod that asked a moment before the delivery began", func() {
 		start := jobStart()
 		Expect(post(RunCredentialPath, `{"run_id":7}`).Code).To(Equal(http.StatusNoContent))
