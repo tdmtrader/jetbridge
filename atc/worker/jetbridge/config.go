@@ -1,6 +1,7 @@
 package jetbridge
 
 import (
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"net/url"
@@ -185,8 +186,16 @@ type Config struct {
 	// StepEnvelopeURL is where a step pod's launcher fetches its step
 	// envelope (a resource command's request JSON) under StepRuntimeJob,
 	// presenting its pod-bound projected ServiceAccount token. The web's
-	// in-cluster Service URL.
+	// in-cluster Service URL. With an https URL the pod verifies the web
+	// against StepChannelCA.
 	StepEnvelopeURL string
+
+	// StepChannelCA is the step channel trust anchor, a PEM certificate: what
+	// a step Job's pod verifies the web against when StepEnvelopeURL is
+	// https. The web derives it from its session signing key
+	// (stepchannel.Authority) and stamps it into every such Job; it is
+	// required with an https URL and unused with any other.
+	StepChannelCA string
 
 	// ImageRegistry names the registry auth secret for resource type images.
 	// When set, its SecretName is auto-added to imagePullSecrets on every
@@ -284,6 +293,25 @@ func (c Config) RunCredentialURL() (string, error) {
 	envelope.Path = path.Join(path.Dir(route), path.Base(RunCredentialPath))
 	envelope.RawPath, envelope.RawQuery, envelope.Fragment = "", "", ""
 	return envelope.String(), nil
+}
+
+// stepChannelAnchored reports whether a step Job's pod reaches the web over
+// TLS, and so must be given the step channel trust anchor: StepEnvelopeURL is
+// https. An https URL with no anchor to give is an error, since the pod would
+// have nothing to verify the web against and every step would fail in its
+// pod.
+func (c Config) stepChannelAnchored() (bool, error) {
+	envelope, err := url.Parse(c.StepEnvelopeURL)
+	if err != nil {
+		return false, fmt.Errorf("the step envelope URL is not a URL: %w", err)
+	}
+	if envelope.Scheme != "https" {
+		return false, nil
+	}
+	if !x509.NewCertPool().AppendCertsFromPEM([]byte(c.StepChannelCA)) {
+		return false, errors.New("the step envelope URL is https and there is no step channel trust anchor for the pod to verify the web against")
+	}
+	return true, nil
 }
 
 // NewClientset creates a Kubernetes clientset from the Config. If

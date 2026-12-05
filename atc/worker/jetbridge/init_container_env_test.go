@@ -183,8 +183,10 @@ func TestEveryInitContainerDefinesEveryVariableItsScriptExpands(t *testing.T) {
 	}
 
 	// The walk reached every init container that runs a script; a shape that
-	// stopped emitting one would otherwise pass by checking nothing.
-	for _, name := range []string{controlInitName, "cleanup-stale", "fetch-inputs", "materialize-run-input-0", launcherInitName} {
+	// stopped emitting one would otherwise pass by checking nothing. The
+	// launcher init is not among them: it runs the launcher, with no shell
+	// (TestTheLauncherInitRunsTheLauncherWithNoShell).
+	for _, name := range []string{controlInitName, "cleanup-stale", "fetch-inputs", "materialize-run-input-0"} {
 		if !seen[name] {
 			t.Errorf("no composed pod had the init container %q; the walk does not cover it", name)
 		}

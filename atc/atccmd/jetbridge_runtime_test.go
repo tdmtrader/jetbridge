@@ -144,6 +144,8 @@ func TestTheReaperSharesTheWorkersArtifactLocator(t *testing.T) {
 var jetbridgeConfigFieldsWithoutAFlag = map[string]string{
 	"StepTolerations": "web derives step tolerations from --kubernetes-preferred-step-node and " +
 		"--kubernetes-required-step-node; only the brine live fixture adds its own, to follow the taints of the node it pins",
+	"StepChannelCA": "the step channel trust anchor is derived from the session signing key, which every web replica mounts, " +
+		"so that no operator supplies it and no two replicas differ (docs/adr/0019)",
 }
 
 // Every flag the runtime reads reaches the one assembled Config, and every

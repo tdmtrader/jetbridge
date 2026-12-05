@@ -44,9 +44,9 @@ const (
 	// (Container.runCredentialPullEnv).
 	RunCredentialURLEnv = "JETBRIDGE_RUN_CREDENTIAL_URL"
 	StepTokenFileEnv    = "JETBRIDGE_STEP_TOKEN_FILE"
-	// StepCAFileEnv names the variable a Run's worker reads a CA for the web
-	// from. Nothing sets it yet; it is the runtime's name all the same
-	// (reservedRunParam).
+	// StepCAFileEnv names the variable a Run's worker reads the file of the
+	// step channel trust anchor from, to verify the web against. The job
+	// step runtime sets it beside the other two when the URL is https.
 	StepCAFileEnv = "JETBRIDGE_STEP_CA_FILE"
 
 	// runCredentialRequestLimit caps the body of either request, which is a
