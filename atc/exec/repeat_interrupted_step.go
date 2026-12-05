@@ -148,6 +148,9 @@ func repeatInterruptedRuns(
 			return ok, lostRunNotAskedAbout(err)
 		}
 		if isStepTimeout(err) {
+			// It ends as a timeout and waits on no pod: a run lost as the
+			// timeout expired was not shown dead.
+			noteLostRunNotShownDead(ctx, err)
 			return ok, err
 		}
 		// A step this one ran inside itself already spent its repeats.
@@ -247,7 +250,11 @@ func lostRunShownDead(ctx context.Context, err error) error {
 	if ctx.Err() != nil {
 		return lostRunNotAskedAbout(err)
 	}
-	if err == nil || isStepTimeout(err) {
+	if isStepTimeout(err) {
+		noteLostRunNotShownDead(ctx, err)
+		return err
+	}
+	if err == nil {
 		return err
 	}
 	var ended *InterruptedStepError

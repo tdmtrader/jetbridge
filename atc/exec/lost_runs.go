@@ -47,6 +47,30 @@ func noteLostRun(ctx context.Context, err error) error {
 	return err
 }
 
+// noteLostRunNotShownDead tells the build's LostRuns of err when it is an
+// interruption that is about to be dropped or reported as something else: a
+// step past its timeout ends as a timeout, whatever its error was, and waits
+// on no pod. The run the interruption took was not shown dead, and is told
+// as one that may be alive. A step that an interruption ended
+// (InterruptedStepError) has asked, and says what it found.
+func noteLostRunNotShownDead(ctx context.Context, err error) {
+	if err == nil {
+		return
+	}
+	var ended *InterruptedStepError
+	if !errors.Is(err, runtime.ErrEarlierRunMayBeAlive) {
+		if errors.As(err, &ended) {
+			return
+		}
+		if _, lost := runtime.InterruptionOf(err); !lost {
+			return
+		}
+	}
+	if lostRuns, ok := ctx.Value(lostRunsKey{}).(*LostRuns); ok {
+		lostRuns.mayBeAlive.Store(true)
+	}
+}
+
 // noteUnsettledLostRuns asks about each run a step lost that nothing has
 // shown dead, as the step ends with err, and tells the build's LostRuns of
 // one that may still be alive. It changes nothing of how the step ended.

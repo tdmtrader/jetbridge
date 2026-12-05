@@ -215,6 +215,7 @@ func (step *PutStep) run(ctx context.Context, state RunState, delegate PutDelega
 	}.Put(ctx, container, delegate.Stderr())
 	if err != nil {
 		if stepTimedOut(ctx) {
+			noteLostRunNotShownDead(ctx, err)
 			trace.SpanFromContext(ctx).AddEvent("step.errored")
 			delegate.Errored(logger, TimeoutLogMessage)
 			return false, nil

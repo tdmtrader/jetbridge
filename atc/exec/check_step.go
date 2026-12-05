@@ -263,6 +263,7 @@ func (step *CheckStep) run(ctx context.Context, state RunState, delegate CheckDe
 			}
 
 			if isStepTimeout(runErr) {
+				noteLostRunNotShownDead(ctx, runErr)
 				oteltrace.SpanFromContext(ctx).AddEvent("step.errored")
 				delegate.Errored(logger, TimeoutLogMessage)
 				return false, nil

@@ -41,6 +41,9 @@ func (ts *TimeoutStep) Run(ctx context.Context, state RunState) (bool, error) {
 	// Only this step's own deadline is a timeout; a deadline some budget
 	// underneath raised is the nested step's error like any other.
 	if err != nil && stepTimedOut(timeoutCtx) {
+		// The error is dropped here. A run lost as the timeout expired was
+		// not shown dead, and the build is told before the word goes.
+		noteLostRunNotShownDead(ctx, err)
 		return false, nil
 	}
 
