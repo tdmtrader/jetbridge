@@ -810,6 +810,27 @@ func TestATokenThatCannotBeReadAgainFailsTheEnvelopeFetchByName(t *testing.T) {
 	}
 }
 
+// The launcher's environment is the step's, which the step's author sets. A
+// proxy named there is not used: the token and the envelope go to the web
+// alone. Go exempts loopback from the environment's proxies, and reads them
+// once per process, so a request to a test server cannot show this; the
+// transport itself is read.
+func TestTheEnvelopeFetchTakesNoProxyFromTheEnvironment(t *testing.T) {
+	t.Setenv("HTTP_PROXY", "http://proxy.invalid:3128")
+	t.Setenv("HTTPS_PROXY", "http://proxy.invalid:3128")
+	client, err := newHTTPClient("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	transport := client.Transport.(*http.Transport)
+	if transport.Proxy != nil {
+		t.Error("the transport has a proxy function")
+	}
+	if !transport.DisableKeepAlives {
+		t.Error("the transport keeps connections alive")
+	}
+}
+
 // A retry opens a new connection, so the Service balances it afresh across
 // the web's replicas: the one that answered 503 does not hold this pod's
 // envelope, and a kept connection would return every retry to it.
