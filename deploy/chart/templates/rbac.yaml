@@ -72,8 +72,10 @@ rules:
   - apiGroups: [""]
     resources: ["pods"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
-  # pods/exec stays granted in both step runtimes: a Run-owned exact
-  # execution still uses exec in this release even under stepRuntime=job.
+  # pods/exec stays granted in both step runtimes. Under stepRuntime=job no
+  # step is run through it, a Run-owned exact execution included; what still
+  # execs there is fly intercept, the Run credential handoff, and reads of a
+  # step the exec runtime started before a switch.
   - apiGroups: [""]
     resources: ["pods/exec"]
     verbs: ["create"]
@@ -97,9 +99,9 @@ rules:
   # One Secret per task step, step-env-<handle>, holding the task's params:
   # the step pod reads each param through a secretKeyRef rather than a
   # literal value in its spec. create makes it, patch points its
-  # ownerReference at the pause pod, delete replaces a stale one and lets the
-  # reaper collect one a web left behind. Granted under both step runtimes: a
-  # Run-owned exact execution runs on exec under either. No get, list or
+  # ownerReference at the pause pod or the step Job, delete replaces a stale
+  # one and lets the reaper collect one a web left behind. Granted under both
+  # step runtimes: a task has one under either. No get, list or
   # watch, so web cannot enumerate the namespace's Secrets -- but these verbs
   # are not narrowed by name: web may patch or delete any Secret in the step
   # namespace, and a patch's response carries the Secret it patched, so it can

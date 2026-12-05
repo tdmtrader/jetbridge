@@ -435,3 +435,49 @@ allowed. So after switching to `granted`, run `hack/step-pod-audit pods` and
 delete the privileged pods it lists beyond a grant (or abort their builds)
 before reading the audit as the gate's. To back out, set `any` (or remove the
 value) and sync.
+
+## Switching the step runtime (2026-12-05)
+
+`kubernetes.stepRuntime` now covers every step, a Run's exact executions
+included: under `job` each is a step Job, and under `exec` each is a pause
+pod, as before. Nothing else in the values changes, and the Role is the same
+as before for each value.
+
+**Drain builds before changing the value, in either direction.** A step
+belongs to the step runtime that started it. A web that finds a step whose
+pause pod (the web now runs `job`) or step Job (the web now runs `exec`) the
+other runtime made does not run it again, does not follow it, and deletes
+nothing: the step ends with an error naming the runtime it belongs to, and
+its build with it. Before this release such a step was silently run a second
+time beside the first pod.
+
+What a switch made without draining leaves:
+
+- An ordinary build's step in flight errors. Rerun the build. The other
+  runtime's pod or Job is collected by the reaper once its build is over.
+- A Run's exact execution whose command had not started stays admitted and
+  unstarted. Aborting its build closes it.
+- A Run's exact execution whose outcome its node already holds is closed with
+  that outcome, and its build ends errored.
+- A Run's exact execution whose command had started and whose outcome was not
+  yet recorded stays open: the build errors on every pass with an unresolved
+  outcome, the Run stays `running`, and aborting or cancelling it does not
+  complete, because only a web on the runtime that started the command can
+  read what it did. Switch the value back, let the Run finish or cancel it
+  there, then switch again.
+
+**Upgrading a deployment that already runs `job` is such a switch for its
+Runs.** Before this release a Run's exact executions ran on pause pods under
+either value, so the ones in flight when the new image starts are, to the new
+web, steps the `exec` runtime started. Let Runs finish before the image
+moves: pause the landing queue and anything else that admits Runs, and wait
+for their builds to end. A Run caught mid-execution anyway is finished by
+running the new image with `kubernetes.stepRuntime: exec` until it ends, then
+switching back to `job` with nothing in flight. Ordinary builds on a `job`
+deployment are unaffected by the upgrade, and a deployment on `exec` has
+nothing to drain for it.
+
+To drain: pause the pipelines and the landing queue, wait for
+`fly builds --count 200` to show nothing `started`, and for
+`kubectl -n <step namespace> get pods,jobs -l concourse.ci/handle` to show no
+running step, then change the value and sync.
