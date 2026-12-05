@@ -237,12 +237,25 @@ down or went, taking the pod). The runtime reports it as the step's typed
 error, with the reason, the pod, the node and whether the command had
 started. It is never the command's own exit: a 143 or 137 left by the signal
 that killed the command, beside a sign the pod was being taken, is the
-interruption's. An interruption ends its build errored and the build's error
-event records it; nothing runs the step again. An exact execution lost this
-way has an unresolved outcome instead. Not an abort, whose log line reads
-"interrupted", and not a Run interrupting an exact execution's command.
-_Avoid_: retryable error (an interruption says what happened, never that the
-step is safe to run again)
+interruption's. An interrupted step is given a **Repeat**; one that is not, or
+whose repeats are spent, ends its build errored and the build's error event
+records the interruption. An exact execution lost this way has an unresolved
+outcome instead. Not an abort, whose log line reads "interrupted", and not a
+Run interrupting an exact execution's command.
+_Avoid_: retryable error (an interruption says what happened; whether the step
+is run again is the job's `repeat_on_node_loss`, not a property of the error)
+
+**Repeat**:
+A second or third run of a step, in place, after an **Interruption** took the
+pod of the run before it (ADR-0015). A task, get, put or check is repeated,
+whether or not its command had started, at most twice; the build stays
+started. The earlier run's Job or pause pod is removed first, and the
+repeat's pod is kept off every node that took an earlier run where another
+node exists. A job that sets `repeat_on_node_loss: false` has no step
+repeated. An exact execution is never repeated: the Run is what repeats. Not
+an attempt: `attempts:` counts failed and errored attempts, and a repeat
+happens inside one attempt without spending it.
+_Avoid_: retry (that is `attempts:`), rerun (a new build), re-execution
 
 **Supervisor**:
 The in-pod shell wrapper a command runs under so a web restart resumes the
