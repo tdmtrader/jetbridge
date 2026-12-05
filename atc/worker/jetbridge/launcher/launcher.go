@@ -61,12 +61,16 @@ type terminationMessage struct {
 	StoppedBy int `json:"stopped_by,omitempty"`
 }
 
-// run is main without the process: it parses args, fetches the envelope,
-// runs the command and returns the launcher's exit code. stdout and stderr
+// Run is main without the process: it parses args, fetches the envelope,
+// runs the command and returns the launcher's exit code. With InstallMode as
+// its first argument it sets a step pod up instead (install.go). stdout and stderr
 // are what the child inherits (an *os.File is handed over as-is, anything
 // else is piped). The launcher's own stdin is never given to the child: the
 // child reads the envelope's stdin, or /dev/null when there is none.
 func Run(args []string, _ io.Reader, stdout, stderr io.Writer) int {
+	if len(args) > 0 && args[0] == InstallMode {
+		return install(args[1:], stderr)
+	}
 	fail := func(format string, a ...any) int {
 		fmt.Fprintf(stderr, "jb-launcher: "+format+"\n", a...)
 		return exitUsage
