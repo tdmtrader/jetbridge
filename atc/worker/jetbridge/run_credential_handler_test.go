@@ -489,3 +489,33 @@ func TestTheRunCredentialURLIsTheEnvelopeURLWithItsLastSegmentReplaced(t *testin
 		}
 	}
 }
+
+// unwritable is a connection whose response body cannot be written.
+type unwritable struct{ *httptest.ResponseRecorder }
+
+func (unwritable) Write([]byte) (int, error) { return 0, errors.New("the connection is gone") }
+
+// "Taken" is what an operator reads to learn a pod was sent a credential, so
+// it is said only of an answer that was written.
+func TestAPollWhoseAnswerCouldNotBeWrittenIsNotLoggedAsTaken(t *testing.T) {
+	c := newCredentialRoutes(t)
+	offer, err := c.store.offer("uid-exact-a", 7, canaryCredential)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer offer.close()
+	request := httptest.NewRequest(http.MethodPost, RunCredentialPath, strings.NewReader(`{"run_id":7}`))
+	request.Header.Set("Authorization", "Bearer tok-a")
+	c.handler.ServePoll(unwritable{httptest.NewRecorder()}, request)
+	logged := string(c.logger.Buffer().Contents())
+	if !strings.Contains(logged, "run-credential-answer-not-written") || strings.Contains(logged, "run-credential-taken") {
+		t.Errorf("an answer that was not written was logged as taken: %s", logged)
+	}
+	if strings.Contains(logged, "CANARY") {
+		t.Errorf("the log carries the credential: %s", logged)
+	}
+	// The offer is still the pod's to take.
+	if _, _, credential := c.taken(c.poll("tok-a", 7)); !bytes.Equal(credential, canaryCredential) {
+		t.Errorf("the pod could not take its credential again: %q", credential)
+	}
+}
