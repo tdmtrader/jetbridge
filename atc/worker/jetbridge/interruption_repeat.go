@@ -17,7 +17,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strconv"
 	"time"
 
 	"code.cloudfoundry.org/lager/v3"
@@ -30,9 +29,15 @@ import (
 )
 
 // repeatLabelKey marks the Job and pod of a step's repeat with the repeat's
-// number. Preparing repeat n leaves a Job or pod labelled n alone: it is that
-// repeat's own.
+// number, for whoever reads the cluster.
 const repeatLabelKey = "concourse.ci/interruption-repeat"
+
+// repeatIDLabelKey marks the Job and pod of a step's repeat with the ID of
+// the run that made them (runtime.Repeat.ID). Preparing a repeat leaves a Job
+// or pod that carries its own ID alone, and replaces any other, whatever
+// number it carries: a web that restarted counts its repeats from 1 again,
+// and a dead Job labelled repeat 1 is not its repeat 1.
+const repeatIDLabelKey = "concourse.ci/interruption-repeat-id"
 
 // interruptedRunGrace is how long a repeat waits for the lost run's pod to
 // go before removing it outright. A pod that was deleted on a node that is
@@ -60,7 +65,7 @@ func (c *Container) prepareRepeat(ctx context.Context) error {
 		return fmt.Errorf("%w: the outcome of one lost with its node stays unresolved", runtime.ErrNeverRepeated)
 	}
 	logger := lagerctx.FromContext(ctx).Session("prepare-repeat", lager.Data{
-		"handle": c.handle, "repeat": repeat.Number, "lost-nodes": repeat.LostNodes,
+		"handle": c.handle, "repeat": repeat.Number, "repeat-id": repeat.ID, "lost-nodes": repeat.LostNodes,
 	})
 	if err := c.discardInterruptedRun(ctx, logger); err != nil {
 		return fmt.Errorf("removing the step's lost run before running it again: %w", err)
@@ -70,11 +75,17 @@ func (c *Container) prepareRepeat(ctx context.Context) error {
 	return nil
 }
 
+// ownRepeat reports whether a Job or pod carrying labels was made by this
+// run of the step.
+func (c *Container) ownRepeat(labels map[string]string) bool {
+	id := c.containerSpec.Repeat.ID
+	return id != "" && labels[repeatIDLabelKey] == id
+}
+
 // discardInterruptedRun deletes the Job (job step runtime) or the pause pod
 // (exec step runtime) of the step's earlier run and waits for its pod to be
 // gone.
 func (c *Container) discardInterruptedRun(ctx context.Context, logger lager.Logger) error {
-	own := strconv.Itoa(c.containerSpec.Repeat.Number)
 	pods := c.clientset.CoreV1().Pods(c.config.Namespace)
 
 	var left []corev1.Pod
@@ -84,7 +95,7 @@ func (c *Container) discardInterruptedRun(ctx context.Context, logger lager.Logg
 		case apierrors.IsNotFound(err):
 		case err != nil:
 			return fmt.Errorf("reading the step job: %w", err)
-		case job.Labels[repeatLabelKey] == own:
+		case c.ownRepeat(job.Labels):
 			return nil
 		default:
 			logger.Info("deleting-interrupted-step-job", lager.Data{"job": job.Name, "uid": job.UID})
@@ -97,7 +108,7 @@ func (c *Container) discardInterruptedRun(ctx context.Context, logger lager.Logg
 			return fmt.Errorf("listing the step job's pods: %w", err)
 		}
 		for _, pod := range listed.Items {
-			if pod.Labels[repeatLabelKey] != own {
+			if !c.ownRepeat(pod.Labels) {
 				left = append(left, pod)
 			}
 		}
@@ -108,7 +119,7 @@ func (c *Container) discardInterruptedRun(ctx context.Context, logger lager.Logg
 			return nil
 		case err != nil:
 			return fmt.Errorf("reading the step's pod: %w", err)
-		case pod.Labels[repeatLabelKey] == own:
+		case c.ownRepeat(pod.Labels):
 			return nil
 		}
 		logger.Info("deleting-interrupted-pause-pod", lager.Data{"pod": pod.Name, "phase": string(pod.Status.Phase)})

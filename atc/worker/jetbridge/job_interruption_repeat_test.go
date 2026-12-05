@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -30,7 +31,7 @@ import (
 func init() { interruptedRunGrace = 300 * time.Millisecond }
 
 func repeatOf(number int, lost ...string) *runtime.Repeat {
-	return &runtime.Repeat{Number: number, LostNodes: lost}
+	return &runtime.Repeat{Number: number, ID: fmt.Sprintf("run-%d", number), LostNodes: lost}
 }
 
 // excludedNodes are the nodes a pod spec's required node affinity keeps it
@@ -274,14 +275,16 @@ func TestARepeatReplacesAStepJobThatAttachWouldReportAsInterrupted(t *testing.T)
 	}
 }
 
-// Preparing the same repeat twice leaves the repeat's own Job alone.
+// Preparing the same repeat twice leaves the repeat's own Job alone. Its own
+// is the one that carries this run's ID, not one that carries its number.
 func TestPreparingARepeatLeavesThatRepeatsOwnJob(t *testing.T) {
 	ctx := context.Background()
 	clientset := fake.NewSimpleClientset()
 	spec := runtime.ContainerSpec{Dir: "/tmp/build/task", Repeat: repeatOf(2, "node-1")}
 	container := jobRuntimeContainer(t, clientset, db.ContainerTypeTask, spec)
 	own := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{
-		Name: container.podName, Namespace: "test-ns", UID: "own", Labels: map[string]string{repeatLabelKey: "2"},
+		Name: container.podName, Namespace: "test-ns", UID: "own",
+		Labels: map[string]string{repeatLabelKey: "2", repeatIDLabelKey: spec.Repeat.ID},
 	}}
 	if _, err := clientset.BatchV1().Jobs("test-ns").Create(ctx, own, metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
@@ -291,6 +294,64 @@ func TestPreparingARepeatLeavesThatRepeatsOwnJob(t *testing.T) {
 	}
 	if _, err := clientset.BatchV1().Jobs("test-ns").Get(ctx, container.podName, metav1.GetOptions{}); err != nil {
 		t.Fatalf("the repeat's own Job was deleted: %v", err)
+	}
+}
+
+// A web that restarts while repeat 1 runs counts from the start again. When
+// that Job is lost too, the new web's repeat 1 finds a dead Job labelled
+// repeat 1. It is not its own: it is replaced, and the command runs.
+func TestARepeatAfterAWebRestartReplacesADeadJobOfTheSameNumber(t *testing.T) {
+	ctx := context.Background()
+	clientset := fake.NewSimpleClientset()
+	jobsMade := 0
+	jobControllerDouble(clientset, func(job *batchv1.Job) *corev1.Pod {
+		jobsMade++
+		if jobsMade == 1 {
+			pod := terminatedJobPod(job.Name+"-before", 143)
+			pod.Status.Reason = "Shutdown"
+			return pod
+		}
+		pod := terminatedJobPod(job.Name+"-after", 0)
+		pod.Spec.NodeName = "node-2"
+		return pod
+	})
+	io := runtime.ProcessIO{Stdout: &bytes.Buffer{}, Stderr: &bytes.Buffer{}}
+	command := runtime.ProcessSpec{ID: "task", Path: "true"}
+
+	// The web that was: its repeat 1, a Job labelled so, lost with its node
+	// while that web was away.
+	before := jobRuntimeContainer(t, clientset, db.ContainerTypeTask, runtime.ContainerSpec{Dir: "/tmp/build/task"})
+	dead := &batchv1.Job{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: before.podName, Namespace: "test-ns",
+			Labels: map[string]string{repeatLabelKey: "1", repeatIDLabelKey: "before-restart"},
+		},
+		Status: batchv1.JobStatus{Conditions: []batchv1.JobCondition{{
+			Type: batchv1.JobFailed, Status: corev1.ConditionTrue, Reason: "PodFailurePolicy",
+		}}},
+	}
+	if _, err := clientset.BatchV1().Jobs("test-ns").Create(ctx, dead, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// The web that is: it found that interruption on its first run, and this
+	// is its repeat 1.
+	after := jobRuntimeContainer(t, clientset, db.ContainerTypeTask, runtime.ContainerSpec{
+		Dir: "/tmp/build/task", Repeat: &runtime.Repeat{Number: 1, ID: "after-restart", LostNodes: []string{"node-1"}},
+	})
+	if err := after.prepareRepeat(ctx); err != nil {
+		t.Fatalf("prepareRepeat: %v", err)
+	}
+	process, err := runtime.AttachOrRun(ctx, after, command, io)
+	if err != nil {
+		t.Fatalf("repeat 1 after the restart: %v", err)
+	}
+	result, err := process.Wait(ctx)
+	if err != nil || result.ExitStatus != 0 {
+		t.Fatalf("repeat 1 after the restart = (exit %d, %v), want a new run's exit 0", result.ExitStatus, err)
+	}
+	if jobsMade != 2 {
+		t.Fatalf("%d Jobs were made, want 2: the dead Job of the same number is replaced", jobsMade)
 	}
 }
 

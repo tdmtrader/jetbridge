@@ -100,7 +100,9 @@ var _ = Describe("RepeatInterruptedStep", func() {
 		It("tells the first run nothing and the second that it is repeat 1, with the lost node", func() {
 			Expect(repeats).To(HaveLen(2))
 			Expect(repeats[0]).To(BeNil())
-			Expect(repeats[1]).To(Equal(&runtime.Repeat{Number: 1, LostNodes: []string{"spot-1"}}))
+			Expect(repeats[1].Number).To(Equal(1))
+			Expect(repeats[1].LostNodes).To(Equal([]string{"spot-1"}))
+			Expect(repeats[1].ID).ToNot(BeEmpty())
 		})
 
 		It("says so in the build log in one line, and logs no error", func() {
@@ -155,8 +157,18 @@ var _ = Describe("RepeatInterruptedStep", func() {
 		})
 
 		It("carries every lost node forward to the next run", func() {
-			Expect(repeats[1]).To(Equal(&runtime.Repeat{Number: 1, LostNodes: []string{"spot-1"}}))
-			Expect(repeats[2]).To(Equal(&runtime.Repeat{Number: 2, LostNodes: []string{"spot-1", "spot-2"}}))
+			Expect(repeats[1].Number).To(Equal(1))
+			Expect(repeats[1].LostNodes).To(Equal([]string{"spot-1"}))
+			Expect(repeats[2].Number).To(Equal(2))
+			Expect(repeats[2].LostNodes).To(Equal([]string{"spot-1", "spot-2"}))
+		})
+
+		// The runtime knows what a run made by its ID, not by its number:
+		// a web that restarted counts from 1 again.
+		It("gives each repeat an ID of its own", func() {
+			Expect(repeats[1].ID).ToNot(BeEmpty())
+			Expect(repeats[2].ID).ToNot(BeEmpty())
+			Expect(repeats[2].ID).ToNot(Equal(repeats[1].ID))
 		})
 
 		It("ends errored with the last interruption still its typed cause", func() {
@@ -203,7 +215,8 @@ var _ = Describe("RepeatInterruptedStep", func() {
 		})
 
 		It("names it once among the nodes to keep away from", func() {
-			Expect(repeats[2]).To(Equal(&runtime.Repeat{Number: 2, LostNodes: []string{"spot-1"}}))
+			Expect(repeats[2].Number).To(Equal(2))
+			Expect(repeats[2].LostNodes).To(Equal([]string{"spot-1"}))
 		})
 	})
 
@@ -321,6 +334,57 @@ var _ = Describe("RepeatInterruptedStep", func() {
 			lost, ok := runtime.InterruptionOf(runErr)
 			Expect(ok).To(BeTrue())
 			Expect(lost.Node).To(Equal("spot-1"))
+		})
+	})
+
+	// A task that is run again runs its image check again. That check is a
+	// step of its own: the task's repeat is not the check's, or the runtime
+	// would take the check's finished Job for a lost run and remove it, and
+	// two steps would carry one identity.
+	Context("when the step runs another step inside itself", func() {
+		var nestedRepeats []*runtime.Repeat
+
+		BeforeEach(func() {
+			nestedRepeats = nil
+			nested := new(scriptedStep)
+			nestedRuns := 0
+			nested.RunStub = func(ctx context.Context, _ RunState) (bool, error) {
+				nestedRuns++
+				nestedRepeats = append(nestedRepeats, runtime.RepeatFrom(ctx))
+				// Under the task's repeat the image check loses its own pod once.
+				if nestedRuns == 2 {
+					return false, lostOn("spot-9", runtime.InterruptionEvicted, false)
+				}
+				return true, nil
+			}
+			image := RepeatInterrupted(nested, "check", delegateFactory)
+			results = []scriptedResult{
+				{err: lostOn("spot-1", runtime.InterruptionPreempted, true)},
+				{ok: true},
+			}
+			inner.RunStub = func(ctx context.Context, state RunState) (bool, error) {
+				repeats = append(repeats, runtime.RepeatFrom(ctx))
+				if ok, err := image.Run(ctx, state); err != nil || !ok {
+					return ok, err
+				}
+				result := results[len(repeats)-1]
+				return result.ok, result.err
+			}
+		})
+
+		It("gives the inner step no repeat of the outer step's, and its own when it is interrupted", func() {
+			Expect(runErr).ToNot(HaveOccurred())
+			Expect(runOk).To(BeTrue())
+			Expect(repeats).To(HaveLen(2))
+			Expect(repeats[1].Number).To(Equal(1))
+
+			// Under the first run; under the task's repeat; its own repeat.
+			Expect(nestedRepeats).To(HaveLen(3))
+			Expect(nestedRepeats[0]).To(BeNil())
+			Expect(nestedRepeats[1]).To(BeNil())
+			Expect(nestedRepeats[2].Number).To(Equal(1))
+			Expect(nestedRepeats[2].LostNodes).To(Equal([]string{"spot-9"}))
+			Expect(nestedRepeats[2].ID).ToNot(Equal(repeats[1].ID))
 		})
 	})
 
