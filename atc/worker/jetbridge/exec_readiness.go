@@ -229,7 +229,7 @@ func (p *execProcess) waitForRunning(ctx context.Context) error {
 		}
 		state := podStateFor(pod, p.commandMayHaveStarted())
 		if err := reportPodFailure(ctx, p.clientset, pod, p.processIO.Stderr, state); err != nil {
-			return err
+			return p.container.inputLostOnRepeat(pod, err)
 		}
 		if message, unschedulable := isPodUnschedulable(pod); unschedulable {
 			if unschedulableFirstSeen.IsZero() {
@@ -293,8 +293,8 @@ func (p *execProcess) waitForRunning(ctx context.Context) error {
 				}
 				initStatuses = append(initStatuses, fmt.Sprintf("%s(%s)", cs.Name, state))
 			}
-			return fmt.Errorf("pod terminated before exec could run (phase: %s, initContainers: [%s])",
-				pod.Status.Phase, strings.Join(initStatuses, ", "))
+			return p.container.inputLostOnRepeat(pod, fmt.Errorf("pod terminated before exec could run (phase: %s, initContainers: [%s])",
+				pod.Status.Phase, strings.Join(initStatuses, ", ")))
 		}
 	}
 }

@@ -7,6 +7,7 @@ package jetbridge
 import (
 	"bytes"
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -255,6 +256,44 @@ func TestARepeatWaitsForTheLostRunsPodAndThenRemovesIt(t *testing.T) {
 			t.Errorf("the lost run's pod is still there (%v)", err)
 		}
 	})
+}
+
+// The repeat's pod is on another node, where its fetch init asks for the
+// step's inputs. An input whose only copy was on the lost node is not there
+// to fetch. The repeat ends saying so, in a way the engine can tell from any
+// other failure, so that nothing spins on it.
+func TestARepeatWhoseInputsCannotBeFetchedSaysTheInputWasLost(t *testing.T) {
+	failedFetch := func(job *batchv1.Job) *corev1.Pod {
+		pod := terminatedJobPod(job.Name+"-abcde", 1)
+		pod.Status = corev1.PodStatus{Phase: corev1.PodFailed, InitContainerStatuses: []corev1.ContainerStatus{{
+			Name:  fetchInitContainerName,
+			State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 1}},
+		}}}
+		return pod
+	}
+	wait := func(repeat *runtime.Repeat) error {
+		clientset := fake.NewSimpleClientset()
+		jobControllerDouble(clientset, failedFetch)
+		container := jobRuntimeContainer(t, clientset, db.ContainerTypeTask, runtime.ContainerSpec{Dir: "/tmp/build/task", Repeat: repeat})
+		process, err := container.Run(context.Background(), runtime.ProcessSpec{Path: "true"},
+			runtime.ProcessIO{Stdout: &bytes.Buffer{}, Stderr: &bytes.Buffer{}})
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		_, err = process.Wait(context.Background())
+		if err == nil {
+			t.Fatal("Wait returned no error for a pod whose fetch init failed")
+		}
+		return err
+	}
+
+	if err := wait(repeatOf(1, "node-1")); !errors.Is(err, runtime.ErrInputLost) {
+		t.Errorf("a repeat whose fetch init failed = %v, want an error that is runtime.ErrInputLost", err)
+	}
+	// A first run's fetch failure is an ordinary error: no node was lost.
+	if err := wait(nil); errors.Is(err, runtime.ErrInputLost) {
+		t.Errorf("a first run whose fetch init failed = %v, which claims an input was lost", err)
+	}
 }
 
 func daemonsOn(nodes map[string]string) *discoveryv1.EndpointSlice {

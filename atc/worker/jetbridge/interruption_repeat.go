@@ -226,6 +226,22 @@ func (c *Container) nodesToKeepOff(ctx context.Context, logger lager.Logger) []s
 	return nil
 }
 
+// inputLostOnRepeat marks err, the failure of a repeat's pod to start, as an
+// input lost with the node when the pod's fetch init is what failed. The
+// repeat's pod is on another node, where the fetch init asks the artifact
+// daemon for the step's inputs; one whose only copy was on the lost node is
+// not there to fetch. A first run's fetch failure is left as it is: no node
+// was lost.
+func (c *Container) inputLostOnRepeat(pod *corev1.Pod, err error) error {
+	if err == nil || c == nil || c.containerSpec.Repeat == nil {
+		return err
+	}
+	if name, _, failed := failedInitContainer(pod); !failed || name != fetchInitContainerName {
+		return err
+	}
+	return fmt.Errorf("%w: the step's inputs could not be fetched on node %s: %w", runtime.ErrInputLost, pod.Spec.NodeName, err)
+}
+
 // keepOffNodes adds to affinity the requirement that the pod's node is none of
 // nodes, by name, in every term of the required node selector.
 func keepOffNodes(affinity *corev1.Affinity, nodes []string) *corev1.Affinity {

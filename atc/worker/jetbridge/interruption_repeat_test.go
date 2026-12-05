@@ -41,6 +41,9 @@ var _ = Describe("Running an interrupted step again on the exec runtime", func()
 		executor      *fakeExecExecutor
 		worker        *jetbridge.Worker
 		podsCreated   atomic.Int32
+		// fetchFails makes the next pod's fetch init fail: its inputs are
+		// not there to fetch.
+		fetchFails atomic.Bool
 	)
 
 	spec := func(repeat *runtime.Repeat) runtime.ContainerSpec {
@@ -76,6 +79,7 @@ var _ = Describe("Running an interrupted step again on the exec runtime", func()
 
 		fakeClientset = fake.NewSimpleClientset()
 		podsCreated.Store(0)
+		fetchFails.Store(false)
 		// Each pod comes up at once, on a node of its own.
 		fakeClientset.PrependReactor("create", "pods", func(action k8stesting.Action) (bool, apiruntime.Object, error) {
 			pod, ok := action.(k8stesting.CreateActionImpl).GetObject().(*corev1.Pod)
@@ -86,6 +90,15 @@ var _ = Describe("Running an interrupted step again on the exec runtime", func()
 			pod.UID = types.UID("pod-uid-" + []string{"", "first", "second", "third"}[n])
 			pod.Spec.NodeName = []string{"", "node-1", "node-2", "node-3"}[n]
 			pod.Status.Phase = corev1.PodRunning
+			if fetchFails.Swap(false) {
+				pod.Status.Phase = corev1.PodFailed
+				pod.Status.InitContainerStatuses = []corev1.ContainerStatus{{
+					Name: "fetch-inputs",
+					State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+						ExitCode: 1, Reason: "Error",
+					}},
+				}}
+			}
 			return false, nil, nil
 		})
 
@@ -149,6 +162,16 @@ var _ = Describe("Running an interrupted step again on the exec runtime", func()
 				Key: "metadata.name", Operator: corev1.NodeSelectorOpNotIn, Values: []string{"node-1"},
 			}))
 		}
+	})
+
+	It("says an input was lost when the new pod cannot fetch the step's inputs, and runs nothing", func() {
+		interruptFirstRun()
+		fetchFails.Store(true)
+
+		_, err := run(&runtime.Repeat{Number: 1, LostNodes: []string{"node-1"}})
+		Expect(errors.Is(err, runtime.ErrInputLost)).To(BeTrue(), "got %v", err)
+		Expect(executor.callCount()).To(Equal(1), "only the first run's command ran")
+		Expect(podsCreated.Load()).To(BeEquivalentTo(2), "the pod whose fetch failed is not replaced")
 	})
 
 	It("without a repeat, finds the lost run's pod and makes no new one", func() {

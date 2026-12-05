@@ -364,9 +364,9 @@ func (v *DaemonSetVolume) fetchArtifactWithPeerFallback(ctx context.Context) (io
 	peerIP, found, _ := v.daemonClient.ProbeStepArtifact(probeCtx, v.key)
 	if !found {
 		if v.sourceNode == "" {
-			return nil, fmt.Errorf("no source node known and artifact not found on any daemon (key=%s)", v.key)
+			return nil, fmt.Errorf("%w: no source node known and artifact not found on any daemon (key=%s)", runtime.ErrInputLost, v.key)
 		}
-		return nil, fmt.Errorf("artifact not found on node %s or any peer (key=%s)", v.sourceNode, v.key)
+		return nil, fmt.Errorf("%w: artifact not found on node %s or any peer (key=%s)", runtime.ErrInputLost, v.sourceNode, v.key)
 	}
 
 	// Peers hold mirrored bytes under the steps/ path, not under a
