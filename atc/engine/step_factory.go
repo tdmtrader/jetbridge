@@ -137,7 +137,8 @@ func (factory *coreStepFactory) GetStep(
 // one-off, a check) has no such plan and always repeats.
 //
 // Nothing of a Run's build is wrapped: its steps are exact executions, and
-// one lost with its node stays unresolved for the Run to repeat (ADR-0006).
+// one lost with its node keeps the outcome its node recorded, or stays
+// unresolved, for the Run to repeat (ADR-0015, ADR-0018).
 // The runtime refuses to repeat an exact execution as well
 // (runtime.ErrNeverRepeated), for a Run's check, whose build names no run job.
 func (factory *coreStepFactory) repeatInterrupted(step exec.Step, kind db.ContainerType, off bool, delegateFactory DelegateFactory) exec.Step {

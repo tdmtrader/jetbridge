@@ -157,10 +157,11 @@ func (w *Worker) FindOrCreateContainer(
 			return nil, nil, err
 		}
 	}
-	// An exact execution is never run again in place, whoever asks: its pod
-	// and its unresolved outcome are left as they are.
+	// An exact execution is never run again in place, whoever asks and
+	// whichever step runtime it runs on: its pause pod or step Job, and its
+	// outcome, recorded or unresolved, are left as they are.
 	if containerSpec.Repeat != nil && containerSpec.ExecutionControl != nil {
-		return nil, nil, fmt.Errorf("%w: the outcome of one lost with its node stays unresolved", runtime.ErrNeverRepeated)
+		return nil, nil, fmt.Errorf("%w: its pod or step Job and whatever outcome it has are left as they are", runtime.ErrNeverRepeated)
 	}
 	logger := lagerctx.FromContext(ctx).Session("find-or-create-container", lager.Data{
 		"worker": w.Name(),

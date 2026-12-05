@@ -83,7 +83,8 @@ var ErrInputLost = errors.New("an input is no longer readable")
 
 // ErrNeverRepeated is in the chain of the error a runtime returns when it is
 // asked to repeat a step it must never run again in place: a Run's exact
-// execution, whose lost outcome stays unresolved.
+// execution, whose command runs at most once. Lost with its node, its outcome
+// is the one its node recorded, or stays unresolved.
 var ErrNeverRepeated = errors.New("an exact execution is never run again in place")
 
 // ErrRepeatNotStarted is in the chain of the error a runtime returns when a
