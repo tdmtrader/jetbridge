@@ -31,7 +31,7 @@ import (
 	"github.com/concourse/concourse/atc/runtime"
 )
 
-// A test does not wait out a pod's termination grace.
+// A test does not wait out the grace a repeat gives the earlier run.
 func init() { interruptedRunGrace = 300 * time.Millisecond }
 
 func repeatOf(number int, lost ...string) *runtime.Repeat {
@@ -368,10 +368,10 @@ func TestARepeatAfterAWebRestartReplacesADeadJobOfTheSameNumber(t *testing.T) {
 }
 
 // The repeat runs only when the earlier run is known to be dead: its pod is
-// terminal, or its pod left the API by an ordinary deletion, which the
-// kubelet confirms, or its node no longer exists. A pod that is only being
-// deleted, on a node that is still there, may be running its command: nothing
-// forces it away and nothing is run beside it.
+// terminal, or its pod left the API, which Kubernetes or an operator decides
+// and the web never does. A pod that is only being deleted may be running its
+// command, whether or not its Node object is still there: nothing forces it
+// away and nothing is run beside it.
 func TestARepeatRunsOnlyWhenTheEarlierRunIsKnownDead(t *testing.T) {
 	ctx := context.Background()
 	lostPod := func(name string) *corev1.Pod {
@@ -448,18 +448,61 @@ func TestARepeatRunsOnlyWhenTheEarlierRunIsKnownDead(t *testing.T) {
 		}
 	})
 
-	t.Run("a pod whose node no longer exists is dead, and the orphan is removed", func(t *testing.T) {
+	// Deleting a Node object stops no machine: one cut off from the API
+	// server goes on running its containers. The web does not take the
+	// missing object for the command's end.
+	t.Run("a pod that still reads Running on a node whose Node object is gone is not forced away, and the step is not run again", func(t *testing.T) {
 		clientset := fake.NewSimpleClientset(readyNode("node-2", nil))
 		forced := watchForced(clientset)
+		_, waited, err := prepare(t, clientset, lostPod)
+		if !errors.Is(err, runtime.ErrRepeatNotStarted) {
+			t.Fatalf("prepareRepeat = %v, want an error that is runtime.ErrRepeatNotStarted", err)
+		}
+		if waited < interruptedRunGrace {
+			t.Errorf("the repeat was refused after %s, before the wait of %s", waited, interruptedRunGrace)
+		}
+		if len(*forced) != 0 || !podIsThere(clientset) {
+			t.Errorf("forced %v, pod still there %v; want the pod left alone", *forced, podIsThere(clientset))
+		}
+	})
+
+	// A machine taken with no notice: the cloud deletes the Node object and
+	// Kubernetes' pod garbage collector removes the pod. That removal is
+	// Kubernetes' decision, and the repeat goes on from it.
+	t.Run("a pod on a node whose Node object is gone is dead once Kubernetes removes it, and the web forces nothing", func(t *testing.T) {
+		clientset := fake.NewSimpleClientset(readyNode("node-2", nil))
+		forced := watchForced(clientset)
+		go func() {
+			time.Sleep(interruptedRunGrace / 3)
+			_ = clientset.Tracker().Delete(schema.GroupVersionResource{Version: "v1", Resource: "pods"}, "test-ns", "lost-pod")
+		}()
 		_, waited, err := prepare(t, clientset, lostPod)
 		if err != nil {
 			t.Fatalf("prepareRepeat: %v", err)
 		}
-		if waited >= interruptedRunGrace {
-			t.Errorf("the repeat waited %s for a pod on a node that is gone", waited)
+		if waited < interruptedRunGrace/3 || waited >= interruptedRunGrace {
+			t.Errorf("the repeat waited %s; want it to wait until the pod left the API and no longer", waited)
 		}
-		if len(*forced) != 1 || podIsThere(clientset) {
-			t.Errorf("forced %v, pod still there %v; want the orphan removed with no grace", *forced, podIsThere(clientset))
+		if len(*forced) != 0 {
+			t.Errorf("pods %v were deleted with no grace", *forced)
+		}
+	})
+
+	// The API server removes a pod no node ever took as soon as it is
+	// deleted; one still there is waited on like any other.
+	t.Run("a pod never bound to a node is not forced away either", func(t *testing.T) {
+		clientset := fake.NewSimpleClientset(readyNode("node-1", nil), readyNode("node-2", nil))
+		forced := watchForced(clientset)
+		_, _, err := prepare(t, clientset, func(name string) *corev1.Pod {
+			pod := lostPod(name)
+			pod.Spec.NodeName = ""
+			return pod
+		})
+		if !errors.Is(err, runtime.ErrRepeatNotStarted) {
+			t.Fatalf("prepareRepeat = %v, want an error that is runtime.ErrRepeatNotStarted", err)
+		}
+		if len(*forced) != 0 || !podIsThere(clientset) {
+			t.Errorf("forced %v, pod still there %v; want the pod left alone", *forced, podIsThere(clientset))
 		}
 	})
 
@@ -470,7 +513,7 @@ func TestARepeatRunsOnlyWhenTheEarlierRunIsKnownDead(t *testing.T) {
 		if !errors.Is(err, runtime.ErrRepeatNotStarted) {
 			t.Fatalf("prepareRepeat = %v, want an error that is runtime.ErrRepeatNotStarted", err)
 		}
-		for _, want := range []string{"node-1", "still exists", "may still be running"} {
+		for _, want := range []string{"node-1", "has not left the API", "may still be running"} {
 			if !strings.Contains(err.Error(), want) {
 				t.Errorf("the refusal %q does not say %q", err, want)
 			}

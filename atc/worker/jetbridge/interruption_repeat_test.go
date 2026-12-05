@@ -166,30 +166,37 @@ var _ = Describe("Running an interrupted step again on the exec runtime", func()
 	})
 
 	// On the exec runtime a pause pod that is only being deleted is already an
-	// interruption, and its node may be running the command yet. With the node
-	// still there and the pod neither terminal nor gone, nothing is run.
-	It("is not run again beside a pod that has not ended on a node that still exists, and the pod is not forced away", func() {
-		interruptFirstRun()
-		_, err := fakeClientset.CoreV1().Nodes().Create(ctx, &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-1"}}, metav1.CreateOptions{})
-		Expect(err).ToNot(HaveOccurred())
-		// The node does not answer: the deletion is recorded and never confirmed.
-		var forced atomic.Int32
-		fakeClientset.PrependReactor("delete", "pods", func(action k8stesting.Action) (bool, apiruntime.Object, error) {
-			if grace := action.(k8stesting.DeleteActionImpl).DeleteOptions.GracePeriodSeconds; grace != nil && *grace == 0 {
-				forced.Add(1)
+	// interruption, and its node may be running the command yet. With the pod
+	// neither terminal nor gone, nothing is run, whether or not its Node
+	// object is still there: deleting that object stops no machine.
+	DescribeTable("is not run again beside a pod that has not ended, and the pod is not forced away",
+		func(nodeObjectExists bool) {
+			interruptFirstRun()
+			if nodeObjectExists {
+				_, err := fakeClientset.CoreV1().Nodes().Create(ctx, &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-1"}}, metav1.CreateOptions{})
+				Expect(err).ToNot(HaveOccurred())
 			}
-			return true, nil, nil
-		})
+			// The node does not answer: the deletion is recorded and never confirmed.
+			var forced atomic.Int32
+			fakeClientset.PrependReactor("delete", "pods", func(action k8stesting.Action) (bool, apiruntime.Object, error) {
+				if grace := action.(k8stesting.DeleteActionImpl).DeleteOptions.GracePeriodSeconds; grace != nil && *grace == 0 {
+					forced.Add(1)
+				}
+				return true, nil, nil
+			})
 
-		_, err = run(&runtime.Repeat{Number: 1, ID: "r1", LostNodes: []string{"node-1"}})
-		Expect(errors.Is(err, runtime.ErrRepeatNotStarted)).To(BeTrue(), "got %v", err)
-		Expect(err).To(MatchError(ContainSubstring("node node-1 still exists")))
-		Expect(err).To(MatchError(ContainSubstring("may still be running the command")))
+			_, err := run(&runtime.Repeat{Number: 1, ID: "r1", LostNodes: []string{"node-1"}})
+			Expect(errors.Is(err, runtime.ErrRepeatNotStarted)).To(BeTrue(), "got %v", err)
+			Expect(err).To(MatchError(ContainSubstring("on node node-1, has not ended and has not left the API")))
+			Expect(err).To(MatchError(ContainSubstring("may still be running the command")))
 
-		Expect(forced.Load()).To(BeZero(), "the pod is never deleted with no grace")
-		Expect(podsCreated.Load()).To(BeEquivalentTo(1), "no second pod is made")
-		Expect(executor.callCount()).To(Equal(1), "only the first run's command ran")
-	})
+			Expect(forced.Load()).To(BeZero(), "the pod is never deleted with no grace")
+			Expect(podsCreated.Load()).To(BeEquivalentTo(1), "no second pod is made")
+			Expect(executor.callCount()).To(Equal(1), "only the first run's command ran")
+		},
+		Entry("on a node that still exists", true),
+		Entry("on a node whose Node object was removed while the pod still reads Running", false),
+	)
 
 	It("says an input was lost when the new pod cannot fetch the step's inputs, and runs nothing", func() {
 		interruptFirstRun()
