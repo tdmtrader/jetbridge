@@ -116,8 +116,30 @@ func (factory *coreStepFactory) GetStep(
 		factory.defaultGetTimeout,
 	)
 
-	getStep = exec.LogError(getStep, delegateFactory)
-	return getStep
+	return exec.LogError(factory.repeatInterrupted(getStep, db.ContainerTypeGet, delegateFactory), delegateFactory)
+}
+
+// repeatInterrupted makes a task, a get or a check one that is run again in
+// place when an interruption takes its pod (exec.RepeatInterruptedStep).
+//
+// It goes directly around the step and inside LogError, and so inside each
+// attempt of `attempts:`. Inside LogError, because an interrupted run that is
+// repeated is not an error of the build: the step logs a line and goes on, and
+// only the error the step ends with is logged as one. Inside an attempt,
+// because the repeats are a budget of their own: an attempt whose pod was
+// lost and whose repeat then succeeded, failed or errored is one attempt with
+// that one result, never an attempt spent on the interruption.
+//
+// A put is not wrapped (PutStep): its side effects must not happen twice.
+// Nothing of a Run's build is wrapped either: its steps are exact executions,
+// and one lost with its node stays unresolved for the Run to repeat
+// (ADR-0006). The runtime refuses to repeat an exact execution as well
+// (runtime.ErrNeverRepeated), for a Run's check, whose build names no run job.
+func (factory *coreStepFactory) repeatInterrupted(step exec.Step, kind db.ContainerType, delegateFactory DelegateFactory) exec.Step {
+	if delegateFactory.build != nil && delegateFactory.build.RunJobName() != "" {
+		return step
+	}
+	return exec.RepeatInterrupted(step, string(kind), delegateFactory)
 }
 
 func (factory *coreStepFactory) PutStep(
@@ -138,6 +160,7 @@ func (factory *coreStepFactory) PutStep(
 		factory.defaultPutTimeout,
 	)
 
+	// Never exec.RepeatInterrupted: a put is not run again in place.
 	putStep = exec.LogError(putStep, delegateFactory)
 	return putStep
 }
@@ -167,8 +190,7 @@ func (factory *coreStepFactory) CheckStep(
 		checkOpts...,
 	)
 
-	checkStep = exec.LogError(checkStep, delegateFactory)
-	return checkStep
+	return exec.LogError(factory.repeatInterrupted(checkStep, db.ContainerTypeCheck, delegateFactory), delegateFactory)
 }
 
 func (factory *coreStepFactory) TaskStep(
@@ -202,8 +224,12 @@ func (factory *coreStepFactory) TaskStep(
 		taskOpts...,
 	)
 
-	taskStep = exec.LogError(taskStep, delegateFactory)
-	return taskStep
+	runTask := plan.Task.TaskID != "" || plan.Task.RunResult != nil || len(plan.Task.RunInputs) > 0
+	if runTask {
+		// A Run task is never run again in place, whatever build carries it.
+		return exec.LogError(taskStep, delegateFactory)
+	}
+	return exec.LogError(factory.repeatInterrupted(taskStep, db.ContainerTypeTask, delegateFactory), delegateFactory)
 }
 
 func (factory *coreStepFactory) SetPipelineStep(
