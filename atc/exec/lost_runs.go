@@ -3,6 +3,7 @@ package exec
 import (
 	"context"
 	"errors"
+	"sync"
 	"sync/atomic"
 
 	"github.com/concourse/concourse/atc"
@@ -62,6 +63,16 @@ func WithLostRuns(ctx context.Context) (context.Context, *LostRuns) {
 // still be running its command. A nil LostRuns was told nothing.
 func (l *LostRuns) MayBeAlive() bool {
 	return l != nil && l.mayBeAlive.Load()
+}
+
+// NoteLostRunMayBeAlive tells the build's LostRuns, and the record of the
+// attempt the step is in, that the step leaves a lost run that may still be
+// running its command, where no error of the step says so: a waited
+// run_pipeline step whose child Run says it of itself ends failed.
+func NoteLostRunMayBeAlive(ctx context.Context) {
+	if lostRuns, ok := ctx.Value(lostRunsKey{}).(*LostRuns); ok {
+		lostRuns.note()
+	}
 }
 
 // noteLostRun tells the build's LostRuns of err, a step's error, when it says
@@ -178,4 +189,56 @@ func (l *LostRuns) EarlierPodMayBeAlive(ctx context.Context, under []atc.PlanID)
 		return "", false
 	}
 	return "", false
+}
+
+// childReadmissions counts, for the attempts of one `attempts:`, the Runs a
+// waited run_pipeline step admitted in place of interrupted ones, by the
+// template it runs. Each attempt is a call of its own with a count of its
+// own (ChildRunRequest.Readmission); this is what keeps the budget
+// (atc.InterruptedRunReadmissions) the step's and not each attempt's.
+//
+// It is rebuilt, not stored: a web that restarted runs the attempts again in
+// order, each re-attaches to the runs it had, and counts them here again.
+type childReadmissions struct {
+	mu      sync.Mutex
+	counted map[string]int
+}
+
+type childReadmissionsKey struct{}
+
+// withChildReadmissions is ctx under which the attempts of one `attempts:`
+// share one count. Attempts inside attempts share the outermost.
+func withChildReadmissions(ctx context.Context) context.Context {
+	if _, ok := ctx.Value(childReadmissionsKey{}).(*childReadmissions); ok {
+		return ctx
+	}
+	return context.WithValue(ctx, childReadmissionsKey{}, &childReadmissions{counted: map[string]int{}})
+}
+
+// childReadmissionsOf is the count the step's attempts share, nil for a step
+// that is not under `attempts:`.
+func childReadmissionsOf(ctx context.Context) *childReadmissions {
+	shared, _ := ctx.Value(childReadmissionsKey{}).(*childReadmissions)
+	return shared
+}
+
+// spent is how many Runs of the template were admitted in place of
+// interrupted ones, in every attempt so far; own is the calling attempt's
+// count, which is all there is for a step not under `attempts:`.
+func (c *childReadmissions) spent(template string, own int) int {
+	if c == nil {
+		return own
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.counted[template]
+}
+
+func (c *childReadmissions) admitted(template string) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.counted[template]++
 }
