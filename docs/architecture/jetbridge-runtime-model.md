@@ -115,16 +115,33 @@ says so once per repeat: which pod, which node, why, and `repeat n of 2`. The
 engine decides it, around the step and inside each attempt of `attempts:`, so
 a repeat spends no attempt; the runtime only does what the repeat needs:
 
-- **The earlier run is disposed of first.** The lost run's Job (job step
-  runtime) or pause pod (exec step runtime) is deleted by UID and its pod is
-  waited for, then force-deleted, before the new one is made. The repeat has
-  the same handle, Job and pod name and step directory. Its Job or pod is
-  labelled `concourse.ci/interruption-repeat=<n>`, which is how a second pass
-  over the same repeat knows its own. The lost run's step directory is deleted
-  from a lost node that still answers.
-- **The repeat keeps off the lost nodes.** Its pod carries a required node
-  affinity term, `metadata.name NotIn` each node that took an earlier run. The
-  term is left out only when every ready artifact daemon is on a lost node.
+- **The earlier run is known dead first.** The lost run's Job (job step
+  runtime) or pause pod (exec step runtime) is deleted by UID, without force.
+  The repeat goes on only when the earlier pod is terminal, or has left the
+  API, or its Node object no longer exists; a terminal pod and one whose node
+  is gone are then removed with no grace. A pod that is still there after
+  its termination grace plus fifteen seconds, on a node that still exists, is
+  never forced away: the repeat is not started and the step ends errored,
+  saying the node may still be running the command.
+- **The repeat is told apart by its ID.** It has the same handle, Job and pod
+  name and step directory. Its Job or pod is labelled
+  `concourse.ci/interruption-repeat=<n>` and
+  `concourse.ci/interruption-repeat-id=<id>`; the ID is unique to that run in
+  that web process, and a repeat replaces any Job or pod without its ID. A
+  step run inside another has its own repeats, not the outer step's. The lost
+  run's step directory is deleted from a lost node that still answers.
+- **The repeat keeps off the lost nodes when another node can take it.** Its
+  pod carries a required node affinity term, `metadata.name NotIn` each node
+  that took an earlier run. A node can take it when it exists, is Ready and
+  schedulable, carries the required step node label if one is configured and
+  has a ready artifact daemon. When only a lost node can, the term is left
+  out. When no node can, the repeat is not started. A repeat's pod that is
+  never scheduled ends at the scheduling timeout as a repeat not started.
+- **A repeat that was not started keeps the interruption.** The step's error
+  is the interruption with the reason the repeat did not run.
+- **A check repeats its command, not itself.** The check step runs its
+  command again under the lock it holds and tells the scope the check ended
+  once, when the step ends.
 - **Its inputs come from where they still are.** The repeat's fetch init
   container resolves each input through the daemons as any step does. If one
   was only on the lost node the repeat is not repeated again: the step ends

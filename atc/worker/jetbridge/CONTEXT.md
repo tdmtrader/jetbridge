@@ -249,9 +249,11 @@ is run again is the job's `repeat_on_node_loss`, not a property of the error)
 A second or third run of a step, in place, after an **Interruption** took the
 pod of the run before it (ADR-0015). A task, get, put or check is repeated,
 whether or not its command had started, at most twice; the build stays
-started. The earlier run's Job or pause pod is removed first, and the
-repeat's pod is kept off every node that took an earlier run where another
-node exists. A job that sets `repeat_on_node_loss: false` has no step
+started. The repeat runs only once the earlier run is known dead (its pod
+terminal or gone from the API, or its node gone); a pod that may still be
+running is never forced away and the step is then not repeated. The repeat's
+pod is kept off every node that took an earlier run where another node can
+take it. A step run inside another has repeats of its own. A job that sets `repeat_on_node_loss: false` has no step
 repeated. An exact execution is never repeated: the Run is what repeats. Not
 an attempt: `attempts:` counts failed and errored attempts, and a repeat
 happens inside one attempt without spending it.
