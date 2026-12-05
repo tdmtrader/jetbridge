@@ -150,7 +150,9 @@ the command from its own spec under the launcher. One value per web
 executions included: under `job` an exact execution is a step Job
 ([ADR-0018](../../../docs/adr/0018-under-the-job-step-runtime-an-exact-execution-is-a-step-job.md)).
 A step belongs to the step runtime that started it (see **Runtime switch**).
-Only a web on `exec` holds an exec transport; a web on `job` constructs none.
+Only a web on `exec` holds an exec transport; a web on `job` constructs
+none, creates no pod, and its Role grants neither `pods/exec` nor `pods`
+`create`.
 `fly intercept` is the `exec` step runtime's: a web on `job` refuses it for
 every container, before a session starts and whichever runtime made the pod,
 and the operator debugs with `kubectl exec` under their own Kubernetes

@@ -56,8 +56,9 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
 ---
 # The step namespace (kubernetes.namespace, default the release namespace) is
-# where web creates, execs into, watches and deletes step pods, step Jobs and
-# their params Secrets, so this Role is rendered there.
+# where web creates, watches and deletes step pods (and execs into them, under
+# stepRuntime=exec), step Jobs and their params Secrets, so this Role is
+# rendered there.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -69,24 +70,32 @@ rules:
   # Task and check pod lifecycle management.
   # Concourse creates pods with label concourse.ci/* — future RBAC tightening
   # can use resourceNames or admission webhooks to restrict to labeled pods only.
+  {{- if eq .Values.kubernetes.stepRuntime "job" }}
+  # stepRuntime=job: the web creates no pod and execs into none. A step's pod
+  # is its step Job's, made by the Job controller; the web reads it, patches
+  # its deadline to stop it, and deletes what is left behind. So neither pods
+  # create nor pods/exec is granted: an intercept is refused, a Run's
+  # credential is pulled, and the web constructs no exec transport. A web
+  # image from before that (it still makes pause pods for a Run's exact
+  # executions and execs into them) must not run against this Role: see "The
+  # Role under job" in MIGRATING.md for the order to deploy in.
   - apiGroups: [""]
     resources: ["pods"]
-    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
-  # pods/exec is still granted in both step runtimes. Under stepRuntime=job
-  # nothing in this release's web uses it, nor pods create above: that web
-  # holds no exec transport and creates no pod. A web image from before it
-  # needs both, so the grants are taken out under job in a change of their
-  # own, deployed after the image.
-  - apiGroups: [""]
-    resources: ["pods/exec"]
-    verbs: ["create"]
-  {{- if eq .Values.kubernetes.stepRuntime "job" }}
-  # stepRuntime=job: one suspended batch/v1 Job per step, which the web
-  # creates, unsuspends, watches and deletes.
+    verbs: ["get", "list", "watch", "update", "patch", "delete"]
+  # One suspended batch/v1 Job per step, which the web creates, unsuspends,
+  # watches and deletes.
   - apiGroups: ["batch"]
     resources: ["jobs"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
   {{- else }}
+  # stepRuntime=exec: the web creates a pause pod per step and execs the
+  # step's command, an intercept and a Run's credential handoff into it.
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: [""]
+    resources: ["pods/exec"]
+    verbs: ["create"]
   # stepRuntime=exec creates no step Jobs, but the reaper still collects the
   # ones a web left behind under job: a deployment switched back to exec has
   # nothing else that removes them.

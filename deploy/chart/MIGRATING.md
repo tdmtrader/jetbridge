@@ -452,7 +452,8 @@ From this release a web on `job` execs into no pod:
 - a Run's credential is pulled by its result producer
   ([ADR-0017](../../docs/adr/0017-a-step-jobs-producer-pulls-its-run-credential.md));
 - the web constructs no exec transport at all, so it cannot reach anything
-  the `exec` runtime left in a pause pod.
+  the `exec` runtime left in a pause pod;
+- the chart's Role grants neither `pods/exec` nor `create` on `pods`.
 
 **None of this has run on a cluster.** It is covered by unit and component
 tests (a fake API server, a real node ledger, and for a Run's cancellation a
@@ -522,6 +523,77 @@ claimed, where the handoff used to claim and then fail with 503. `jb review`
 and `jb implement` say so and the same command retries. A client of the API
 that treats every non-200 from `POST .../runs/N/credentials/RESULT` as final
 should treat 409 as "not claimed, may be made again".
+
+### The Role under `job`, and the order to deploy in
+
+With `kubernetes.stepRuntime: job` the pod-manager Role no longer grants
+`pods/exec` or `create` on `pods`. A web from this release needs neither: a
+step's pod is made by the Job controller, and the web execs into nothing.
+Under `exec` the Role is as it was. A hand-written Role for a `job`
+deployment may drop the same two.
+
+**A web image from before this release, on `job`, needs both.** It makes a
+pause pod for each of a Run's exact executions and execs the command into
+it, and it execs for `fly intercept`, for the Run credential handoff and to
+end a finished Run task's pause container. Run against this Role, that web:
+
+- fails every Run step when it starts: creating its pause pod is forbidden,
+  the step errors and the Run fails;
+- cannot close a Run execution already running on a pause pod: reading its
+  exit and stopping it are execs, which are forbidden, so the execution
+  stays open and its Run `running`;
+- fails `fly intercept` and every credential handoff with the API server's
+  refusal.
+
+Ordinary builds are unaffected: they were step Jobs already.
+
+So the image moves first and the Role second:
+
+1. Pin a worker image that pulls (above).
+2. Drain Runs (below).
+3. Roll the web to this release's image, with the Role still granting both.
+4. Confirm the new image is the one serving: a web on `job` that answers
+   `fly intercept` with `409 Conflict: intercept refused` is it. An older
+   image starts a session.
+5. Then apply the chart whose Role drops the two grants.
+
+`helm upgrade` to a chart and image of the same release applies the Role
+and the Deployment together, and the old web pod serves until the new one is
+ready. With Runs drained and nobody intercepting, nothing in that interval
+needs the grants.
+
+A deployment whose chart follows a branch while its image is set by a
+pipeline that runs afterwards (the home cluster: ArgoCD tracks `core`, and
+the image lags by one pipeline run) is the case to watch. There the Role
+would arrive before the image and the old web would run against it for a
+whole pipeline run. That is why the Role change is a commit of its own:
+land everything before it, wait for the image built from that to be the one
+serving (step 4's check), and only then land the Role change. The commits
+before it are deployed together, as one image, for the same kind of reason:
+between the one that moves a Run's exact executions to step Jobs and the one
+that tells an exact task where to pull its credential, a web on `job`
+cannot hand a result producer its credential at all, so no image built from
+a commit between them should be deployed. No value or flag selects the old
+Role under `job`; the chart offers
+the two step runtimes and nothing between them
+([ADR-0008](../../docs/adr/0008-the-chart-offers-choices-not-flags.md)).
+
+If the old image is caught against the new Role anyway, there are two ways
+out.
+
+- **Wait for the new image.** Ordinary builds are unaffected by the Role,
+  so it is enough to pause whatever admits Runs (the landing queue), leave
+  `fly intercept` alone, and let the image arrive. Runs that failed in the
+  meantime are submitted again. This is the one to prefer.
+- **Set `kubernetes.stepRuntime: exec` and sync**, when a Run execution is
+  already open on a pause pod and its 24 hours will not last until the new
+  image (which, on `job`, could not close it either). The Role under `exec`
+  grants both and the old image runs `exec` as it always did. But the old
+  image has no rule for a step the other runtime started: switched to
+  `exec` with ordinary builds in flight as step Jobs, it runs each of them
+  a second time in a pause pod beside its Job. So first pause the pipelines
+  and let the ordinary builds finish, then switch, close the open execution
+  there, and drain again before going back to `job`.
 
 ### Drain before the upgrade, and before any change of the value
 
@@ -595,9 +667,10 @@ until its build ends, when the reaper deletes it as it deletes any pod.
 ### Going back to `exec`
 
 Drain as above, set `kubernetes.stepRuntime: exec` (or remove the value) and
-sync. Nothing else is undone by hand: the web holds the exec transport
-again, `fly intercept` works, credentials are handed over by exec, and the
-worker image pinned for the pull serves `exec` unchanged.
+sync. Nothing else is undone by hand: the Role grants `pods/exec` and
+`create` on `pods` again, the web holds the exec transport again,
+`fly intercept` works, credentials are handed over by exec, and the worker
+image pinned for the pull serves `exec` unchanged.
 
 **The `exec` web lists step Jobs.** To find a step the `job` runtime left, a
 web on `exec` lists `batch/jobs` by the step's name before it makes a pause
@@ -611,4 +684,6 @@ the step.
 **Going back to an older image is a change of runtime for Runs too.** An
 image from before this release, on `job`, runs a Run's exact executions on
 pause pods and has no rule for a step the other runtime started: it makes a
-second pod beside a step Job it finds. Drain before rolling the image back.
+second pod beside a step Job it finds. Drain before rolling the image back,
+and roll the chart back with it or set `exec`: on `job` that image needs the
+two grants this chart's Role no longer has.

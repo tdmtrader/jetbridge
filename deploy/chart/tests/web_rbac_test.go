@@ -184,8 +184,9 @@ func TestWebPodManagerRoleWritesButNeverReadsSecrets(t *testing.T) {
 	}
 }
 
-// Web creates, execs into, watches and deletes step pods, step Jobs and their
-// params Secrets in the step namespace (kubernetes.namespace), so the
+// Web creates, watches and deletes step pods (under the exec step runtime;
+// under job it creates their step Jobs), and their params Secrets, in the step
+// namespace (kubernetes.namespace), so the
 // pod-manager Role and its binding are rendered there. What web still reads
 // in the release namespace, where the artifact daemon runs -- its
 // EndpointSlices, and under the job step runtime web's own pod -- is granted
@@ -204,13 +205,31 @@ func TestWebPodManagerRoleFollowsTheStepNamespace(t *testing.T) {
 		if pm.Namespace != "tasks" {
 			t.Errorf("pod-manager Role in namespace %q, want the step namespace %q", pm.Namespace, "tasks")
 		}
-		for _, want := range []struct{ resource, verb string }{{"pods", "create"}, {"pods/exec", "create"}, {"secrets", "create"}} {
+		for _, want := range []struct{ resource, verb string }{{"pods", "delete"}, {"secrets", "create"}} {
 			if !rulesGrant(pm.Rules, "", want.resource, want.verb) {
 				t.Errorf("pod-manager Role lacks %s %s: %+v", want.resource, want.verb, pm.Rules)
 			}
 		}
 		if !rulesGrant(pm.Rules, "batch", "jobs", "create") {
 			t.Errorf("pod-manager Role lacks batch/jobs create under job: %+v", pm.Rules)
+		}
+
+		// Under exec the same Role, in the same namespace, is where the web
+		// may create pause pods and exec into them.
+		execRoles := namespacedRoles(t, renderInNamespace(t, "jbns", "kubernetes.namespace=tasks", "kubernetes.stepRuntime=exec"))
+		execPM, ok := execRoles["jb-concourse-jetbridge-pod-manager"]
+		if !ok || execPM.Namespace != "tasks" {
+			t.Fatalf("under exec the pod-manager Role is %+v, want one in the step namespace", execPM)
+		}
+		for _, want := range []struct{ resource, verb string }{{"pods", "create"}, {"pods/exec", "create"}, {"secrets", "create"}} {
+			if !rulesGrant(execPM.Rules, "", want.resource, want.verb) {
+				t.Errorf("under exec the pod-manager Role lacks %s %s: %+v", want.resource, want.verb, execPM.Rules)
+			}
+		}
+		for name, role := range execRoles {
+			if name != execPM.Name && (rulesGrant(role.Rules, "", "pods", "create") || rulesGrant(role.Rules, "", "pods/exec", "create")) {
+				t.Errorf("under exec Role %s in %q also grants pod creation or exec", name, role.Namespace)
+			}
 		}
 		pmb, ok := bindings["jb-concourse-jetbridge-pod-manager"]
 		if !ok || pmb.Namespace != "tasks" || pmb.RoleRef.Name != pm.Name {

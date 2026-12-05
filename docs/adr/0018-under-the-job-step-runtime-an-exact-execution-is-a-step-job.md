@@ -128,8 +128,10 @@ pause pod's journal.
   ([ADR-0017](0017-a-step-jobs-producer-pulls-its-run-credential.md)); and
   reads and stops of a start whose process identity is the exec runtime's,
   which only a step left over from a runtime switch has, are left to a web
-  on `exec`. A web on `job` therefore uses no `pods/exec`. Taking the grant
-  out of the chart's Role is its own change, to land after the image.
+  on `exec`. A web on `job` therefore uses no `pods/exec`, and creates no
+  pod, and the chart's Role under `job` grants neither. That Role change is
+  made apart from the code and deployed after the image: a web from before
+  this decision, on `job`, needs both grants (`deploy/chart/MIGRATING.md`).
 - A finished exact step reserves nothing by construction, since its pod is
   terminal. ADR-0014's mechanism -- the exit status and owed mark in one
   patch, the signal to the pause shell, the reaper's retry -- is the `exec`

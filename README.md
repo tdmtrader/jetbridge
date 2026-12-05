@@ -291,13 +291,17 @@ See [`JETBRIDGE.md`](JETBRIDGE.md) for the full deployment guide, including:
 
 ### RBAC summary
 
-The web pod needs these permissions in its namespace:
+On the `exec` step runtime, the default, the web pod needs these permissions
+in its namespace:
 
 ```yaml
 apiGroups: [""]
 resources: ["pods", "pods/exec", "pods/log"]
 verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
 ```
+
+On the `job` step runtime it needs neither `pods/exec` nor `create` on
+`pods`: it creates step Jobs, not pods, and execs into nothing.
 
 The Helm chart creates these automatically when `rbac.create=true`.
 
