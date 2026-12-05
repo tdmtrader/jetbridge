@@ -144,6 +144,14 @@ func (s *RunCredentials) Close() {
 	}
 }
 
+// Closed reports whether Close was called: this rendezvous serves nothing
+// more, and a web that boots again makes another.
+func (s *RunCredentials) Closed() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.closed
+}
+
 // awaitPoll waits, up to limit, for pod to have asked this web within fresh.
 // A pod that asked recently enough already is answered at once.
 func (s *RunCredentials) awaitPoll(ctx context.Context, pod types.UID, fresh, limit time.Duration) error {
