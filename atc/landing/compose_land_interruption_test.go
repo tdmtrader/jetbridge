@@ -3,6 +3,7 @@ package landing_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 
 	"github.com/concourse/concourse/atc"
 	. "github.com/onsi/ginkgo/v2"
@@ -51,6 +52,20 @@ var _ = Describe("A queue whose compose or land Run was interrupted", func() {
 		GinkgoHelper()
 		finishRun(runID, atc.RunStatusErrored)
 		body, err := json.Marshal(lost)
+		Expect(err).NotTo(HaveOccurred())
+		_, err = dbConn.Exec(`UPDATE pipeline_runs SET interruption = $2 WHERE id = $1`, runID, body)
+		Expect(err).NotTo(HaveOccurred())
+	}
+
+	// besideALostRun ends the Run with the status something else gave it,
+	// saying a lost run of it may be alive.
+	besideALostRun := func(runID int, status atc.RunStatus) {
+		GinkgoHelper()
+		finishRun(runID, status)
+		body, err := json.Marshal(atc.RunInterruption{
+			Reason: "node_lost", Pod: "task-abc", Node: "spot-1", Job: "work", EndedOtherwise: true, LostRunMayBeAlive: true,
+			NotRepeated: "a lost run of a step of job work could not be shown to have ended, and nothing is run beside a command that may still be running",
+		})
 		Expect(err).NotTo(HaveOccurred())
 		_, err = dbConn.Exec(`UPDATE pipeline_runs SET interruption = $2 WHERE id = $1`, runID, body)
 		Expect(err).NotTo(HaveOccurred())
@@ -134,6 +149,24 @@ var _ = Describe("A queue whose compose or land Run was interrupted", func() {
 			Expect(runsOf("landing-compose")).To(Equal(1))
 			Expect(entry().State).To(Equal(atc.LandingEntryEjected))
 		})
+
+		DescribeTable("pauses the queue and composes nothing when the Run ended for another reason beside a lost run that may be alive",
+			func(ended atc.RunStatus) {
+				besideALostRun(runIDByNumber("landing-compose", 1), ended)
+				pass()
+				pass()
+
+				Expect(runsOf("landing-compose")).To(Equal(1))
+				paused := status()
+				Expect(paused.Paused).To(BeTrue())
+				Expect(paused.PauseReason).To(HavePrefix(fmt.Sprintf("compose Run %d %s; nothing is composed in its place: a lost run of a step of job work could not be shown to have ended",
+					runIDByNumber("landing-compose", 1), ended)))
+				Expect(entry().State).To(Equal(atc.LandingEntryQueued))
+			},
+			Entry("errored", atc.RunStatusErrored),
+			Entry("failed", atc.RunStatusFailed),
+			Entry("aborted", atc.RunStatusAborted),
+		)
 	})
 
 	Describe("the land Run", func() {
@@ -180,5 +213,23 @@ var _ = Describe("A queue whose compose or land Run was interrupted", func() {
 			Expect(runsOf("landing-land")).To(Equal(2))
 			Expect(status().Paused).To(BeFalse())
 		})
+
+		DescribeTable("pauses the queue and is given no land Run at once when it ended for another reason beside a lost run that may be alive",
+			func(ended atc.RunStatus) {
+				besideALostRun(runIDByNumber("landing-land", 1), ended)
+				pass()
+				pass()
+
+				Expect(runsOf("landing-land")).To(Equal(1), "a land Run was admitted beside a command that may still be running")
+				paused := status()
+				Expect(paused.Paused).To(BeTrue())
+				Expect(paused.PauseReason).To(HavePrefix(fmt.Sprintf("land Run %d %s and may have pushed core", runIDByNumber("landing-land", 1), ended)))
+				Expect(paused.PauseReason).To(ContainSubstring("do not resume until its node is known to be gone"))
+				Expect(entry().State).To(Equal(atc.LandingEntryInFlight))
+			},
+			Entry("errored", atc.RunStatusErrored),
+			Entry("failed", atc.RunStatusFailed),
+			Entry("aborted", atc.RunStatusAborted),
+		)
 	})
 })

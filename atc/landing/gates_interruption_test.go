@@ -3,6 +3,7 @@ package landing_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 
 	"github.com/concourse/concourse/atc"
 	"github.com/concourse/concourse/atc/landing"
@@ -203,6 +204,28 @@ var _ = Describe("A gate whose Run was interrupted", func() {
 		Expect(gate().Interruptions).To(BeZero())
 		Expect(entry("fix-1").State).To(Equal(atc.LandingEntryInFlight))
 	})
+
+	DescribeTable("is given no Run, not the no-verdict retry either, when its Run ended for another reason beside a lost run that may be alive",
+		func(ended atc.RunStatus) {
+			finishRun(gateRun(1), ended)
+			body, err := json.Marshal(atc.RunInterruption{
+				Reason: "node_lost", Pod: "task-abc", Node: "spot-1", Job: "gate", EndedOtherwise: true, LostRunMayBeAlive: true,
+				NotRepeated: "a lost run of a step of job gate could not be shown to have ended, and nothing is run beside a command that may still be running",
+			})
+			Expect(err).NotTo(HaveOccurred())
+			_, err = dbConn.Exec(`UPDATE pipeline_runs SET interruption = $2 WHERE id = $1`, gateRun(1), body)
+			Expect(err).NotTo(HaveOccurred())
+			pass()
+			pass()
+
+			Expect(runsOfGate()).To(Equal(1), "the no-verdict retry is a Run beside it too")
+			Expect(status().Paused).To(BeTrue())
+			Expect(status().PauseReason).To(HavePrefix(fmt.Sprintf("gate gate-tests Run #1 %s; no Run is admitted in its place: a lost run of a step of job gate could not be shown to have ended", ended)))
+			Expect(entry("fix-1").State).To(Equal(atc.LandingEntryInFlight))
+		},
+		Entry("errored", atc.RunStatusErrored),
+		Entry("aborted", atc.RunStatusAborted),
+	)
 
 	It("is a no verdict like any errored Run when its template's job says repeat_on_node_loss: false", func() {
 		lost := spot
