@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/concourse/concourse/atc/db"
 	"io"
 	"path/filepath"
 	"strconv"
@@ -229,6 +230,14 @@ func (c *Container) buildStepJob(spec runtime.ProcessSpec, hasEnvelope bool) (*b
 		})
 		main.VolumeMounts = append(main.VolumeMounts, corev1.VolumeMount{Name: stepTokenVolumeName, MountPath: stepTokenMountPath, ReadOnly: true})
 	}
+	if c.pullsRunCredential() {
+		pull, err := c.runCredentialPullEnv(hasEnvelope)
+		if err != nil {
+			return nil, allowance, err
+		}
+		// Last, so nothing before them in the list overrides them.
+		main.Env = append(main.Env, pull...)
+	}
 	if resource {
 		if c.config.ArtifactDaemonHostPath == "" {
 			return nil, allowance, errors.New("job step runtime: a resource command's answer needs the artifact daemon host path")
@@ -307,6 +316,43 @@ func (c *Container) buildStepJob(spec runtime.ProcessSpec, hasEnvelope bool) (*b
 		},
 	}
 	return job, allowance, nil
+}
+
+// pullsRunCredential reports whether this step's command may be a Run's
+// result producer, which under the job step runtime asks the web for its
+// Run's credential (run_credential_handler.go): an exact task. A resource
+// command is never one, and an ordinary build's task has no Run.
+func (c *Container) pullsRunCredential() bool {
+	return c.exactExecution() && c.metadata.Type == db.ContainerTypeTask
+}
+
+// runCredentialPullEnv is how an exact task's command learns where to ask
+// for its Run's credential and which file holds the pod's step token: two
+// variables on its main container. Neither is a secret -- a URL of the web's
+// and a path in the pod -- so they are literals in the pod spec, not entries
+// of the step's params Secret. The token they point at is the projected one
+// the launcher fetched its envelope with, so the step must have an envelope.
+//
+// The names are the runtime's. A task param of either name would be read
+// from the params Secret under the same name, and one of the two would
+// silently lose; the step is refused instead.
+func (c *Container) runCredentialPullEnv(hasEnvelope bool) ([]corev1.EnvVar, error) {
+	if !hasEnvelope {
+		return nil, errors.New("job step runtime: an exact task has no step token to ask for its Run's credential with")
+	}
+	for _, param := range c.containerSpec.Params {
+		if param.Name == RunCredentialURLEnv || param.Name == StepTokenFileEnv {
+			return nil, fmt.Errorf("job step runtime: the task param %q has the name of a variable the runtime sets on a Run's task; rename the param", param.Name)
+		}
+	}
+	credentialURL, err := c.config.RunCredentialURL()
+	if err != nil {
+		return nil, fmt.Errorf("job step runtime: %w", err)
+	}
+	return []corev1.EnvVar{
+		{Name: RunCredentialURLEnv, Value: escapeKubernetesExpansion(credentialURL)},
+		{Name: StepTokenFileEnv, Value: filepath.Join(stepTokenMountPath, stepTokenFile)},
+	}, nil
 }
 
 // createStepJob creates the suspended Job, then unsuspends it, and reports
