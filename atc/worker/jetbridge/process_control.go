@@ -61,7 +61,10 @@ type OutputControlResolver interface {
 // actions would be a decision taken on an inference. Inability to prove
 // success becomes a typed unresolved or lost outcome and cannot authorize
 // capture.
-var ErrExactOutcomeUnresolved = errors.New("jetbridge: the exact execution's outcome is unresolved")
+//
+// It is runtime.ErrExactOutcomeUnresolved, so that the engine can tell a build
+// that ended on nothing else, and ask whether its executions are lost.
+var ErrExactOutcomeUnresolved = runtime.ErrExactOutcomeUnresolved
 
 // errExactReconcile means start admission is closed. Recovery may read the
 // original supervisor or the ledger; it must not send another launch command.

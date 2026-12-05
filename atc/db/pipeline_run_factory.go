@@ -52,6 +52,9 @@ type PipelineRunFactory interface {
 	CancellationRunExecution(context.Context, Tx, RunCancellationLease, RunCancellationOperation) (RunCancellationExecution, error)
 	RecordCancelledRunExecution(context.Context, Tx, RunCancellationLease, RunCancellationOperation, RunOutputCancellationEvidence) error
 	RecordRunExecutionWitness(context.Context, Tx, int, atc.PlanID, executioncontrol.Acknowledgement) error
+	OpenRunExecutions(context.Context, Tx, int) ([]OpenRunExecution, error)
+	RecordLostRunExecution(context.Context, Tx, int, atc.PlanID, LostRunExecution) (*LostRunExecution, error)
+	LostRunExecution(context.Context, Tx, int, atc.PlanID) (*LostRunExecution, error)
 	RunExecutionContainer(context.Context, Tx, string) (bool, error)
 	RunExecutionOwner(context.Context, Tx, int) (int, bool, error)
 	RunExecution(context.Context, Tx, int, atc.PlanID) (RunExecutionAdmission, bool, error)

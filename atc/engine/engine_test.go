@@ -85,6 +85,29 @@ func (b *pendingOutputBuild) finishes() []db.BuildStatus {
 	return append([]db.BuildStatus(nil), b.statuses...)
 }
 
+// scriptedLostExecutions answers the engine's question about a build's open
+// executions with what the spec scripted, and records who asked.
+type scriptedLostExecutions struct {
+	closed db.ClosedLostRunExecutions
+	err    error
+
+	mu     sync.Mutex
+	builds []int
+}
+
+func (s *scriptedLostExecutions) CloseLost(_ context.Context, buildID int) (db.ClosedLostRunExecutions, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.builds = append(s.builds, buildID)
+	return s.closed, s.err
+}
+
+func (s *scriptedLostExecutions) asked() []int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]int(nil), s.builds...)
+}
+
 type abortListenerRecordingBuild struct {
 	db.Build
 
@@ -244,11 +267,12 @@ var _ = Describe("Engine", func() {
 			plan       atc.Plan
 			prepareRow func()
 
-			engineBuild   builds.Runnable
-			stepPods      *scriptedStepPods
-			release       chan bool
-			trackedStates *sync.Map
-			waitGroup     *sync.WaitGroup
+			engineBuild    builds.Runnable
+			stepPods       *scriptedStepPods
+			release        chan bool
+			trackedStates  *sync.Map
+			waitGroup      *sync.WaitGroup
+			lostExecutions LostExecutionCloser
 
 			logger lager.Logger
 			ctx    context.Context
@@ -331,6 +355,7 @@ var _ = Describe("Engine", func() {
 			trackedStates = new(sync.Map)
 			waitGroup = new(sync.WaitGroup)
 			stepPods = new(scriptedStepPods)
+			lostExecutions = nil
 		})
 
 		JustBeforeEach(func() {
@@ -346,6 +371,9 @@ var _ = Describe("Engine", func() {
 				waitGroup,
 				stepPods,
 			)
+			if lostExecutions != nil {
+				SetLostExecutions(engineBuild, lostExecutions)
+			}
 
 			engineBuild.Run(lagerctx.NewContext(ctx, logger))
 		})
@@ -650,6 +678,97 @@ var _ = Describe("Engine", func() {
 									It("releases the tracking lock", func() {
 										waitGroup.Wait()
 										expectTrackingLockReleased()
+									})
+								})
+
+								// The web asks whether the executions the build
+								// ended over are lost with their node, and closes
+								// those that are (ADR-0017).
+								Context("when the build errored over an execution with no closure, and the web can ask whether it is lost", func() {
+									var closer *scriptedLostExecutions
+									unresolved := fmt.Errorf("running the task: %w", fmt.Errorf("%w: %w: the pod is gone",
+										runtime.ErrExactOutcomeUnresolved, errors.New("no launcher record")))
+									spot := atc.BuildInterruption{Reason: "preempted", Pod: "task-abc", Node: "spot-1", CommandStarted: true}
+
+									BeforeEach(func() {
+										fakeStep.RunReturns(false, unresolved)
+										pending.answers = []error{atc.ErrRunExecutionOpen}
+										closer = &scriptedLostExecutions{closed: db.ClosedLostRunExecutions{
+											Lost: []db.LostRunExecution{{Interruption: spot, PodKnownDead: true, Ledger: "node spot-1 is gone"}},
+										}}
+										lostExecutions = closer
+									})
+
+									It("closes the lost execution and finishes the build by its interruption, without running the plan again", func() {
+										waitGroup.Wait()
+										Expect(fakeStep.RunCallCount()).To(Equal(1))
+										Expect(closer.asked()).To(Equal([]int{realBuild.ID()}))
+										Expect(realBuild.Reload()).To(BeTrue())
+										Expect(realBuild.Status()).To(Equal(db.BuildStatusErrored))
+										Expect(realBuild.Interruption()).To(Equal(&spot))
+									})
+
+									It("says in the build's log what the execution was lost with", func() {
+										waitGroup.Wait()
+										Expect(recorder.events).To(ContainElement(WithTransform(func(e atc.Event) string {
+											if said, ok := e.(event.Error); ok {
+												return said.Message
+											}
+											return ""
+										}, ContainSubstring("lost with node spot-1 (preempted): node spot-1 is gone; it is recorded lost and is never run again"))))
+									})
+
+									Context("when the execution's pod was not shown dead", func() {
+										BeforeEach(func() {
+											closer.closed.Lost[0].PodKnownDead = false
+										})
+
+										It("finishes the build as one whose lost run may be alive", func() {
+											waitGroup.Wait()
+											Expect(realBuild.Reload()).To(BeTrue())
+											Expect(realBuild.Interruption()).NotTo(BeNil())
+											Expect(realBuild.Interruption().LostRunMayBeAlive).To(BeTrue())
+										})
+									})
+
+									Context("when the build also errored for a reason of its own", func() {
+										BeforeEach(func() {
+											fakeStep.RunReturns(false, errors.Join(unresolved, errors.New("nope")))
+										})
+
+										It("closes the lost execution but finishes the build errored like any other", func() {
+											waitGroup.Wait()
+											Expect(closer.asked()).To(HaveLen(1))
+											Expect(realBuild.Reload()).To(BeTrue())
+											Expect(realBuild.Status()).To(Equal(db.BuildStatusErrored))
+											Expect(realBuild.Interruption()).To(BeNil())
+										})
+									})
+
+									Context("when an execution is still open after the web asked", func() {
+										BeforeEach(func() {
+											closer.closed = db.ClosedLostRunExecutions{Open: 1}
+										})
+
+										It("leaves the build started for the tracker, and asks once", func() {
+											waitGroup.Wait()
+											Expect(closer.asked()).To(HaveLen(1))
+											Expect(pending.finishes()).To(HaveLen(1))
+											Expect(realBuild.Reload()).To(BeTrue())
+											Expect(realBuild.Status()).To(Equal(db.BuildStatusStarted))
+										})
+									})
+
+									Context("when the web cannot ask", func() {
+										BeforeEach(func() {
+											closer.err = errors.New("the database is away")
+										})
+
+										It("leaves the build started for the tracker", func() {
+											waitGroup.Wait()
+											Expect(realBuild.Reload()).To(BeTrue())
+											Expect(realBuild.Status()).To(Equal(db.BuildStatusStarted))
+										})
 									})
 								})
 

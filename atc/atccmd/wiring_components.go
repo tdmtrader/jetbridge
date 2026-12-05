@@ -23,6 +23,7 @@ import (
 	"github.com/concourse/concourse/atc/imageresolver"
 	"github.com/concourse/concourse/atc/lidar"
 	"github.com/concourse/concourse/atc/pauser"
+	"github.com/concourse/concourse/atc/runs"
 	"github.com/concourse/concourse/atc/scheduler"
 	"github.com/concourse/concourse/atc/scheduler/algorithm"
 	"github.com/concourse/concourse/atc/util"
@@ -102,6 +103,15 @@ func (cmd *RunCommand) backendComponents(
 		imgResolver,
 		childRunAdmitter,
 	)
+	if cmd.runCancellationSource != nil {
+		if source, ok := cmd.runCancellationSource.(runs.LostExecutionSource); ok {
+			// A Run build that ended over an exact execution with no closure
+			// asks whether it is lost with its node (ADR-0017).
+			engine = engine.WithLostExecutions(&runs.LostExecutions{
+				Conn: dbConn, Factory: db.NewPipelineRunFactory(dbConn, lockFactory), Source: source,
+			})
+		}
+	}
 
 	components := []RunnableComponent{
 		{
