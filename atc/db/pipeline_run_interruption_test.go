@@ -197,6 +197,116 @@ var _ = Describe("a Run ended by an interruption", func() {
 		})
 	})
 
+	// A lost run that may be alive is a fact about the Run whatever else
+	// ended it: every waiter reads it before it admits anything in the Run's
+	// place.
+	Describe("a lost run that may be alive, in a Run that something else ended too", func() {
+		It("is said by a Run one of whose jobs was lost that way while another errored for a reason of its own", func() {
+			run, builds := runOf(atc.JobConfig{Name: "stuck"}, atc.JobConfig{Name: "broken"})
+			lose(builds["stuck"], db.InterruptedBuild{Interruption: spot1, CommandMayBeAlive: true})
+			Expect(builds["broken"].Finish(db.BuildStatusErrored)).To(Succeed())
+
+			run = published(run)
+			Expect(run.Status()).To(Equal(atc.RunStatusErrored))
+			Expect(run.Interruption()).NotTo(BeNil())
+			Expect(run.Interruption().LostRunMayBeAlive).To(BeTrue())
+			Expect(run.Interruption().Interrupted()).To(BeFalse(), "something else ended it too")
+			Expect(run.Interruption().NotRepeated).To(HavePrefix("a lost run of a step of job stuck could not be shown to have ended"))
+		})
+
+		It("is said whichever of the two builds is the older", func() {
+			run, builds := runOf(atc.JobConfig{Name: "a"}, atc.JobConfig{Name: "b"})
+			first, second := builds["a"], builds["b"]
+			if second.ID() < first.ID() {
+				first, second = second, first
+			}
+			Expect(first.Finish(db.BuildStatusErrored)).To(Succeed())
+			lose(second, db.InterruptedBuild{Interruption: spot1, CommandMayBeAlive: true})
+
+			run = published(run)
+			Expect(run.Interruption()).NotTo(BeNil())
+			Expect(run.Interruption().LostRunMayBeAlive).To(BeTrue())
+		})
+
+		It("is said by a Run whose one build ended errored for a reason of its own beside it", func() {
+			run, builds := runOf(atc.JobConfig{Name: "entry"})
+			_, err := builds["entry"].FinishInterrupted(db.InterruptedBuild{
+				Interruption: spot1, CommandMayBeAlive: true, EndedOtherwise: db.BuildStatusErrored,
+			})
+			Expect(err).NotTo(HaveOccurred())
+
+			run = published(run)
+			Expect(run.Status()).To(Equal(atc.RunStatusErrored))
+			Expect(run.Interruption()).NotTo(BeNil())
+			Expect(run.Interruption().LostRunMayBeAlive).To(BeTrue())
+			Expect(run.Interruption().Interrupted()).To(BeFalse())
+		})
+
+		It("is said by a Run whose build failed beside it", func() {
+			run, builds := runOf(atc.JobConfig{Name: "entry"})
+			_, err := builds["entry"].FinishInterrupted(db.InterruptedBuild{
+				CommandMayBeAlive: true, EndedOtherwise: db.BuildStatusFailed,
+			})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(builds["entry"].Reload()).To(BeTrue())
+			Expect(builds["entry"].Status()).To(Equal(db.BuildStatusFailed))
+
+			run = published(run)
+			Expect(run.Status()).To(Equal(atc.RunStatusFailed))
+			Expect(run.Interruption()).NotTo(BeNil())
+			Expect(run.Interruption().LostRunMayBeAlive).To(BeTrue())
+			Expect(run.Interruption().Interrupted()).To(BeFalse())
+		})
+
+		It("is not said by a Run that errored for a reason of its own beside a loss that was shown dead", func() {
+			run, builds := runOf(atc.JobConfig{Name: "lost"}, atc.JobConfig{Name: "broken"})
+			lose(builds["lost"], db.InterruptedBuild{Interruption: spot1})
+			Expect(builds["broken"].Finish(db.BuildStatusErrored)).To(Succeed())
+
+			Expect(published(run).Interruption()).To(BeNil())
+		})
+	})
+
+	// A web of an earlier release finished an interrupted build without
+	// saying whether its lost run had ended. Nobody knows, so nothing is
+	// admitted beside it.
+	Describe("a build's record written by a web that did not say whether a lost run may be alive", func() {
+		It("is read as a lost run that may be alive", func() {
+			run, builds := runOf(atc.JobConfig{Name: "entry"})
+			lose(builds["entry"], db.InterruptedBuild{Interruption: spot1})
+			_, err := dbConn.Exec(`UPDATE builds SET interruption = interruption - 'lost_run_may_be_alive' WHERE id=$1`, builds["entry"].ID())
+			Expect(err).NotTo(HaveOccurred())
+
+			run = published(run)
+			Expect(run.Interruption()).NotTo(BeNil())
+			Expect(run.Interruption().LostRunMayBeAlive).To(BeTrue())
+			Expect(run.Interruption().NotRepeated).To(ContainSubstring("did not say whether"))
+		})
+
+		It("is read as one that ended when the record says so", func() {
+			run, builds := runOf(atc.JobConfig{Name: "entry"})
+			lose(builds["entry"], db.InterruptedBuild{Interruption: spot1})
+			var said bool
+			Expect(dbConn.QueryRow(`SELECT interruption ? 'lost_run_may_be_alive' FROM builds WHERE id=$1`, builds["entry"].ID()).Scan(&said)).To(Succeed())
+			Expect(said).To(BeTrue(), "a web of this release always says")
+
+			run = published(run)
+			Expect(run.Interruption()).To(Equal(&atc.RunInterruption{Reason: "preempted", Pod: "task-abc", Node: "spot-1", Job: "entry"}))
+		})
+	})
+
+	It("counts a lost build whose job is no longer in its pipeline as one whose job turned repeats off", func() {
+		_, builds := runOf(atc.JobConfig{Name: "entry"})
+		build := builds["entry"]
+		_, err := dbConn.Exec(`UPDATE jobs SET active=false WHERE id=$1`, build.JobID())
+		Expect(err).NotTo(HaveOccurred())
+		lose(build, db.InterruptedBuild{Interruption: spot1})
+
+		Expect(build.Reload()).To(BeTrue())
+		Expect(build.Interruption()).NotTo(BeNil())
+		Expect(build.Interruption().RepeatOff).To(BeTrue())
+	})
+
 	Describe("the build's own record", func() {
 		It("says a lost run may be alive and that the job turned repeats off, for a Run's build", func() {
 			off := false

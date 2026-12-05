@@ -55,6 +55,7 @@ type PipelineRunFactory interface {
 	OpenRunExecutions(context.Context, Tx, int) ([]OpenRunExecution, error)
 	RecordLostRunExecution(context.Context, Tx, int, atc.PlanID, LostRunExecution) (*LostRunExecution, error)
 	LostRunExecution(context.Context, Tx, int, atc.PlanID) (*LostRunExecution, error)
+	LostRunExecutions(ctx context.Context, tx Tx, buildID int) ([]LostRunExecution, error)
 	RunExecutionContainer(context.Context, Tx, string) (bool, error)
 	RunExecutionOwner(context.Context, Tx, int) (int, bool, error)
 	RunExecution(context.Context, Tx, int, atc.PlanID) (RunExecutionAdmission, bool, error)

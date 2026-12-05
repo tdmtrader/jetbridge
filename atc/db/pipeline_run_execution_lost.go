@@ -30,10 +30,16 @@ type LostRunExecution struct {
 // ClosedLostRunExecutions is what became of a build's open executions when
 // the web asked whether they are lost.
 type ClosedLostRunExecutions struct {
-	// Lost are the lost closures that now stand, in plan order.
+	// Lost are the lost closures of the build that stand, in plan order:
+	// every one, those a web before this one recorded included. Whether a
+	// lost run of the build may be alive is read from all of them.
 	Lost []LostRunExecution
 	// Open is how many executions still have no closure.
 	Open int
+	// Retained is how many executions this asking closed by the outcome
+	// their node still held. The step that ended over one never saw that
+	// outcome; only running the plan again gives it to the step.
+	Retained int
 }
 
 // OpenRunExecution is an admitted execution of a build with no closure.
@@ -159,4 +165,29 @@ func lostRunExecutionClosure(ctx context.Context, tx Tx, identity executioncontr
 		return nil, err
 	}
 	return &lost, nil
+}
+
+// LostRunExecutions reads every lost closure of the build, in plan order:
+// those a web before this one recorded as much as this one's.
+func (f *pipelineRunFactory) LostRunExecutions(ctx context.Context, tx Tx, buildID int) ([]LostRunExecution, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT c.observation FROM pipeline_run_executions e
+ JOIN pipeline_run_execution_closures c USING(execution_id,execution_fence)
+ WHERE e.build_id=$1 AND c.classification=$2 ORDER BY e.plan_id`, buildID, string(executioncontrol.ClassificationLost))
+	if err != nil {
+		return nil, err
+	}
+	defer Close(rows)
+	var all []LostRunExecution
+	for rows.Next() {
+		var body []byte
+		if err := rows.Scan(&body); err != nil {
+			return nil, err
+		}
+		var lost LostRunExecution
+		if err := json.Unmarshal(body, &lost); err != nil {
+			return nil, err
+		}
+		all = append(all, lost)
+	}
+	return all, rows.Err()
 }
