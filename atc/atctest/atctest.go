@@ -12,7 +12,7 @@
 //
 // Only the Kubernetes half of the one output node is stood in for, because a
 // test process has no cluster: which node serves the plane, that the producing
-// Pod has terminated, and the kubelet exec that carries credentials into it.
+// Pod has terminated, and the transport that carries credentials into it.
 // See node.go.
 //
 // One platform serves a whole test binary, started by Run from TestMain.
@@ -294,8 +294,7 @@ func (p *Platform) runServices(displayUserID atc.DisplayUserIdGenerator) (pipeli
 	admitter.SetOutputPlane(true)
 	admitter.SetSealedInputAuthority(authority)
 	admitter.SetCredentialHandoffConfig(runs.CredentialHandoffConfig{
-		Source: p.node, Helper: "/usr/local/bin/jb-review-worker", Socket: "/dev/shm/jb-review/auth.sock",
-		Lifetime: 32 * time.Minute, WorkerImages: []string{Pin},
+		Transport: p.node, Lifetime: 32 * time.Minute, WorkerImages: []string{Pin},
 	})
 	admitter.SetInputUploadConfig(runs.InputUploadConfig{Source: func(context.Context) (runs.InputUploadNode, error) {
 		return runs.InputUploadNode{UID: p.node.uid, Publisher: p.node.client}, nil

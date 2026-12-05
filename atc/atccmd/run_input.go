@@ -68,10 +68,14 @@ func (cmd *RunCommand) configureRunInputUploads(conn db.DbConn, factory db.Pipel
 	if err != nil {
 		return err
 	}
+	transport, err := execCredentialTransport(source)
+	if err != nil {
+		return err
+	}
 	cmd.runAdmitter = runs.NewAdmitter(conn, factory, teams, display, cmd.customRoles)
 	cmd.runAdmitter.SetOutputPlane(cmd.outputPlane())
 	cmd.runAdmitter.SetSealedInputAuthority(cmd.runInputAuthority)
-	cmd.runAdmitter.SetCredentialHandoffConfig(cmd.credentialHandoffConfig(source))
+	cmd.runAdmitter.SetCredentialHandoffConfig(cmd.credentialHandoffConfig(transport))
 	cmd.runAdmitter.SetInputUploadConfig(runs.InputUploadConfig{Source: func(ctx context.Context) (runs.InputUploadNode, error) {
 		client, uid, err := source.ForInputUpload(ctx)
 		return runs.InputUploadNode{UID: uid, Publisher: client}, err
@@ -88,11 +92,17 @@ func (cmd *RunCommand) validateRunCredentialWorkerImages() error {
 	return nil
 }
 
+// execCredentialTransport execs the handoff helper every workload's worker
+// image carries, at the socket every workload's template names (ADR-0007).
+func execCredentialTransport(source *jetbridge.OutputSource) (*jetbridge.ExecCredentialTransport, error) {
+	return jetbridge.NewExecCredentialTransport(source, "/usr/local/bin/jb-review-worker", "/dev/shm/jb-review/auth.sock")
+}
+
 // credentialHandoffConfig delivers only into the operator's pinned worker
 // images. With none pinned, every handoff is refused.
-func (cmd *RunCommand) credentialHandoffConfig(source runs.SessionTransport) runs.CredentialHandoffConfig {
+func (cmd *RunCommand) credentialHandoffConfig(transport runs.CredentialTransport) runs.CredentialHandoffConfig {
 	return runs.CredentialHandoffConfig{
-		Source: source, Helper: "/usr/local/bin/jb-review-worker", Socket: "/dev/shm/jb-review/auth.sock", Lifetime: 32 * time.Minute,
+		Transport: transport, Lifetime: 32 * time.Minute,
 		WorkerImages: append([]string(nil), cmd.RunCredentialWorkerImages...),
 	}
 }

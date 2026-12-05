@@ -5,10 +5,13 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/concourse/concourse/atc/runs"
+	"github.com/concourse/concourse/atc/worker/jetbridge"
+	"k8s.io/client-go/kubernetes/fake"
 )
 
 // Narrow key-file validation. Upload, authorization, expiry and HTTP behavior
@@ -79,8 +82,13 @@ func TestRunCredentialWorkerImagesArePinnedAtStartup(t *testing.T) {
 	if err := config.AdmitWorkerImage("docker:///" + pinned); err != nil {
 		t.Fatalf("pinned image refused: %v", err)
 	}
-	if config.Helper != "/usr/local/bin/jb-review-worker" || config.Socket != "/dev/shm/jb-review/auth.sock" {
-		t.Fatalf("handoff helper wiring changed: %+v", config)
+	transport, err := execCredentialTransport(jetbridge.NewOutputSource(fake.NewSimpleClientset(), jetbridge.NewConfig("ci", ""), nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"/usr/local/bin/jb-review-worker", "auth-handoff", "--socket", "/dev/shm/jb-review/auth.sock", "--run-id", "7"}
+	if got := transport.Command(7); !slices.Equal(got, want) {
+		t.Fatalf("handoff helper wiring changed: %v", got)
 	}
 
 	for _, image := range []string{"registry.example/review-worker:latest", "docker:///" + pinned, ""} {

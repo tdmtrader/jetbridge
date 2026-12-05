@@ -314,12 +314,26 @@ func (p *Platform) Delivered(runID int) ([]byte, int) {
 }
 
 // RefuseDelivery makes every credential delivery into a producer of team's
-// Runs fail at the node after the stream was sent: a severed exec. The
+// Runs fail at the node after the credential was sent: a severed delivery. The
 // delivery counts as an attempt and delivers nothing.
 func (p *Platform) RefuseDelivery(team string) {
 	p.refusedMu.Lock()
 	defer p.refusedMu.Unlock()
 	p.refusedTeams[team] = true
+}
+
+// WatchDeliveries calls watch inside every credential delivery, until the
+// test ends, with the credential exactly as the transport was handed it: the
+// same slice, so a test can see what becomes of it once the handoff returns.
+func (p *Platform) WatchDeliveries(t testing.TB, watch func(runID int, credential []byte)) {
+	p.node.mu.Lock()
+	p.node.watching = watch
+	p.node.mu.Unlock()
+	t.Cleanup(func() {
+		p.node.mu.Lock()
+		p.node.watching = nil
+		p.node.mu.Unlock()
+	})
 }
 
 func (p *Platform) deliveryRefused(runID int) bool {

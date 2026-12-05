@@ -174,7 +174,11 @@ func finishSubmittedRun(in RunInputAdmission, auth *AuthFixture, change ReviewCh
 	}
 	socket := filepath.Join(change.Workspace.Runtime, "auth.sock")
 	source.SetExecutor(localExecutor{client: runtime.Client})
-	in.Port.SetCredentialHandoffConfig(runs.CredentialHandoffConfig{Source: source, Helper: change.Binaries.Worker, Socket: socket, Lifetime: time.Minute, WorkerImages: []string{brineCredentialWorkerImage}})
+	transport, err := jetbridge.NewExecCredentialTransport(source, change.Binaries.Worker, socket)
+	if err != nil {
+		return err
+	}
+	in.Port.SetCredentialHandoffConfig(runs.CredentialHandoffConfig{Transport: transport, Lifetime: time.Minute, WorkerImages: []string{brineCredentialWorkerImage}})
 
 	candidate, err := driveSubmittedProducer(ctx, runtime, factory, buildID, "submitted-review", rec, func(directory string) error {
 		change.Output = filepath.Join(directory, "report")
