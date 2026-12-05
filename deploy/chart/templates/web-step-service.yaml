@@ -4,13 +4,18 @@
 # the web's main Service may be a LoadBalancer or a NodePort and this port is
 # for step pods inside the cluster only. It carries none of service.labels or
 # service.annotations, which exist to configure that load balancer.
+#
+# Its own component label is web-step, not web: the web's ServiceMonitor
+# selects Services labelled web, and this one has no metrics port to scrape.
+# The pods it selects are the web's.
 apiVersion: v1
 kind: Service
 metadata:
   name: {{ include "concourse.stepChannelServiceName" . }}
   namespace: {{ .Release.Namespace }}
   labels:
-    {{- include "concourse.labels" . | nindent 4 }}
+    {{- include "concourse.commonLabels" . | nindent 4 }}
+    app.kubernetes.io/component: web-step
 spec:
   type: ClusterIP
   selector:

@@ -91,6 +91,12 @@ func TestTheStepChannelHasAClusterIPServiceOfItsOwnUnderJobOnly(t *testing.T) {
 			if len(step.Annotations) != 0 || step.Labels["exposure"] != "" {
 				t.Errorf("the step channel Service carries the main Service's annotations or labels: %v %v", step.Annotations, step.Labels)
 			}
+			// The web's ServiceMonitor selects Services by the web's
+			// component label; the step channel Service has no metrics
+			// port and is not one of them.
+			if got, web := step.Labels["app.kubernetes.io/component"], main.Labels["app.kubernetes.io/component"]; got != "web-step" || web != "web" {
+				t.Errorf("the step channel Service is labelled component %q and the web's %q, want web-step and web", got, web)
+			}
 			if len(step.Spec.Selector) == 0 || len(step.Spec.Selector) != len(main.Spec.Selector) {
 				t.Fatalf("the step channel Service selects %v, the web's selects %v", step.Spec.Selector, main.Spec.Selector)
 			}
