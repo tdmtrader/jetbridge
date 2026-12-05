@@ -743,6 +743,70 @@ var _ = Describe("Engine", func() {
 											Expect(realBuild.Status()).To(Equal(db.BuildStatusErrored))
 											Expect(realBuild.Interruption()).To(BeNil())
 										})
+
+										Context("and the lost execution's pod was not shown dead", func() {
+											BeforeEach(func() {
+												closer.closed.Lost[0].PodKnownDead = false
+											})
+
+											It("is not a build ended by the interruption, and still says a lost run of it may be alive", func() {
+												waitGroup.Wait()
+												Expect(realBuild.Reload()).To(BeTrue())
+												Expect(realBuild.Status()).To(Equal(db.BuildStatusErrored))
+												Expect(realBuild.Interruption()).To(Equal(&atc.BuildInterruption{
+													Reason: "preempted", Pod: "task-abc", Node: "spot-1", CommandStarted: true,
+													LostRunMayBeAlive: true, EndedOtherwise: true,
+												}))
+											})
+										})
+									})
+
+									Context("when a web before this one closed another execution of the build with its pod not shown dead", func() {
+										BeforeEach(func() {
+											closer.closed.Lost = []db.LostRunExecution{
+												{Interruption: atc.BuildInterruption{Reason: "node_lost", Pod: "task-old", Node: "spot-0", CommandStarted: true},
+													PodKnownDead: false, Ledger: "not asked"},
+												closer.closed.Lost[0],
+											}
+										})
+
+										It("finishes the build as one whose lost run may be alive", func() {
+											waitGroup.Wait()
+											Expect(realBuild.Reload()).To(BeTrue())
+											Expect(realBuild.Interruption()).NotTo(BeNil())
+											Expect(realBuild.Interruption().LostRunMayBeAlive).To(BeTrue())
+											Expect(realBuild.Interruption().EndedOtherwise).To(BeFalse())
+										})
+									})
+
+									Context("when a step that was run again said its lost execution may be alive, beside the unresolved one", func() {
+										BeforeEach(func() {
+											replayed := runtime.NewInterruptionError(
+												runtime.Interruption{Reason: runtime.InterruptionNodeLost, Pod: "task-old", Node: "spot-0", CommandStarted: true},
+												fmt.Errorf("its exact execution is recorded lost: %w", runtime.ErrEarlierRunMayBeAlive))
+											fakeStep.RunReturns(false, errors.Join(replayed, unresolved))
+										})
+
+										It("finishes the build as one whose lost run may be alive, though this asking closed only the dead one", func() {
+											waitGroup.Wait()
+											Expect(realBuild.Reload()).To(BeTrue())
+											Expect(realBuild.Interruption()).NotTo(BeNil())
+											Expect(realBuild.Interruption().LostRunMayBeAlive).To(BeTrue())
+										})
+									})
+
+									Context("when every open execution turned out to have an outcome on its node, and none is lost", func() {
+										BeforeEach(func() {
+											closer.closed = db.ClosedLostRunExecutions{Retained: 1}
+										})
+
+										It("does not finish the build over an outcome its step never took: it is left for the tracker to run the plan again", func() {
+											waitGroup.Wait()
+											Expect(closer.asked()).To(HaveLen(1))
+											Expect(pending.finishes()).To(HaveLen(1))
+											Expect(realBuild.Reload()).To(BeTrue())
+											Expect(realBuild.Status()).To(Equal(db.BuildStatusStarted))
+										})
 									})
 
 									Context("when an execution is still open after the web asked", func() {
@@ -783,6 +847,44 @@ var _ = Describe("Engine", func() {
 										Expect(pending.finishes()).To(HaveLen(1))
 										Expect(realBuild.Reload()).To(BeTrue())
 										Expect(realBuild.Status()).To(Equal(db.BuildStatusStarted))
+									})
+								})
+							})
+
+							Context("when a step left a lost run that may be alive and the build ended for another reason", func() {
+								stuck := runtime.NewInterruptionError(
+									runtime.Interruption{Reason: runtime.InterruptionNodeLost, Pod: "task-abc", Node: "spot-1", CommandStarted: true},
+									runtime.ErrEarlierRunMayBeAlive)
+
+								Context("and it errored for a reason of its own beside it", func() {
+									BeforeEach(func() {
+										fakeStep.RunReturns(false, errors.Join(stuck, errors.New("nope")))
+									})
+
+									It("is errored like any other, and says a lost run of it may be alive", func() {
+										waitGroup.Wait()
+										Expect(realBuild.Reload()).To(BeTrue())
+										Expect(realBuild.Status()).To(Equal(db.BuildStatusErrored))
+										Expect(realBuild.Interruption()).To(Equal(&atc.BuildInterruption{
+											Reason: "node_lost", Pod: "task-abc", Node: "spot-1", CommandStarted: true,
+											LostRunMayBeAlive: true, EndedOtherwise: true,
+										}))
+									})
+								})
+
+								Context("and it failed, a step of it having been told of one and given no error", func() {
+									BeforeEach(func() {
+										fakeStep.RunStub = func(ctx context.Context, _ exec.RunState) (bool, error) {
+											exec.NoteLostRunMayBeAlive(ctx)
+											return false, nil
+										}
+									})
+
+									It("is failed, and says a lost run of it may be alive", func() {
+										waitGroup.Wait()
+										Expect(realBuild.Reload()).To(BeTrue())
+										Expect(realBuild.Status()).To(Equal(db.BuildStatusFailed))
+										Expect(realBuild.Interruption()).To(Equal(&atc.BuildInterruption{LostRunMayBeAlive: true, EndedOtherwise: true}))
 									})
 								})
 							})
