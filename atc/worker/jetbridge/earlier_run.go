@@ -50,6 +50,7 @@ import (
 	"github.com/concourse/concourse/atc/db"
 	"github.com/concourse/concourse/atc/runtime"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 )
@@ -123,6 +124,10 @@ func newRunID() string {
 //
 // The caller makes nothing when it is not nil. A pod that is not terminal is
 // preferred to one that is: it is the one that may be running the command.
+//
+// A list that failed is the step's error. One that was cut short by a
+// cancellation is no answer, and the step says so by not answering
+// (answerEarlierRuns): the pod it would have found was asked about by nobody.
 func (c *Container) earlierRunLeft(ctx context.Context, made types.UID) error {
 	if !c.mayHaveRunBefore() || !c.repeatedInPlace() || c.containerSpec.Repeat != nil {
 		return nil
@@ -139,6 +144,12 @@ func (c *Container) earlierRunLeft(ctx context.Context, made types.UID) error {
 			continue
 		}
 		interruption := earlierRunInterruption(pod)
+		if !podTerminal(pod) && pod.DeletionTimestamp == nil {
+			interruption, err = c.deleteUnfollowedPod(ctx, pod)
+			if err != nil {
+				return err
+			}
+		}
 		if interruption == nil {
 			continue
 		}
@@ -156,35 +167,99 @@ func (c *Container) earlierRunLeft(ctx context.Context, made types.UID) error {
 // earlierRunInterruption is the interruption that a pod of an earlier run of
 // a step stands for, when the step comes to it with no repeat:
 //
-//   - a pod that is not terminal may be running the command, whether or not
-//     it is being deleted. Nothing is run in it or beside it;
+//   - a pod that is being deleted and has not ended may be running the
+//     command. Nothing is run in it or beside it;
 //   - a terminal pod that an interruption took, with no exit recorded, is a
 //     lost run. It is known dead, and the run that follows it is a repeat;
 //   - any other terminal pod is a run that ended by itself, and stands for
 //     nothing: nil.
 //
+// A pod that is running with no deletion asked of it is not lost, and is not
+// said to be: it stands for nothing here. Under the step's own name it is
+// followed; under any other it is deleteUnfollowedPod's.
+//
 // A pause pod says nothing of the command exec'd into it, so its command is
 // counted as started.
 func earlierRunInterruption(pod *corev1.Pod) runtime.InterruptionError {
-	started := pod.Labels[runtimeLabelKey] != StepRuntimeJob || commandMayHaveStarted(pod)
+	started := earlierRunCommandStarted(pod)
 	if podTerminal(pod) {
 		if _, recorded := pod.Annotations[exitStatusAnnotationKey]; recorded {
 			return nil
 		}
 		return interruptionErrorForPod(pod, false, started, nil)
 	}
-	state := "is still there"
-	if pod.DeletionTimestamp != nil {
-		state = "is still being deleted"
+	if pod.DeletionTimestamp == nil {
+		return nil
 	}
 	return interruptionErrorForPod(pod, true, started,
-		fmt.Errorf("pod %s of an earlier run of the step %s (%s), so nothing is run in it or beside it", pod.Name, state, pod.Status.Phase))
+		fmt.Errorf("pod %s of an earlier run of the step is still being deleted (%s), so nothing is run in it or beside it", pod.Name, pod.Status.Phase))
+}
+
+func earlierRunCommandStarted(pod *corev1.Pod) bool {
+	return pod.Labels[runtimeLabelKey] != StepRuntimeJob || commandMayHaveStarted(pod)
+}
+
+// deleteUnfollowedPod deletes a pod of an earlier run of the step that is
+// running, with no deletion asked of it, and that the step about to be made
+// cannot follow, and returns the interruption that deletion is.
+//
+// The step follows an earlier run by its own Job or pause pod name. A live
+// pod it meets only by the step's handle is under neither: a Job's pod met
+// by the exec step runtime or a pause pod met by the job step runtime (the
+// step runtime was changed under a build), or a Job's pod whose Job is gone
+// and that the garbage collector has not come to yet. No Wait of this web
+// can read such a pod's outcome, so it cannot be followed, and nothing is
+// run beside it. It is deleted, without force and by its UID, and only then
+// said to have been deleted. The step's repeat waits until it is known dead,
+// as for any lost run.
+//
+// The interruption names no node. The pod was not lost with its node, and
+// the repeat has no reason to keep off it.
+func (c *Container) deleteUnfollowedPod(ctx context.Context, pod *corev1.Pod) (runtime.InterruptionError, error) {
+	uid := pod.UID
+	err := c.clientset.CoreV1().Pods(pod.Namespace).Delete(ctx, pod.Name, metav1.DeleteOptions{
+		Preconditions: &metav1.Preconditions{UID: &uid},
+	})
+	if apierrors.IsNotFound(err) || apierrors.IsConflict(err) {
+		// The pod that was looked at is gone already.
+		return nil, nil
+	}
+	if err != nil {
+		return nil, wrapIfTransient(fmt.Errorf(
+			"deleting pod %s of an earlier run of the step, which is still running and cannot be followed: %w", pod.Name, err))
+	}
+	return runtime.NewInterruptionError(runtime.Interruption{
+		Reason:         runtime.InterruptionPodDeleted,
+		Pod:            pod.Name,
+		CommandStarted: earlierRunCommandStarted(pod),
+	}, fmt.Errorf("pod %s of an earlier run of the step was still running on node %s and this run of the step cannot follow it; "+
+		"the web deleted it, and nothing is run beside it", pod.Name, pod.Spec.NodeName)), nil
+}
+
+// answerEarlierRuns tells the step's engine (runtime.EarlierRunsAnswered)
+// that the runtime has answered what the step's earlier runs left, given how
+// a Run or an Attach ended: with a process, which is a run made with nothing
+// in its way or an earlier run found and followed, or with the interruption
+// of a pod an earlier run left. Any other error is no answer: the look was
+// cut short, or never came.
+func answerEarlierRuns(ctx context.Context, err error) {
+	if err != nil {
+		if _, interrupted := runtime.InterruptionOf(err); !interrupted {
+			return
+		}
+	}
+	runtime.EarlierRunsAnswered(ctx)
 }
 
 // noteRunFound remembers the repeat number that a Job or pod of this step
 // carries, when the container found it and did not make it. It is the number
 // of the run an interruption of this container then reports (lostRunRepeat).
 func (c *Container) noteRunFound(labels map[string]string) {
+	// A check reuses its container, and what it finds there was made for a
+	// check before it: that one's number says nothing of this one.
+	if c.containerSpec.Type == db.ContainerTypeCheck || c.metadata.Type == db.ContainerTypeCheck {
+		return
+	}
 	number, err := strconv.Atoi(labels[repeatLabelKey])
 	if err != nil || number <= 0 {
 		return
