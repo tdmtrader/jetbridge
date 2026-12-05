@@ -72,7 +72,10 @@ func repeatInterruptedRuns(
 	kind string,
 	announce func(logger lager.Logger, interruption runtime.Interruption, repeat int),
 	run func(context.Context) (bool, error),
-) (bool, error) {
+) (ok bool, err error) {
+	// Whatever way the step ends, a lost run it left possibly alive is the
+	// build's to know (LostRuns).
+	defer func() { err = noteLostRun(ctx, err) }()
 	ctx = runtime.WithoutRepeat(ctx)
 	if interruptionRepeatsOff(ctx) {
 		return run(ctx)
@@ -113,6 +116,13 @@ func repeatInterruptedRuns(
 		// An abort or a timeout that came with the loss is reported as
 		// itself, and nothing is run for a build that is going away.
 		if ctx.Err() != nil {
+			// The run before this one was lost too, and a repeat cancelled
+			// on its way to the runtime -- fetching its config, its image --
+			// never had that run shown dead. Its error says nothing of an
+			// interruption, so the earlier one is what is marked.
+			if _, lostNow := runtime.InterruptionOf(err); !lostNow && lastErr != nil {
+				return ok, lostRunNotAskedAbout(lastErr)
+			}
 			return ok, lostRunNotAskedAbout(err)
 		}
 		if isStepTimeout(err) {
@@ -193,7 +203,7 @@ func WithoutInterruptionRepeats(step Step) Step {
 
 func (step WithoutInterruptionRepeatsStep) Run(ctx context.Context, state RunState) (bool, error) {
 	ok, err := step.Step.Run(ContextWithoutInterruptionRepeats(ctx), state)
-	return ok, lostRunShownDead(ctx, err)
+	return ok, noteLostRun(ctx, lostRunShownDead(ctx, err))
 }
 
 // lostRunShownDead is err, the error of a step that is not run again, once

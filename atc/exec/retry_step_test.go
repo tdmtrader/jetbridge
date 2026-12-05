@@ -3,6 +3,9 @@ package exec_test
 import (
 	"context"
 	"errors"
+	"fmt"
+
+	"github.com/concourse/concourse/atc/runtime"
 
 	. "github.com/concourse/concourse/atc/exec"
 	"github.com/concourse/concourse/vars"
@@ -78,6 +81,22 @@ var _ = Describe("Retry Step", func() {
 
 			It("succeeds", func() {
 				Expect(stepOk).To(BeTrue())
+			})
+		})
+
+		// The next attempt would run the command beside the one that may
+		// still be running.
+		Context("when attempt 1 ends beside a lost run that may still be running its command", func() {
+			BeforeEach(func() {
+				attempt1.RunReturns(false, fmt.Errorf("the step was not run again: %w", runtime.ErrEarlierRunMayBeAlive))
+				attempt2.RunReturns(true, nil)
+			})
+
+			It("makes no further attempt and returns that error", func() {
+				Expect(stepErr).To(MatchError(runtime.ErrEarlierRunMayBeAlive))
+				Expect(stepOk).To(BeFalse())
+				Expect(attempt1.RunCallCount()).To(Equal(1))
+				Expect(attempt2.RunCallCount()).To(Equal(0))
 			})
 		})
 

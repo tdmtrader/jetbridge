@@ -885,6 +885,39 @@ var _ = Describe("Engine", func() {
 									})
 								})
 
+								// The same refusal under a `try`, which swallows the
+								// step's error. The build then ends by another step's
+								// interruption, whose own run was shown dead, and that
+								// error says nothing of the first: the build's record
+								// of its lost runs does.
+								Context("and an earlier step's lost run may still be running, its error swallowed by a try", func() {
+									BeforeEach(func() {
+										runs := 0
+										refused := exec.Try(exec.RepeatInterrupted(&scriptedStep{RunStub: func(context.Context, exec.RunState) (bool, error) {
+											runs++
+											if runs == 1 {
+												return false, interrupted()
+											}
+											return false, fmt.Errorf("%w: %w: pod task-abc of the earlier run has not ended",
+												runtime.ErrRepeatNotStarted, runtime.ErrEarlierRunMayBeAlive)
+										}}, "task", unannouncedRepeats{}))
+										fakeStep.RunStub = func(ctx context.Context, state exec.RunState) (bool, error) {
+											ok, err := refused.Run(ctx, state)
+											Expect(err).NotTo(HaveOccurred())
+											Expect(ok).To(BeTrue())
+											return false, interrupted()
+										}
+									})
+
+									It("errors the build, records the interruption and reruns nothing", func() {
+										waitGroup.Wait()
+										Expect(realBuild.Reload()).To(BeTrue())
+										Expect(realBuild.Status()).To(Equal(db.BuildStatusErrored))
+										Expect(realBuild.Interruption()).NotTo(BeNil())
+										Expect(pendingReruns()).To(BeEmpty())
+									})
+								})
+
 								// An abort that came with the loss: the step ends by
 								// its interruption, not by the cancelled context.
 								Context("and the build was aborted", func() {

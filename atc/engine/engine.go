@@ -106,6 +106,9 @@ type engineBuild struct {
 	// state is the build's run state once it has one, whose interpolated
 	// credentials the build's own error events are redacted of.
 	state exec.RunState
+	// lostRuns is what the build's steps said of the runs interruptions took
+	// from them, once the build runs.
+	lostRuns *exec.LostRuns
 }
 
 func (b *engineBuild) Run(ctx context.Context) {
@@ -175,6 +178,7 @@ func (b *engineBuild) Run(ctx context.Context) {
 	}
 	defer b.clearRunState()
 	b.state = state
+	ctx, b.lostRuns = exec.WithLostRuns(ctx)
 
 	abortSignal, unlisten, err := b.build.AbortSignal()
 	if err != nil {
@@ -354,7 +358,10 @@ func (b *engineBuild) finish(logger lager.Logger, err error, succeeded bool, fro
 					Node:           interruption.Node,
 					CommandStarted: interruption.CommandStarted,
 				},
-				CommandMayBeAlive: exec.InterruptedRunMayBeAlive(err),
+				// The error says so, and so does the build's own record:
+				// a `try`, an attempt gone past or a cancelled sibling can
+				// keep the word out of the error.
+				CommandMayBeAlive: exec.InterruptedRunMayBeAlive(err) || b.lostRuns.MayBeAlive(),
 			}
 		}
 

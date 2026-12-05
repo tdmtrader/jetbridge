@@ -31,6 +31,13 @@ func (step *RetryStep) Run(ctx context.Context, state RunState) (bool, error) {
 			return false, ctx.Err()
 		}
 
+		// An attempt that ended beside a lost run that may still be running
+		// its command is the last: the next attempt would run the command
+		// beside it.
+		if InterruptedRunMayBeAlive(attemptErr) {
+			break
+		}
+
 		if attemptErr != nil {
 			continue
 		}
