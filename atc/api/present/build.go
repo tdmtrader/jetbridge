@@ -54,6 +54,11 @@ func Build(build db.BuildForAPI, job db.Job, access accessor.Access) atc.Build {
 		}
 	}
 
+	// What a build lost with its node was lost with, and whether a rerun
+	// was made for such a build and not by a person.
+	atcBuild.Interruption = build.Interruption()
+	atcBuild.AutomaticRerun = build.InterruptedBuildID() != 0
+
 	if !build.StartTime().IsZero() {
 		atcBuild.StartTime = build.StartTime().Unix()
 	}
