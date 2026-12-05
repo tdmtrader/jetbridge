@@ -96,6 +96,7 @@ type LandingQueueFactory interface {
 	PassGate(context.Context, Tx, LandingGateRow) (bool, error)
 	FailGate(context.Context, Tx, LandingGateRow, string) (bool, error)
 	RetryGate(context.Context, Tx, LandingGateRow, string) (bool, error)
+	ReadmitGate(context.Context, Tx, LandingGateRow, string) (bool, error)
 	HoldGate(context.Context, Tx, LandingIntent, LandingGateRow, string) (bool, error)
 	Resume(context.Context, int) (bool, error)
 	Eject(ctx context.Context, queueID int, entryID, requester, reason string) (LandingEjection, error)
@@ -112,8 +113,11 @@ type LandingGateRow struct {
 	RunID      *int
 	Attempts   int
 	NoVerdicts int
-	Verdict    atc.LandingGateVerdict
-	LastError  string
+	// Interruptions counts the gate's Runs that were interrupted and had
+	// another Run admitted in their place.
+	Interruptions int
+	Verdict       atc.LandingGateVerdict
+	LastError     string
 	// Overdue is whether the current Run was admitted longer than Wait ago,
 	// by the database's clock.
 	Overdue bool
