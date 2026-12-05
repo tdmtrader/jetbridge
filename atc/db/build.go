@@ -815,6 +815,13 @@ func (b *build) finish(ctx context.Context, status BuildStatus, cancellation *ru
 	}
 
 	if lost != nil {
+		// The record says, beside what was lost, the two things that keep
+		// anything from being run in the build's place: a lost run that may
+		// be alive, and a job that turned repeats off. A job's build reads
+		// them here for its own rerun; a Run's build keeps them for its Run
+		// (runInterruption).
+		lost.Interruption.LostRunMayBeAlive = lost.CommandMayBeAlive || lost.EarlierPodMayBeAlive != ""
+		lost.Interruption.RepeatOff = lost.optedOut || lost.unreadable != nil
 		recorded, err := json.Marshal(lost.Interruption)
 		if err != nil {
 			return err
