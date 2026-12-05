@@ -2082,6 +2082,164 @@ var _ = Describe("An exact execution on the job step runtime", func() {
 		})
 	})
 
+	Describe("a pod its node took after the start", func() {
+		// shutDown is the kubelet's graceful node shutdown ending the pod:
+		// Failed, with the shutdown's reason, and main's exit beside the
+		// launcher's record when message is set.
+		shutDownPod := func(exit int32, message string) {
+			GinkgoHelper()
+			pod, err := clientset.CoreV1().Pods("test-ns").Get(ctx, mainPod, metav1.GetOptions{})
+			Expect(err).ToNot(HaveOccurred())
+			pod.Status.Phase, pod.Status.Reason = corev1.PodFailed, "Terminated"
+			pod.Status.ContainerStatuses = []corev1.ContainerStatus{{
+				Name:  mainContainerName,
+				State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: exit, Message: message}},
+			}}
+			_, err = clientset.CoreV1().Pods("test-ns").Update(ctx, pod, metav1.UpdateOptions{})
+			Expect(err).ToNot(HaveOccurred())
+		}
+		shutDown := func(exit int32, message string) {
+			GinkgoHelper()
+			followed(mainPod)
+			shutDownPod(exit, message)
+		}
+		// nodeLost is what every other step reports for such a pod.
+		nodeLost := func(err error) {
+			GinkgoHelper()
+			interruption, interrupted := runtime.InterruptionOf(err)
+			Expect(interrupted).To(BeTrue(), "the step's error is not an interruption: %v", err)
+			Expect(interruption.Reason).To(Equal(runtime.InterruptionNodeLost))
+			Expect(interruption.Pod).To(Equal(mainPod))
+			Expect(interruption.CommandStarted).To(BeTrue())
+		}
+		noExitStatus := func() {
+			GinkgoHelper()
+			pod, err := clientset.CoreV1().Pods("test-ns").Get(ctx, mainPod, metav1.GetOptions{})
+			Expect(err).ToNot(HaveOccurred())
+			Expect(pod.Annotations).ToNot(HaveKey(exitStatusAnnotationKey), "an interrupted step left an exit status to be answered from")
+		}
+
+		DescribeTable("records the stopped command's exit and reports the interruption, never a failure of the command's own",
+			func(mainExit int32, recordedExit int) {
+				done := start()
+				Expect(fetch("tok-main")).To(Equal(http.StatusOK))
+				shutDown(mainExit, stoppedRecord(int(mainExit)))
+				var finished waited
+				Eventually(done, 15*time.Second).Should(Receive(&finished))
+				nodeLost(finished.err)
+				Expect(errors.Is(finished.err, ErrExactOutcomeUnresolved)).To(BeFalse(), "a recorded outcome was reported unresolved: %v", finished.err)
+
+				closed := classify()
+				Expect(closedOutcome(closed)).To(BeTrue(), "the execution was left open: %s", closed.Classification)
+				Expect(closed.Acknowledgement.Outcome.ExitCode).To(Equal(recordedExit))
+				Expect(recorded()[len(recorded())-1].Kind).To(Equal(executioncontrol.AcknowledgementFinish), "the Run did not retain the outcome")
+				noExitStatus()
+				Expect(jobExists()).To(BeTrue())
+			},
+			Entry("the signal ended the command", int32(143), 143),
+			Entry("the command trapped the signal and exited 0", int32(0), 143),
+			Entry("the command trapped the signal and failed by itself", int32(3), 3),
+		)
+
+		It("reports the result of a command that had ended by itself before its pod was taken", func() {
+			done := start()
+			Expect(fetch("tok-main")).To(Equal(http.StatusOK))
+			// A finish that happened is not thrown away for an interruption
+			// nothing can repeat: the launcher forwarded no signal.
+			shutDown(0, launcherRecord(0))
+			var finished waited
+			Eventually(done, 15*time.Second).Should(Receive(&finished))
+			Expect(finished.err).ToNot(HaveOccurred())
+			Expect(finished.result.ExitStatus).To(Equal(0))
+			Expect(classify().Acknowledgement.Outcome.ExitCode).To(Equal(0))
+		})
+
+		It("leaves the outcome unresolved, and still reports the interruption, when the launcher left no record", func() {
+			done := start()
+			Expect(fetch("tok-main")).To(Equal(http.StatusOK))
+			shutDown(137, "")
+			var finished waited
+			Eventually(done, 15*time.Second).Should(Receive(&finished))
+			Expect(finished.err).To(MatchError(ErrExactOutcomeUnresolved))
+			nodeLost(finished.err)
+			Expect(finished.err).ToNot(MatchError(context.DeadlineExceeded))
+			Expect(classify().Classification).To(Equal(executioncontrol.ClassificationExecuting))
+			Expect(jobExists()).To(BeTrue(), "the Job of a started execution with no outcome was deleted")
+		})
+
+		It("leaves the outcome unresolved, and still reports the interruption, when the pod went with its node", func() {
+			done := start()
+			Expect(fetch("tok-main")).To(Equal(http.StatusOK))
+			followed(mainPod)
+			Expect(clientset.CoreV1().Pods("test-ns").Delete(ctx, mainPod, metav1.DeleteOptions{})).To(Succeed())
+			var finished waited
+			Eventually(done, 15*time.Second).Should(Receive(&finished))
+			Expect(finished.err).To(MatchError(ErrExactOutcomeUnresolved))
+			interruption, interrupted := runtime.InterruptionOf(finished.err)
+			Expect(interrupted).To(BeTrue(), "the step's error is not an interruption: %v", finished.err)
+			Expect(interruption.Reason).To(Equal(runtime.InterruptionPodDeleted))
+			Expect(classify().Classification).To(Equal(executioncontrol.ClassificationExecuting))
+			Expect(jobExists()).To(BeTrue())
+		})
+
+		It("is reported the same by a web that resumes the Job while its pod is there, and as the recorded exit once the pod is gone", func() {
+			pinnedNode = &runtime.ExecutionNode{Name: "node-1", UID: executioncontrol.NodeUID(harnessNodeUID)}
+			container = newWeb()
+			done := start()
+			Expect(fetch("tok-main")).To(Equal(http.StatusOK))
+			shutDown(143, stoppedRecord(143))
+			var finished waited
+			Eventually(done, 15*time.Second).Should(Receive(&finished))
+			nodeLost(finished.err)
+
+			var again waited
+			Eventually(restartWeb(), 15*time.Second).Should(Receive(&again))
+			nodeLost(again.err)
+			noExitStatus()
+			Expect(events.count("node-outcome")).To(Equal(1), "the outcome was recorded a second time")
+
+			// The pod is what said the command was stopped with it; the
+			// ledger's outcome is an exit and nothing more.
+			Expect(clientset.CoreV1().Pods("test-ns").Delete(ctx, mainPod, metav1.DeleteOptions{})).To(Succeed())
+			var last waited
+			Eventually(restartWeb(), 15*time.Second).Should(Receive(&last))
+			Expect(last.err).ToNot(HaveOccurred())
+			Expect(last.result.ExitStatus).To(Equal(143))
+		})
+
+		It("reports its own stop, not an interruption, for a step that was aborted as its node went", func() {
+			waitCtx, abort := context.WithCancel(ctx)
+			defer abort()
+			_, done := startWith(waitCtx)
+			Expect(fetch("tok-main")).To(Equal(http.StatusOK))
+			abort()
+			Eventually(func() *int64 {
+				pod, err := clientset.CoreV1().Pods("test-ns").Get(ctx, mainPod, metav1.GetOptions{})
+				Expect(err).ToNot(HaveOccurred())
+				return pod.Spec.ActiveDeadlineSeconds
+			}, 10*time.Second, 20*time.Millisecond).ShouldNot(BeNil())
+			shutDown(143, stoppedRecord(143))
+			var finished waited
+			Eventually(done, 15*time.Second).Should(Receive(&finished))
+			_, interrupted := runtime.InterruptionOf(finished.err)
+			Expect(interrupted).To(BeFalse(), "an aborted step reported an interruption: %v", finished.err)
+			Expect(finished.err).ToNot(HaveOccurred())
+			Expect(finished.result.ExitStatus).To(Equal(143))
+		})
+
+		It("hands a get no answer and reports the interruption", func() {
+			setUp(db.ContainerTypeGet)
+			done := start()
+			Expect(fetch("tok-main")).To(Equal(http.StatusOK))
+			shutDown(0, stoppedRecord(0))
+			var finished waited
+			Eventually(done, 15*time.Second).Should(Receive(&finished))
+			nodeLost(finished.err)
+			Expect(stdout.String()).To(BeEmpty(), "an interrupted get was handed an answer")
+			Expect(classify().Acknowledgement.Outcome.ExitCode).To(Equal(143))
+		})
+	})
+
 	Describe("a pod lost before its start", func() {
 		evict := func(name string) {
 			followed(name)

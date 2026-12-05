@@ -334,7 +334,7 @@ func (p *jobProcess) followExactJob(ctx context.Context) (runtime.ProcessResult,
 	e.admit(ctx, podName)
 
 	if e.reattached {
-		if result, done, err := p.reconcileReattached(ctx); done {
+		if result, done, err := p.reconcileReattached(ctx, pod); done {
 			return result, exactNextDone, err
 		}
 	}
@@ -376,10 +376,15 @@ func (p *jobProcess) followExactJob(ctx context.Context) (runtime.ProcessResult,
 			// answer is missing.
 			return runtime.ProcessResult{}, exactNextDone, recordErr
 		}
+		if _, interrupted := runtime.InterruptionOf(recordErr); interrupted {
+			// Closed, and the step's error is the interruption that stopped
+			// its command (stoppedWithItsPod).
+			return runtime.ProcessResult{}, exactNextDone, recordErr
+		}
 		if recordErr != nil {
 			logger.Error("exact-step-unresolved", recordErr, lager.Data{"pod-error": err.Error()})
-			return runtime.ProcessResult{}, exactNextDone, unresolvedKeeping(recordErr,
-				"following the started step job's pod: %v (%v)", err, recordErr)
+			unresolved := unresolvedKeeping(recordErr, "following the started step job's pod: %v (%v)", err, recordErr)
+			return runtime.ProcessResult{}, exactNextDone, keepingInterruption(unresolved, err)
 		}
 		return result, exactNextDone, nil
 	}
@@ -408,13 +413,20 @@ func (p *jobProcess) completeExact(ctx context.Context, podName string) (runtime
 		}
 		return runtime.ProcessResult{}, p.abandonUnstarted(ctx, err)
 	}
-	exit, nodeName, undelivered, err := p.recordOutcomeFromPod(ctx, podName)
+	recorded, err := p.recordOutcomeFromPod(ctx, podName)
 	if err != nil {
 		return runtime.ProcessResult{}, err
 	}
-	if undelivered && p.processIO.Stderr != nil {
+	exit := recorded.exit
+	if interruption := p.interruptedNotStopped(ctx, recorded.pod); interruption != nil {
+		// Recorded, and reported as what it was: no answer, no outputs and no
+		// exit status are the step's (stoppedWithItsPod).
+		return runtime.ProcessResult{}, interruption
+	}
+	if recorded.undelivered && p.processIO.Stderr != nil {
 		fmt.Fprintf(p.processIO.Stderr, undeliveredStartNote, exit)
 	}
+	nodeName := recorded.pod.Spec.NodeName
 	if err := p.exposeExactAnswer(ctx, nodeName, exit); err != nil {
 		return runtime.ProcessResult{}, err
 	}
@@ -427,28 +439,51 @@ func (p *jobProcess) completeExact(ctx context.Context, podName string) (runtime
 	return runtime.ProcessResult{ExitStatus: exit}, nil
 }
 
+// interruptedNotStopped is the interruption a step reports for a started
+// command that ended with its pod (stoppedWithItsPod), or nil. A step that is
+// itself being stopped -- aborted or timed out -- reports its own stop: the
+// signal the launcher forwarded was this web's.
+func (p *jobProcess) interruptedNotStopped(ctx context.Context, pod *corev1.Pod) error {
+	if p.stopping || ctx.Err() != nil {
+		return nil
+	}
+	if interruption := stoppedWithItsPod(pod); interruption != nil {
+		return interruption
+	}
+	return nil
+}
+
+// recordedPodOutcome is an outcome recorded from the pod that started the
+// command: the exit the node and the Run now hold, whether it closes an
+// undelivered start, and the pod it was read from.
+type recordedPodOutcome struct {
+	exit        int
+	undelivered bool
+	pod         *corev1.Pod
+}
+
 // recordOutcomeFromPod reads the command's exit off the pod that started it
 // and records it at the node through the exec runtime's recordExactOutcome.
-func (p *jobProcess) recordOutcomeFromPod(ctx context.Context, podName string) (int, string, bool, error) {
+func (p *jobProcess) recordOutcomeFromPod(ctx context.Context, podName string) (recordedPodOutcome, error) {
 	e := p.exact
 	pod, err := p.clientset.CoreV1().Pods(p.config.Namespace).Get(ctx, podName, metav1.GetOptions{})
 	if err != nil {
-		return 0, "", false, fmt.Errorf("%w: reading the step job's pod for its exit: %v", ErrExactOutcomeUnresolved, err)
+		return recordedPodOutcome{}, fmt.Errorf("%w: reading the step job's pod for its exit: %v", ErrExactOutcomeUnresolved, err)
 	}
 	if executioncontrol.PodUID(pod.UID) != e.control.exact.podUID {
-		return 0, "", false, fmt.Errorf("%w: pod %s is not the pod the start names", ErrExactOutcomeUnresolved, podName)
+		return recordedPodOutcome{}, fmt.Errorf("%w: pod %s is not the pod the start names", ErrExactOutcomeUnresolved, podName)
 	}
 	exit, undelivered, err := jobPodExit(pod)
 	if errors.Is(err, errMainNotTerminated) {
-		return 0, "", false, fmt.Errorf("%w: pod %s has no terminated status for its command", ErrExactOutcomeUnresolved, podName)
+		return recordedPodOutcome{}, fmt.Errorf("%w: pod %s has no terminated status for its command", ErrExactOutcomeUnresolved, podName)
 	}
 	if err != nil {
-		return 0, "", false, err
+		return recordedPodOutcome{}, err
 	}
 	if err := e.control.finishExactCommand(ctx, executioncontrol.ExitOutcome{ExitCode: exit}, executioncontrol.AcknowledgementFinish); err != nil {
-		return 0, "", false, err
+		return recordedPodOutcome{}, err
 	}
-	return exit, pod.Spec.NodeName, undelivered, nil
+	return recordedPodOutcome{exit: exit, undelivered: undelivered, pod: pod}, nil
 }
 
 // errExactAnswerUnread is an exact resource command whose outcome is
@@ -538,6 +573,31 @@ func unresolvedKeeping(cause error, format string, a ...any) error {
 	return fmt.Errorf("%w: %s", ErrExactOutcomeUnresolved, message)
 }
 
+// keepingInterruption is an unresolved outcome that still says its pod was
+// lost. The pod of a started command that went with its node leaves nothing
+// to read the outcome from, so the outcome is unresolved; and the step's
+// error is an interruption all the same (runtime.InterruptionOf), so the
+// build's error names the pod, the node and what took them. Only the
+// interruption is kept from followed: anything else may carry a deadline that
+// is not the step's (unresolvedKeeping).
+func keepingInterruption(unresolved, followed error) error {
+	var interruption runtime.InterruptionError
+	if !errors.As(followed, &interruption) {
+		return unresolved
+	}
+	return &unresolvedInterruption{unresolved: unresolved, interruption: interruption}
+}
+
+// unresolvedInterruption reads as the unresolved outcome and unwraps to both
+// it and the interruption.
+type unresolvedInterruption struct {
+	unresolved   error
+	interruption runtime.InterruptionError
+}
+
+func (e *unresolvedInterruption) Error() string   { return e.unresolved.Error() }
+func (e *unresolvedInterruption) Unwrap() []error { return []error{e.unresolved, e.interruption} }
+
 // stopExactJob stops a started command whose step was aborted or timed out,
 // and records how it ended. The exec runtime's order: classify, request the
 // stop at the node, interrupt the command, read its exit, record it. The
@@ -578,7 +638,7 @@ func (p *jobProcess) stopExactJob(ctx context.Context, podName string) (runtime.
 		}
 	case closedOutcome(classified):
 		// It ended, and its outcome was recorded, before the stop.
-		result, err := p.reportLedgerOutcome(stopCtx, classified)
+		result, err := p.reportLedgerOutcome(stopCtx, classified, nil)
 		if err != nil {
 			return unresolved(err)
 		}
@@ -598,7 +658,12 @@ func (p *jobProcess) stopExactJob(ctx context.Context, podName string) (runtime.
 // retains it, nothing is run or followed. A resource command's answer is
 // read from the answer directory on the node the execution was admitted on,
 // where the exec runtime reads its journal in the Pod.
-func (p *jobProcess) reportLedgerOutcome(ctx context.Context, classified executioncontrol.ClassifyResult) (runtime.ProcessResult, error) {
+//
+// pod is the execution's pod when it is still there, nil when it is not. A
+// pod that shows its command was stopped with it makes the step's error the
+// interruption, as it was for the web that recorded the outcome
+// (stoppedWithItsPod).
+func (p *jobProcess) reportLedgerOutcome(ctx context.Context, classified executioncontrol.ClassifyResult, pod *corev1.Pod) (runtime.ProcessResult, error) {
 	control := p.exact.control
 	if err := control.retainStartWitness(ctx); err != nil {
 		return runtime.ProcessResult{}, err
@@ -607,6 +672,11 @@ func (p *jobProcess) reportLedgerOutcome(ctx context.Context, classified executi
 		return runtime.ProcessResult{}, unresolvedLedgerError(fmt.Errorf("retaining the node's outcome in the Run: %w", err))
 	}
 	control.exactOutcomeAcknowledged.Store(true)
+	if pod != nil {
+		if interruption := p.interruptedNotStopped(ctx, pod); interruption != nil {
+			return runtime.ProcessResult{}, interruption
+		}
+	}
 	exit := classified.Acknowledgement.Outcome.ExitCode
 	if err := p.exposeExactAnswer(ctx, control.exact.nodeName, exit); err != nil {
 		return runtime.ProcessResult{}, err
@@ -664,7 +734,7 @@ func (p *jobProcess) reportOutcomeWithoutPod(ctx context.Context) (runtime.Proce
 	// The outcome is the step's from here: no launcher is served again.
 	e.closeGate()
 	e.control.exact = &exactExecution{control: control, client: client, podUID: outcome.PodUID, nodeName: pinned.Name}
-	result, err := p.reportLedgerOutcome(ctx, classified)
+	result, err := p.reportLedgerOutcome(ctx, classified, nil)
 	return result, true, err
 }
 
@@ -673,7 +743,7 @@ func (p *jobProcess) reportOutcomeWithoutPod(ctx context.Context) (runtime.Proce
 // over (its outcome reported, or unresolved); otherwise the Job is followed,
 // with the gate open for a never-started command or holding the start for a
 // running one.
-func (p *jobProcess) reconcileReattached(ctx context.Context) (runtime.ProcessResult, bool, error) {
+func (p *jobProcess) reconcileReattached(ctx context.Context, pod *corev1.Pod) (runtime.ProcessResult, bool, error) {
 	e := p.exact
 	if err := e.awaitAdmission(ctx); err != nil {
 		e.closeGate()
@@ -688,7 +758,7 @@ func (p *jobProcess) reconcileReattached(ctx context.Context) (runtime.ProcessRe
 	}
 	// The gate is shut and its lock released: the Run's witness and the
 	// answer are read with nothing held.
-	result, err := p.reportLedgerOutcome(ctx, *closed)
+	result, err := p.reportLedgerOutcome(ctx, *closed, pod)
 	return result, true, err
 }
 
