@@ -4,8 +4,9 @@ package jetbridge
 // the pod under it: a pod deleted or taken with its node can leave the stream
 // open until the transport gives up. So a watch on the pause pod runs beside
 // each exec of the step's command. When the pod is lost under a command that
-// has started, the watch ends the exec and Wait reports the classified
-// interruption.
+// has started, the watch gives the stream a moment to deliver what it still
+// carries and end on its own (execLossDrain), then ends the exec, and Wait
+// reports the classified interruption.
 //
 // It is scoped to one exec. The pause pod's own end -- a finished Run task's
 // (pause_pod_finish.go), a released capture's, the one replacement of a pod
@@ -28,6 +29,14 @@ import (
 // what happened to it. The stream carries the signal's exit out before the
 // kubelet's status reaches the API server. A variable so a test can shorten it.
 var execLossSettle = 3 * time.Second
+
+// execLossDrain is how long an exec whose pod was seen lost is left to end on
+// its own before the watch ends it. A pod that is being deleted closes its
+// exec stream within moments, and until it does the stream is still carrying
+// the command's last output and its exit; only a stream that stays open -- a
+// node that went, a connection nobody will close -- is cut. A variable so a
+// test can shorten it.
+var execLossDrain = 3 * time.Second
 
 // podLossRetryDelay is how long the watch waits before asking again after the
 // API server failed to answer.
@@ -95,6 +104,13 @@ func (p *execProcess) watchPodLoss(ctx context.Context) *podLossWatch {
 				return
 			case <-time.After(50 * time.Millisecond):
 			}
+		}
+		// The stream is left to finish what it is carrying; finish stops
+		// the watch when the exec returns on its own.
+		select {
+		case <-watchCtx.Done():
+			return
+		case <-time.After(execLossDrain):
 		}
 		endExec()
 	}()
