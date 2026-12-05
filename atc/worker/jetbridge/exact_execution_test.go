@@ -1339,6 +1339,21 @@ var _ = Describe("Destructive operations over a capture-held source", func() {
 		Expect(classifier.asked).ToNot(ContainElement("held-handle"))
 	})
 
+	// The exec runtime's pause pod is the only thing that says which node
+	// holds the source. The node a Run bound the execution to answers for a
+	// step Job whose pod is gone, and for nothing on this runtime.
+	It("asks no node once the pause pod is gone, whatever node the execution was bound to", func() {
+		container.containerSpec.ExecutionControl = admittedCapture()
+		Expect(container.refuseIfCaptureHeld(ctx, "recreating the pause pod")).To(Succeed())
+		Expect(classifier.nodes).To(Equal([]string{"node-1"}))
+
+		Expect(clientset.CoreV1().Pods("test-ns").Delete(ctx, "held-pod", metav1.DeleteOptions{})).To(Succeed())
+		classifier.nodes = nil
+		Expect(container.refuseIfCaptureHeld(ctx, "recreating the pause pod")).To(Succeed())
+		Expect(classifier.nodes).To(Equal([]string{""}),
+			"the exec runtime asked the node the execution was bound to, which it did not before the job step runtime ran exact executions")
+	})
+
 	It("fails closed when the ledger cannot be read", func() {
 		classifier.err = fmt.Errorf("the daemon is unreachable")
 		err := container.refuseIfCaptureHeld(ctx, "recreating the pause pod")

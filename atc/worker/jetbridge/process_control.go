@@ -716,12 +716,19 @@ func (c *Container) captureStepDirectoryOf(ctx context.Context) string {
 }
 
 // captureNodeName is the node whose ledger answers for this step's source:
-// the node its pod is on, or, when the pod is gone or was never bound, the
-// node the Run bound the execution to before any pod existed. "" when
-// neither says, which the classifier refuses.
+// the node its pod is on. "" when the pod does not say, which the classifier
+// refuses.
+//
+// Under the job step runtime the step's pod is not the step: the Job is, and
+// its pod may be gone or not yet bound while the Job stands. The node the Run
+// bound the execution to before any pod existed then answers. The exec
+// runtime asks its pause pod and nothing else.
 func (c *Container) captureNodeName(ctx context.Context) string {
 	if pod, err := c.stepPod(ctx); err == nil && pod.Spec.NodeName != "" {
 		return pod.Spec.NodeName
+	}
+	if !c.jobRuntime() {
+		return ""
 	}
 	if bound := boundExecutionNode(c.containerSpec.ExecutionControl); bound != nil {
 		return bound.Name
