@@ -707,7 +707,7 @@ func (p *execProcess) confirmPodSurvivedExec(ctx context.Context, exitCode int) 
 				fmt.Fprintf(p.processIO.Stderr, "\n--- Pod Failure Context ---\nPod %s/%s: pod no longer exists (deleted while the step's command was running)\n",
 					p.config.Namespace, p.podName)
 			}
-			return destroyedDuringExec(runtime.InterruptionPodDeleted,
+			return p.destroyedDuringExec(nil, runtime.InterruptionPodDeleted,
 				fmt.Sprintf("pod %s no longer exists", p.podName), exitCode)
 		}
 		// An API server we could not reach is not evidence that the step
@@ -716,18 +716,27 @@ func (p *execProcess) confirmPodSurvivedExec(ctx context.Context, exitCode int) 
 	}
 
 	// Deletion is already in flight: the kubelet is killing the container the
-	// command was running in, whatever phase the Pod still reports.
+	// command was running in, whatever phase the Pod still reports. What the
+	// Pod shows took it -- a notice, a disruption -- names the deletion.
 	if pod.DeletionTimestamp != nil {
-		return destroyedDuringExec(runtime.InterruptionPodDeleted,
+		reason, _ := interruptionReasonForPod(pod, true)
+		return p.destroyedDuringExec(pod, reason,
 			fmt.Sprintf("pod %s is being deleted", p.podName), exitCode)
 	}
 
 	// A classified lifecycle event -- evicted, preempted, node lost -- names
-	// what happened, so it outranks the generic diagnosis below.
-	if reason, ok := interruptionReasonForPod(pod, false); ok {
+	// what happened, so it outranks the generic diagnosis below. An exit on a
+	// termination signal, or no exit at all, is a command that was killed:
+	// its Pod is read for the sign the kubelet writes before it kills, while
+	// the phase is still Running.
+	reason, ok := interruptionReasonForPod(pod, false)
+	if !ok && (exitCode == 143 || exitCode == 137 || exitCode == execExitStatusUnknown) {
+		reason, ok = interruptionReasonForKilledCommand(pod)
+	}
+	if ok {
 		writePodDiagnostics(pod, p.processIO.Stderr)
 		writeNodeDiagnostics(ctx, p.clientset, pod, p.processIO.Stderr)
-		return destroyedDuringExec(reason,
+		return p.destroyedDuringExec(pod, reason,
 			fmt.Sprintf("pod %s is %s", p.podName, pod.Status.Phase), exitCode)
 	}
 
@@ -752,7 +761,7 @@ func (p *execProcess) confirmPodSurvivedExec(ctx context.Context, exitCode int) 
 	for _, cs := range pod.Status.ContainerStatuses {
 		if cs.Name == mainContainerName && cs.State.Terminated != nil {
 			writePodDiagnostics(pod, p.processIO.Stderr)
-			return destroyedDuringExec(runtime.InterruptionPodDeleted, fmt.Sprintf(
+			return p.destroyedDuringExec(pod, runtime.InterruptionPodDeleted, fmt.Sprintf(
 				"container %q of pod %s terminated: %s (exit code %d)",
 				mainContainerName, p.podName, cs.State.Terminated.Reason,
 				cs.State.Terminated.ExitCode), exitCode)
@@ -762,26 +771,34 @@ func (p *execProcess) confirmPodSurvivedExec(ctx context.Context, exitCode int) 
 	return nil
 }
 
-// destroyedDuringExec names what took the Pod and what the transport made of
-// it, and is deliberately NOT a runtime.InterruptionError.
+// destroyedDuringExec is the interruption of a step whose command was running
+// when its Pod was destroyed: what took the Pod, the Pod and its node, and
+// that the command had started.
 //
-// An interruption is retryable, and a retryable step error leaves the build
-// started for the tracker to resume, which re-runs the whole plan. That is the
-// right answer for a Pod destroyed BEFORE its command ran -- the case
-// waitForRunning classifies, recreatePausePod absorbs, and step-closing.feature
-// claims -- and the wrong one here: the command has already run, and running it
-// again is the second invocation recreatePausePod refuses once the exec
-// transport has carried a byte. The reason is still in the message, because an
-// operator needs to tell an eviction from a deletion, and so is the exit code,
-// because the build log will be showing it.
-func destroyedDuringExec(reason runtime.InterruptionReason, evidence string, exitCode int) error {
+// That last part is why nothing runs the command again on this error. A Pod
+// destroyed BEFORE its command ran is the case waitForRunning classifies,
+// recreatePausePod absorbs, and step-closing.feature claims; here the command
+// has already run, and running it again is the second invocation
+// recreatePausePod refuses once the exec transport has carried a byte. So the
+// interruption says the command started, and IsRetryable is false for it. The
+// reason is in the message as well, because an operator needs to tell an
+// eviction from a deletion, and so is the exit code, because the build log
+// will be showing it.
+//
+// pod is the Pod as last read, nil when it is already gone.
+func (p *execProcess) destroyedDuringExec(pod *corev1.Pod, reason runtime.InterruptionReason, evidence string, exitCode int) error {
 	transport := fmt.Sprintf("the exec transport reported exit code %d", exitCode)
 	if exitCode == execExitStatusUnknown {
 		transport = "the exec transport reported no exit status"
 	}
-	return fmt.Errorf(
-		"the step's command was running when its pod was destroyed (%s): %s; %s",
-		reason, evidence, transport)
+	node := p.runningNodeName
+	if pod != nil && pod.Spec.NodeName != "" {
+		node = pod.Spec.NodeName
+	}
+	return runtime.NewInterruptionError(
+		runtime.Interruption{Reason: reason, Pod: p.podName, Node: node, CommandStarted: true},
+		fmt.Errorf("the step's command was running when its pod was destroyed (%s): %s; %s",
+			reason, evidence, transport))
 }
 
 // execExitStatusUnknown stands in for an exit code when the transport
