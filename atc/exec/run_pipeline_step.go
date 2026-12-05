@@ -144,6 +144,11 @@ func (step *RunPipelineStep) run(ctx context.Context, state RunState, delegate R
 	// and only once the run before it has been observed terminal, so one
 	// child of the call runs at a time. A web that restarted runs the step
 	// from the top and re-attaches to each run in turn, by the same count.
+	//
+	// Under `attempts:` each attempt is a call of its own, counted from zero;
+	// how many runs may be admitted in place of interrupted ones is counted
+	// across the attempts (childReadmissions).
+	shared := childReadmissionsOf(ctx)
 	for readmission := 0; ; readmission++ {
 		admitted, err := step.admitter.AdmitChildRun(ctx, ChildRunRequest{
 			BuildID: step.metadata.BuildID,
@@ -237,13 +242,32 @@ func (step *RunPipelineStep) run(ctx context.Context, state RunState, delegate R
 			return true, nil
 		}
 
-		if lost := child.Interruption; lost != nil && child.Status == atc.RunStatusErrored {
-			why := step.notReadmitted(*lost, readmission)
+		lost := child.Interruption
+		switch {
+		case lost.MayBeAlive():
+			// A lost run of the child may still be running its command,
+			// whatever ended the child. Nothing is admitted in its place,
+			// and the build is told (LostRuns): the step ends failed with no
+			// error to carry the word, and `attempts:` would otherwise make
+			// its next attempt, a call of its own with a child of its own,
+			// beside that command.
+			NoteLostRunMayBeAlive(ctx)
+			if lost.Interrupted() {
+				fmt.Fprintf(stderr, "run #%d %s: it was lost with %s; no run is admitted in its place: %s\n",
+					admitted.Number, child.Status, runLostWith(*lost), lost.NotRepeated)
+			} else {
+				fmt.Fprintf(stderr, "run #%d %s; no run is admitted in its place: %s\n",
+					admitted.Number, child.Status, lost.NotRepeated)
+			}
+		case lost.Interrupted() && child.Status == atc.RunStatusErrored:
+			spent := shared.spent(resolvedPlan.Name, readmission)
+			why := step.notReadmitted(*lost, spent)
 			if why == "" {
+				shared.admitted(resolvedPlan.Name)
 				fmt.Fprintf(stdout, "run #%d was lost with %s; admitting another run in its place (%d of %d)\n",
-					admitted.Number, runLostWith(*lost), readmission+1, atc.InterruptedRunReadmissions)
+					admitted.Number, runLostWith(*lost), spent+1, atc.InterruptedRunReadmissions)
 				logger.Info("readmitting-interrupted-child-run", lager.Data{
-					"run": admitted.RunID, "interruption": lost, "readmission": readmission + 1,
+					"run": admitted.RunID, "interruption": lost, "readmission": spent + 1,
 				})
 				continue
 			}
@@ -252,7 +276,7 @@ func (step *RunPipelineStep) run(ctx context.Context, state RunState, delegate R
 			// for any child that did not succeed: failed.
 			fmt.Fprintf(stderr, "run #%d %s: it was lost with %s; no run is admitted in its place: %s\n",
 				admitted.Number, child.Status, runLostWith(*lost), why)
-		} else {
+		default:
 			// The child ran and did not succeed. That is this step failing, not
 			// erroring: the run's own log says why, and the URL leads to it.
 			fmt.Fprintf(stderr, "run #%d %s\n", admitted.Number, child.Status)
@@ -267,7 +291,8 @@ func (step *RunPipelineStep) run(ctx context.Context, state RunState, delegate R
 }
 
 // notReadmitted says why no run is admitted in place of an interrupted child
-// run, the call's readmission-th in place of one; it is empty when one is.
+// run, when readmission runs were already admitted in place of interrupted
+// ones by the step, in every attempt of it; it is empty when one is.
 //
 // None is admitted beside a lost run that may still be running its command,
 // or when the child's template turned repeats off: the run says either
