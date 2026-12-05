@@ -500,10 +500,11 @@ pod lives, to ask the web for that pod's credential. Integrity: nothing
 proves the web to the worker, so whatever can answer in the web's place on
 that network can hand the worker a credential of its own and tell it ready;
 the worker then opens a provider session under that account and sends the
-Run's inputs there, while the web records no readiness. Serving the step
-envelope URL over https, verified against a CA given to the pod, is the
-follow-up that closes both. Until then, run Runs under `job` only where the
-pod network between step pods and the web is trusted.
+Run's inputs there, while the web records no readiness. The step channel
+over TLS, verified against a trust anchor given to the pod, closes both; it
+is landing in steps ("The step channel over TLS", below) and the chart does
+not send step pods to it yet. Until it does, run Runs under `job` only where
+the pod network between step pods and the web is trusted.
 
 **With several web replicas a handoff can miss.** The credential waits for
 its pod in the memory of the one web replica that took the owner's request.
@@ -687,3 +688,91 @@ pause pods and has no rule for a step the other runtime started: it makes a
 second pod beside a step Job it finds. Drain before rolling the image back,
 and roll the chart back with it or set `exec`: on `job` that image needs the
 two grants this chart's Role no longer has.
+
+## The step channel over TLS (2026-12-05)
+
+For an operator of a deployment on `kubernetes.stepRuntime: job`. A
+deployment on `exec`, the default, has no step channel: nothing here listens,
+renders or is asked of it.
+
+Under `job` a step Job's pod calls the web for itself: its launcher fetches
+the step envelope, and a Run's result producer pulls the Run's credential.
+Those routes are the step channel, and until now they were the web's plain
+HTTP port. They are moving to a TLS listener of the web's own, which a step
+pod verifies against a trust anchor the web derives from the session signing
+key and stamps into each step Job
+([ADR-0019](../../docs/adr/0019-the-step-channel-is-the-webs-own-tls-listener.md)).
+There is nothing to create: no CA, no Secret, no value.
+
+**None of this has run on a cluster.** It is covered by unit tests over real
+TLS connections and by chart render tests.
+
+### It lands in three steps, and each waits for the one before
+
+The chart tracks core and the running image lags it by one pipeline run, so
+a chart that sent step pods to the new listener before the image served it
+would fail every step with an envelope. The move is therefore three changes,
+each safe under the image the one before it left running.
+
+**Step 1: the listener (this chart, and the image built with it).** The web
+on `job` listens on 8444 and logs `step-channel-listening`. The chart adds
+the Service `<fullname>-web-step` (always ClusterIP), the container port,
+and 8444 beside 8080 in the NetworkPolicy rules that let step pods to the
+web. The step envelope URL the chart renders is unchanged, plain HTTP on the
+web's main Service, so step pods behave exactly as before and nothing uses
+the listener yet. Under the image from before this step the new Service
+selects a port nothing listens on, which harms nothing.
+
+Two things can stop a web from this step starting, both by name:
+
+- a listener already on 8444. `web.tls.bindPort` or `metrics.port` set to
+  8444 fails the render under `job`; move it before this chart syncs.
+- `--kubernetes-launcher-image` set to an image older than this step. The
+  launcher init now runs `jb-launcher install` from that image. The chart
+  does not set the flag, and the web then uses its own image.
+
+**Before step 2, check that every web pod serves the listener.** Each web
+pod logs one line when it does:
+
+    kubectl -n <release namespace> logs -l app.kubernetes.io/component=web --tail=-1 \
+      | grep step-channel-listening
+
+Every running web pod must have logged it, and every line must carry the
+same `anchor_sha256`: that is the SHA-256 of the trust anchor, and replicas
+that disagree do not share one session signing key. `host` is the name the
+certificate carries, which at this step is still the main Service's. Then
+check the Service has the web's pods behind it:
+
+    kubectl -n <release namespace> get endpointslices \
+      -l kubernetes.io/service-name=<fullname>-web-step
+
+A web pod that did not log the line runs an image from before step 1. Do not
+take step 2 until none does.
+
+**Step 2: the chart sends step pods to the listener.** Not in this chart
+yet. It will render the step envelope URL as
+`https://<fullname>-web-step.<release namespace>.svc:8444/runtime/v1/step-envelope`,
+after which every step Job the web builds carries the trust anchor and its
+pod verifies the web. The web's plain port keeps serving the step pods that
+were created before.
+
+**Step 3: plain HTTP is refused.** Not in this tree yet. A web on `job` will
+refuse a plain-HTTP step envelope URL at startup, the routes will leave the
+web's plain port, and the NetworkPolicy rules will stop letting step pods
+through to 8080. Before it, no step pod may still hold a plain-HTTP URL.
+
+### The session signing key now matters to steps
+
+Once step pods verify the web (step 2), a step pod holds the trust anchor of
+the session signing key its web had when the pod was created. If the key in
+`secrets.signingKeySecret` changes, the web's certificate is issued under
+another anchor and such a pod refuses it: a step that has not yet fetched
+its envelope fails at once with `the web's certificate was not accepted by
+this pod's step channel trust anchor`, and a Run's producer that has not yet
+pulled its credential fails its handoff naming the certificate. A step
+already running its command is not affected.
+
+So rotate the key only after a drain: pause what admits builds and Runs,
+wait for no step to be running (as under "Drain before the upgrade" above),
+replace the Secret, restart the web, and check that every web pod logs the
+same new `anchor_sha256`. Until step 2 the key's rotation reaches no step.

@@ -1,6 +1,7 @@
 ---
 status: accepted
 date: 2026-12-04
+amended-by: ADR-0019 (the step channel is the web's own TLS listener; closes the plain-HTTP limit under "What this gives up" for a web whose step envelope URL is https)
 ---
 
 # Under the job step runtime a Run's credential is pulled by its producer
@@ -67,6 +68,16 @@ the web a ledger read, a pod read and, for the pull, a wait of up to 30
 seconds.
 
 ## What this gives up
+
+> **Amended 2026-12-05 by
+> [ADR-0019](0019-the-step-channel-is-the-webs-own-tls-listener.md).** The
+> follow-up this section ends on is built: a web whose step envelope URL is
+> https serves these routes on a TLS listener of its own and
+> gives every step pod the trust anchor to verify it against, which closes
+> the reading, the replay and the substitution described below. The chart
+> does not send step pods there yet. Until it does, a chart deployment's
+> step envelope URL is still plain HTTP and the section below is still its
+> state.
 
 **The credential and the step token cross the pod network over plain
 HTTP.** The route is derived from the step envelope URL, which the chart sets
@@ -146,14 +157,17 @@ which the handoff has never done.
   before a byte is offered. The delivery waits for the pod's first poll
   before installing it: a step Job's start gate refuses a pod that already
   has a deadline, and a pod that polls has passed that gate.
-- The pull adds nothing to the web's Role, NetworkPolicy or flags: a step
-  Job's pod already reaches the web and the web already creates TokenReviews
-  and patches pods. It is what lets a web on `job` deliver a credential with
-  no exec.
+- The pull adds nothing to the web's Role: the web already creates
+  TokenReviews and patches pods. It is what lets a web on `job` deliver a
+  credential with no exec. When this was written it added nothing to the
+  NetworkPolicy or the flags either, because it shared the step envelope's
+  route on the web's own port. ADR-0019 has since given the step channel a
+  port, a Service, a NetworkPolicy port and a flag
+  (`--kubernetes-step-channel-bind-port`) of its own.
 - The rendezvous is closed when the web is told to stop, which answers every
   request waiting in it and zeroes what it holds.
-- The web's servers set no timeouts, and the pull's routes sit outside web
-  auth. Each request holds its own connection to one minute, set before it
+- The web's shared servers set no timeouts, and the pull's routes sit
+  outside web auth. Each request holds its own connection to one minute, set before it
   looks for a token, and a connection that cannot be held to it is refused.
   The step envelope route does the same.
 - ADR-0007's helper path and socket are now the exec transport's alone.
