@@ -110,6 +110,15 @@ func TestANoticeOlderThanItsValidityUpgradesNothing(t *testing.T) {
 	})
 }
 
+// A clock that runs ahead, or a hand that wrote a far date, does not make a
+// notice last longer than its validity.
+func TestANoticeDatedInTheFutureIsNotBelieved(t *testing.T) {
+	result, err := deleteStepJobPodOn(t, noticedNode("node-1", time.Now().Add(24*time.Hour)))
+	wantInterruption(t, result, err, runtime.Interruption{
+		Reason: runtime.InterruptionPodDeleted, Pod: "p-j-b1-task-stephand-abcde", Node: "node-1", CommandStarted: true,
+	})
+}
+
 // A node that is merely unreachable or not ready may come back: its pods were
 // not preempted.
 func TestAPodDeletedOnAnUnreachableNodeWasNotPreempted(t *testing.T) {
@@ -122,6 +131,14 @@ func TestAPodDeletedOnAnUnreachableNodeWasNotPreempted(t *testing.T) {
 func TestARepeatIsKeptOffANodeThatIsBeingTerminated(t *testing.T) {
 	ready := func(name string) *corev1.Node {
 		return &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: name}}
+	}
+	unready := func(node *corev1.Node) *corev1.Node {
+		node.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionUnknown}}
+		return node
+	}
+	readyAgain := func(node *corev1.Node) *corev1.Node {
+		node.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}
+		return node
 	}
 	for _, tc := range []struct {
 		name     string
@@ -139,13 +156,28 @@ func TestARepeatIsKeptOffANodeThatIsBeingTerminated(t *testing.T) {
 			name: "so is one that carries the cloud's termination taint, or is unreachable",
 			nodes: []*corev1.Node{ready("node-1"),
 				taintedNode("node-2", "cloud.google.com/impending-node-termination", corev1.TaintEffectNoSchedule),
-				taintedNode("node-3", "node.kubernetes.io/unreachable", corev1.TaintEffectNoExecute), ready("node-4")},
+				unready(taintedNode("node-3", "node.kubernetes.io/unreachable", corev1.TaintEffectNoExecute)), ready("node-4")},
 			lostNode: "node-1", wantOff: []string{"node-1", "node-2", "node-3"},
 		},
 		{
 			name:     "a node being terminated is not another node that can take the repeat: the lost node, back and ready, is let take it",
 			nodes:    []*corev1.Node{ready("node-1"), noticedNode("node-2", time.Now())},
 			lostNode: "node-1", wantOff: []string{"node-2"},
+		},
+		{
+			// The node controller lifts its taint a moment after the node
+			// reports Ready. Such a node took repeats before notices were
+			// read, and still does.
+			name: "a node that is Ready again under a taint not yet lifted can take the repeat",
+			nodes: []*corev1.Node{ready("node-1"),
+				readyAgain(taintedNode("node-2", "node.kubernetes.io/not-ready", corev1.TaintEffectNoExecute))},
+			lostNode: "node-1", wantOff: []string{"node-1"},
+		},
+		{
+			name: "and is the only candidate without the repeat being refused",
+			nodes: []*corev1.Node{noticedNode("node-1", time.Now()),
+				readyAgain(taintedNode("node-2", "node.kubernetes.io/unreachable", corev1.TaintEffectNoExecute))},
+			lostNode: "node-1", wantOff: []string{"node-1"},
 		},
 		{
 			name:     "with only nodes being terminated, the repeat is not started",
