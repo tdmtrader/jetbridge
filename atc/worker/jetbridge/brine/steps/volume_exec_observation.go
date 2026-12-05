@@ -225,6 +225,8 @@ func (t *volumeExecObservation) requireUpload(name, destination string) error {
 		"container": {binding.container},
 		"command":   expectedStreamInCommand(binding.mount, destination),
 		"stdin":     {"true"},
+		// A stream in opens stderr too: what tar said rides on its error.
+		"stderr": {"true"},
 	}
 	if !reflect.DeepEqual(got.query, want) {
 		return fmt.Errorf("upload exec options: got %v, want %v", got.query, want)
