@@ -49,3 +49,43 @@ func (s *scriptedStep) RunCallCount() int {
 	defer s.mu.Unlock()
 	return len(s.runs)
 }
+
+// scriptedStepPods is the runtime's answer about a build's pods: the handles
+// of the pods that are not known dead, or the error the listing failed with.
+type scriptedStepPods struct {
+	live  func() []string
+	fails error
+
+	mu    sync.Mutex
+	asked []int
+}
+
+func (s *scriptedStepPods) NotKnownDead(_ context.Context, buildID int, asked func(handle string) (bool, error)) (string, error) {
+	s.mu.Lock()
+	s.asked = append(s.asked, buildID)
+	s.mu.Unlock()
+
+	if s.fails != nil {
+		return "", s.fails
+	}
+	if s.live == nil {
+		return "", nil
+	}
+	for _, handle := range s.live() {
+		ask, err := asked(handle)
+		if err != nil {
+			return "", err
+		}
+		if ask {
+			return "pod of-" + handle, nil
+		}
+	}
+	return "", nil
+}
+
+// builds is the build each question was about, in order.
+func (s *scriptedStepPods) builds() []int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]int{}, s.asked...)
+}

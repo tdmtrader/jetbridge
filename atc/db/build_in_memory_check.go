@@ -580,6 +580,11 @@ func (b *inMemoryCheckBuild) HasStepContainers() (bool, error) {
 	return false, nil
 }
 
+// StepContainerPlans is empty, as HasStepContainers is false.
+func (b *inMemoryCheckBuild) StepContainerPlans() (map[string]atc.PlanID, error) {
+	return nil, nil
+}
+
 // ResourceCacheUser will use in-memory build's preId as key in order to avoid unnecessary
 // db init. To ensure preId is unique across all ATCs, also use build's create time in
 // the key.

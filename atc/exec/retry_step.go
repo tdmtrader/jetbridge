@@ -2,6 +2,10 @@ package exec
 
 import (
 	"context"
+
+	"code.cloudfoundry.org/lager/v3"
+	"code.cloudfoundry.org/lager/v3/lagerctx"
+	"github.com/concourse/concourse/atc"
 )
 
 // RetryStep is a step that will run the steps in order until one of them
@@ -9,6 +13,15 @@ import (
 type RetryStep struct {
 	Attempts    []Step
 	LastAttempt Step
+
+	// plans is, for each attempt, the plans its steps are of.
+	plans [][]atc.PlanID
+}
+
+// RetryUnder is Retry, told the plans each attempt's steps are of: what the
+// pods of one attempt are told from the rest of the build's by.
+func RetryUnder(plans [][]atc.PlanID, attempts ...Step) Step {
+	return &RetryStep{Attempts: attempts, plans: plans}
 }
 
 func Retry(attempts ...Step) Step {
@@ -23,7 +36,7 @@ func (step *RetryStep) Run(ctx context.Context, state RunState) (bool, error) {
 	var attemptOk bool
 	var attemptErr error
 
-	for _, attempt := range step.Attempts {
+	for i, attempt := range step.Attempts {
 		step.LastAttempt = attempt
 
 		attemptCtx, lostRuns := lostRunsOfAttempt(ctx)
@@ -40,18 +53,27 @@ func (step *RetryStep) Run(ctx context.Context, state RunState) (bool, error) {
 		if InterruptedRunMayBeAlive(attemptErr) || lostRuns.MayBeAlive() {
 			break
 		}
-		// So is an attempt one of whose steps ended before the pod a web
-		// before this one made for it was looked for: the next attempt has a
-		// container of its own, and would run the command beside that pod.
-		if lostRuns.EarlierRunNotAsked() {
+
+		if (attemptErr == nil && attemptOk) || i == len(step.Attempts)-1 {
 			break
 		}
 
-		if attemptErr != nil {
-			continue
+		// The next attempt has containers of its own. In a build that was
+		// run before, a step of the attempt that just ended may have a pod
+		// that this run of the attempt never came to: the attempt was
+		// replayed and ended before it reached the step. The attempt's pods
+		// are asked about, and nothing is run beside one that is not known
+		// dead.
+		var plans []atc.PlanID
+		if i < len(step.plans) {
+			plans = step.plans[i]
 		}
-
-		if attemptOk {
+		why, alive := lostRuns.EarlierPodMayBeAlive(ctx, plans)
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+		if alive {
+			lagerctx.FromContext(ctx).Info("no-further-attempt-beside-an-earlier-pod", lager.Data{"attempt": i + 1, "reason": why})
 			break
 		}
 	}

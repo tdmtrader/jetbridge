@@ -225,6 +225,10 @@ type Build interface {
 	// something ran the plan before: a web before this one, or this one on
 	// an earlier tracking of the build.
 	HasStepContainers() (bool, error)
+	// StepContainerPlans is the plan each container made for a step of the
+	// build was made for, by the container's handle. A step's pod carries
+	// that handle, so it says which part of the plan a pod is of.
+	StepContainerPlans() (map[string]atc.PlanID, error)
 	AbortSignal() (signal *NotifySignal, unlisten func(), err error)
 
 	SpanContext() propagation.TextMapCarrier
@@ -1162,6 +1166,27 @@ func (b *build) HasStepContainers() (bool, error) {
 	var has bool
 	err := b.conn.QueryRow(`SELECT EXISTS(SELECT 1 FROM containers WHERE build_id = $1)`, b.id).Scan(&has)
 	return has, err
+}
+
+// StepContainerPlans reads the plan id of every container row of the build,
+// by handle. A step's container is recorded before its pod is made, so a pod
+// whose handle is not here was read before its row, or is of no step.
+func (b *build) StepContainerPlans() (map[string]atc.PlanID, error) {
+	rows, err := b.conn.Query(`SELECT handle, COALESCE(plan_id, '') FROM containers WHERE build_id = $1`, b.id)
+	if err != nil {
+		return nil, err
+	}
+	defer Close(rows)
+
+	plans := map[string]atc.PlanID{}
+	for rows.Next() {
+		var handle, plan string
+		if err := rows.Scan(&handle, &plan); err != nil {
+			return nil, err
+		}
+		plans[handle] = atc.PlanID(plan)
+	}
+	return plans, rows.Err()
 }
 
 // AbortSignal returns a NotifySignal that fires when the build is marked as

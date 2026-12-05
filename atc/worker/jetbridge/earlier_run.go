@@ -127,9 +127,10 @@ func newRunID() string {
 // The caller makes nothing when it is not nil. A pod that is not terminal is
 // preferred to one that is: it is the one that may be running the command.
 //
-// A list that failed is the step's error. One that was cut short by a
-// cancellation is no answer, and the step says so by not answering
-// (answerEarlierRuns): the pod it would have found was asked about by nobody.
+// A list that failed is the step's error. A step that ends before it comes
+// here -- cancelled, or never reached by a plan run again from the top --
+// looked for no pod: the build's pods are asked about as a whole before
+// anything is run beside them (BuildPods).
 func (c *Container) earlierRunLeft(ctx context.Context, made types.UID) error {
 	if !c.mayHaveRunBefore() || !c.repeatedInPlace() || c.containerSpec.Repeat != nil {
 		return nil
@@ -236,21 +237,6 @@ func (c *Container) deleteUnfollowedPod(ctx context.Context, pod *corev1.Pod) (r
 		CommandStarted: earlierRunCommandStarted(pod),
 	}, fmt.Errorf("pod %s of an earlier run of the step was still running on node %s and this run of the step cannot follow it; "+
 		"the web deleted it, and nothing is run beside it", pod.Name, pod.Spec.NodeName)), nil
-}
-
-// answerEarlierRuns tells the step's engine (runtime.EarlierRunsAnswered)
-// that the runtime has answered what the step's earlier runs left, given how
-// a Run or an Attach ended: with a process, which is a run made with nothing
-// in its way or an earlier run found and followed, or with the interruption
-// of a pod an earlier run left. Any other error is no answer: the look was
-// cut short, or never came.
-func answerEarlierRuns(ctx context.Context, err error) {
-	if err != nil {
-		if _, interrupted := runtime.InterruptionOf(err); !interrupted {
-			return
-		}
-	}
-	runtime.EarlierRunsAnswered(ctx)
 }
 
 // noteRunFound remembers the repeat number that a Job or pod of this step

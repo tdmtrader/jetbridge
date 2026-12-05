@@ -93,7 +93,7 @@ func repeatInterruptedRuns(
 	}()
 	ctx = runtime.WithoutRepeat(ctx)
 	if interruptionRepeatsOff(ctx) {
-		return askedAboutEarlierRuns(ctx, run)
+		return run(ctx)
 	}
 	logger := lagerctx.FromContext(ctx)
 
@@ -131,16 +131,7 @@ func repeatInterruptedRuns(
 		// of there. None of them is asked about again: the repeat's pod now
 		// stands under the step's name.
 		runCtx, disposal := runtime.WithLostRunsDisposal(runCtx)
-		// The first run is the step run from the top, which is how a web
-		// that restarted runs a step a web before it had: the build is told
-		// when it ends before its runtime looked for that web's pod. A
-		// repeat's earlier run is the one this step lost, which the repeat's
-		// setup or the step's end shows dead.
-		thisRun := run
-		if len(lost) == 0 {
-			thisRun = func(ctx context.Context) (bool, error) { return askedAboutEarlierRuns(ctx, run) }
-		}
-		ok, err := thisRun(runCtx)
+		ok, err := run(runCtx)
 		if disposal.Disposed() {
 			unsettled, lastErr = nil, nil
 		}
@@ -266,9 +257,7 @@ func WithoutInterruptionRepeats(step Step) Step {
 }
 
 func (step WithoutInterruptionRepeatsStep) Run(ctx context.Context, state RunState) (bool, error) {
-	ok, err := askedAboutEarlierRuns(ContextWithoutInterruptionRepeats(ctx), func(ctx context.Context) (bool, error) {
-		return step.Step.Run(ctx, state)
-	})
+	ok, err := step.Step.Run(ContextWithoutInterruptionRepeats(ctx), state)
 	return ok, noteLostRun(ctx, lostRunShownDead(ctx, err))
 }
 

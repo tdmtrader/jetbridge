@@ -19,6 +19,7 @@ import (
 	"github.com/concourse/concourse/atc/compression"
 	"github.com/concourse/concourse/atc/db"
 	"github.com/concourse/concourse/atc/db/lock"
+	"github.com/concourse/concourse/atc/engine"
 	"github.com/concourse/concourse/atc/gc"
 	"github.com/concourse/concourse/atc/imageresolver"
 	"github.com/concourse/concourse/atc/runs"
@@ -370,4 +371,19 @@ func (cmd *RunCommand) loadArtifactResolveCapabilityKey() ([]byte, error) {
 	}
 	cmd.artifactResolveCapabilityKey = append([]byte(nil), key...)
 	return append([]byte(nil), key...), nil
+}
+
+// stepPods is what the engine asks about a build's pods before it runs
+// something beside what an earlier run left. Without a step namespace there
+// is nothing to ask, and the engine then runs nothing beside what it could
+// not ask about.
+func (cmd *RunCommand) stepPods() engine.StepPods {
+	if cmd.Kubernetes.Namespace == "" {
+		return nil
+	}
+	rt, err := cmd.jetbridgeConfig()
+	if err != nil {
+		return nil
+	}
+	return jetbridge.NewBuildPods(rt.clientset, rt.config)
 }

@@ -537,6 +537,7 @@ func (cmd *RunCommand) constructEngine(
 		),
 		secretManager,
 		cmd.varSourcePool,
+		cmd.stepPods(),
 	)
 }
 

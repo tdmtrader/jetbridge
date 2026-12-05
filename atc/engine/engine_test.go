@@ -221,7 +221,7 @@ var _ = Describe("Engine", func() {
 				atc.Config{Jobs: atc.JobConfigs{{Name: "some-job"}}},
 				"some-user",
 			)
-			engine = NewEngine(stepperFactory, globalSecrets, varSourcePool)
+			engine = NewEngine(stepperFactory, globalSecrets, varSourcePool, nil)
 		})
 
 		JustBeforeEach(func() {
@@ -245,6 +245,7 @@ var _ = Describe("Engine", func() {
 			prepareRow func()
 
 			engineBuild   builds.Runnable
+			stepPods      *scriptedStepPods
 			release       chan bool
 			trackedStates *sync.Map
 			waitGroup     *sync.WaitGroup
@@ -329,6 +330,7 @@ var _ = Describe("Engine", func() {
 			release = make(chan bool)
 			trackedStates = new(sync.Map)
 			waitGroup = new(sync.WaitGroup)
+			stepPods = new(scriptedStepPods)
 		})
 
 		JustBeforeEach(func() {
@@ -342,6 +344,7 @@ var _ = Describe("Engine", func() {
 				release,
 				trackedStates,
 				waitGroup,
+				stepPods,
 			)
 
 			engineBuild.Run(lagerctx.NewContext(ctx, logger))
@@ -950,71 +953,288 @@ var _ = Describe("Engine", func() {
 									})
 								})
 
-								// A web that restarted runs the build's steps from the
-								// top. One of them is cancelled, by a failed sibling of a
-								// fail-fast in_parallel, before its runtime looked for the
-								// pod the web before had made for it. The in_parallel drops
-								// the cancelled step's error and the build ends by the
-								// sibling's interruption alone.
-								Context("and a sibling of a fail-fast in_parallel was cancelled before its earlier run was asked about", func() {
+								// A web that restarted runs the build's plan from the
+								// top, and the plan does not reach every step it reached
+								// before. A step it does not reach looked for no pod, and
+								// the pod a web before had made for it is still there. So
+								// the build's pods are asked about, whatever the plan did.
+								Context("in a build a web before this one had made containers for", func() {
+									var handles map[atc.PlanID]string
+
 									BeforeEach(func() {
-										loses := &scriptedStep{RunStub: func(ctx context.Context, _ exec.RunState) (bool, error) {
-											runtime.EarlierRunsAnswered(ctx)
-											return false, interrupted()
-										}}
-										neverAsks := &scriptedStep{RunStub: func(ctx context.Context, _ exec.RunState) (bool, error) {
-											<-ctx.Done()
-											return false, ctx.Err()
-										}}
-										plan := exec.InParallel([]exec.Step{
-											exec.WithoutInterruptionRepeats(loses),
-											exec.RepeatInterrupted(neverAsks, "task", unannouncedRepeats{}),
-										}, 2, true)
-										fakeStep.RunStub = func(ctx context.Context, state exec.RunState) (bool, error) {
-											return plan.Run(ctx, state)
-										}
-									})
+										handles = map[atc.PlanID]string{}
+										startRow := prepareRow
+										prepareRow = func() {
+											startRow()
 
-									Context("in a build a web before this one had made a container for", func() {
-										BeforeEach(func() {
-											startRow := prepareRow
-											prepareRow = func() {
-												startRow()
-
-												dbtest.Setup(fixture.Builder.WithWorker(dbtest.BaseWorker("engine-worker")))
-												worker, found, err := fixture.WorkerFactory.GetWorker("engine-worker")
-												Expect(err).NotTo(HaveOccurred())
-												Expect(found).To(BeTrue())
-												_, err = worker.CreateContainer(
-													db.NewBuildStepContainerOwner(realBuild.ID(), "some-task", realBuild.TeamID()),
+											dbtest.Setup(fixture.Builder.WithWorker(dbtest.BaseWorker("engine-worker")))
+											worker, found, err := fixture.WorkerFactory.GetWorker("engine-worker")
+											Expect(err).NotTo(HaveOccurred())
+											Expect(found).To(BeTrue())
+											for _, plan := range []atc.PlanID{"lost-task", "unreached-task", "attempt-1", "attempt-1/image-get", "attempt-2", "sibling"} {
+												container, err := worker.CreateContainer(
+													db.NewBuildStepContainerOwner(realBuild.ID(), plan, realBuild.TeamID()),
 													db.ContainerMetadata{Type: db.ContainerTypeTask},
 												)
 												Expect(err).NotTo(HaveOccurred())
+												handles[plan] = container.Handle()
 											}
+										}
+									})
+
+									refusal := func() string {
+										GinkgoHelper()
+										var said string
+										Expect(fixture.Conn.QueryRow(`
+											SELECT payload::json->>'message' FROM build_events
+											WHERE build_id = $1 AND type = 'error' ORDER BY event_id DESC LIMIT 1
+										`, realBuild.ID()).Scan(&said)).To(Succeed())
+										return said
+									}
+
+									loses := func() exec.Step {
+										return exec.WithoutInterruptionRepeats(&scriptedStep{RunStub: func(context.Context, exec.RunState) (bool, error) {
+											return false, interrupted()
+										}})
+									}
+
+									// The review gate's case: with a limit, the in_parallel
+									// stops scheduling when a step fails, and never runs the
+									// step after it.
+									Context("and a step of a limited fail-fast in_parallel was never scheduled, its pod from before still running", func() {
+										var unreached *scriptedStep
+
+										BeforeEach(func() {
+											unreached = new(scriptedStep)
+											plan := exec.InParallel([]exec.Step{loses(), unreached}, 1, true)
+											fakeStep.RunStub = func(ctx context.Context, state exec.RunState) (bool, error) {
+												return plan.Run(ctx, state)
+											}
+											stepPods.live = func() []string { return []string{handles["unreached-task"]} }
 										})
 
 										It("errors the build, records the interruption, reruns nothing and says why", func() {
+											waitGroup.Wait()
+											Expect(unreached.RunCallCount()).To(BeZero())
+											Expect(realBuild.Reload()).To(BeTrue())
+											Expect(realBuild.Status()).To(Equal(db.BuildStatusErrored))
+											Expect(realBuild.Interruption()).NotTo(BeNil())
+											Expect(pendingReruns()).To(BeEmpty())
+											Expect(refusal()).To(Equal("this build was lost with node spot-1 (preempted); it is not rerun automatically: " +
+												"pod of-" + handles["unreached-task"] + " of the build is not known to have ended, " +
+												"and nothing is run beside a command that may still be running"))
+											Expect(stepPods.builds()).To(Equal([]int{realBuild.ID()}))
+										})
+									})
+
+									Context("and a later step of a sequence was never reached, its pod from before still running", func() {
+										var unreached *scriptedStep
+
+										BeforeEach(func() {
+											unreached = new(scriptedStep)
+											plan := exec.OnSuccess(loses(), unreached)
+											fakeStep.RunStub = func(ctx context.Context, state exec.RunState) (bool, error) {
+												return plan.Run(ctx, state)
+											}
+											stepPods.live = func() []string { return []string{handles["unreached-task"]} }
+										})
+
+										It("reruns nothing", func() {
+											waitGroup.Wait()
+											Expect(unreached.RunCallCount()).To(BeZero())
+											Expect(realBuild.Reload()).To(BeTrue())
+											Expect(realBuild.Status()).To(Equal(db.BuildStatusErrored))
+											Expect(pendingReruns()).To(BeEmpty())
+										})
+									})
+
+									// A step cancelled by a failed sibling looked for no pod
+									// either. What matters is the pod, and it has ended.
+									Context("and every pod of the build is known dead, a cancelled sibling's among them", func() {
+										BeforeEach(func() {
+											cancelled := &scriptedStep{RunStub: func(ctx context.Context, _ exec.RunState) (bool, error) {
+												<-ctx.Done()
+												return false, ctx.Err()
+											}}
+											plan := exec.InParallel([]exec.Step{
+												loses(),
+												exec.RepeatInterrupted(cancelled, "task", unannouncedRepeats{}),
+											}, 2, true)
+											fakeStep.RunStub = func(ctx context.Context, state exec.RunState) (bool, error) {
+												return plan.Run(ctx, state)
+											}
+										})
+
+										It("reruns the build", func() {
+											waitGroup.Wait()
+											Expect(pendingReruns()).To(HaveLen(1))
+											Expect(stepPods.builds()).To(Equal([]int{realBuild.ID()}))
+										})
+									})
+
+									Context("and the build's pods cannot be listed", func() {
+										BeforeEach(func() {
+											fakeStep.RunReturns(false, interrupted())
+											stepPods.fails = errors.New(`pods is forbidden: User "web" cannot list resource "pods"`)
+										})
+
+										It("errors the build, reruns nothing and says why", func() {
 											waitGroup.Wait()
 											Expect(realBuild.Reload()).To(BeTrue())
 											Expect(realBuild.Status()).To(Equal(db.BuildStatusErrored))
 											Expect(realBuild.Interruption()).NotTo(BeNil())
 											Expect(pendingReruns()).To(BeEmpty())
-
-											var said string
-											Expect(fixture.Conn.QueryRow(`
-												SELECT payload::json->>'message' FROM build_events
-												WHERE build_id = $1 AND type = 'error' ORDER BY event_id DESC LIMIT 1
-											`, realBuild.ID()).Scan(&said)).To(Succeed())
-											Expect(said).To(Equal("this build was lost with node spot-1 (preempted); it is not rerun automatically: " +
-												"a step the web had run before it restarted ended before the web looked for a pod that earlier run left, " +
+											Expect(refusal()).To(Equal("this build was lost with node spot-1 (preempted); it is not rerun automatically: " +
+												`the build's pods could not be asked about (pods is forbidden: User "web" cannot list resource "pods"), ` +
 												"and nothing is run beside a command that may still be running"))
 										})
 									})
 
-									Context("in a build nothing ran before", func() {
-										It("reruns the build: the cancelled step has no pod from before", func() {
+									Context("and the build was aborted while its pods could not be listed", func() {
+										BeforeEach(func() {
+											fakeStep.RunStub = func(ctx context.Context, _ exec.RunState) (bool, error) {
+												abortHandle, found, err := fixture.BuildFactory.Build(realBuild.ID())
+												Expect(err).NotTo(HaveOccurred())
+												Expect(found).To(BeTrue())
+												Expect(abortHandle.MarkAsAborted()).To(Succeed())
+												<-ctx.Done()
+												return false, ctx.Err()
+											}
+											stepPods.fails = errors.New("pods is forbidden")
+										})
+
+										It("is aborted, and nothing is asked", func() {
+											waitGroup.Wait()
+											Expect(realBuild.Reload()).To(BeTrue())
+											Expect(realBuild.Status()).To(Equal(db.BuildStatusAborted))
+											Expect(stepPods.builds()).To(BeEmpty())
+										})
+									})
+
+									// `attempts:` runs the next attempt in containers of its
+									// own. A replayed attempt whose step was not reached has
+									// that step's pod from before, and the next attempt
+									// would run the command beside it.
+									Context("and an attempt of `attempts:` failed", func() {
+										var attempt2 *scriptedStep
+
+										BeforeEach(func() {
+											attempt1 := new(scriptedStep)
+											attempt1.RunReturns(false, nil)
+											attempt2 = new(scriptedStep)
+											attempt2.RunReturns(true, nil)
+											plan := exec.RetryUnder([][]atc.PlanID{{"attempt-1"}, {"attempt-2"}}, attempt1, attempt2)
+											fakeStep.RunStub = func(ctx context.Context, state exec.RunState) (bool, error) {
+												return plan.Run(ctx, state)
+											}
+										})
+
+										Context("with a pod of that attempt's step still running", func() {
+											BeforeEach(func() {
+												stepPods.live = func() []string { return []string{handles["attempt-1"]} }
+											})
+
+											It("makes no further attempt, and the build fails", func() {
+												waitGroup.Wait()
+												Expect(attempt2.RunCallCount()).To(BeZero())
+												Expect(realBuild.Reload()).To(BeTrue())
+												Expect(realBuild.Status()).To(Equal(db.BuildStatusFailed))
+											})
+										})
+
+										Context("with a pod of that attempt's image fetch still running", func() {
+											BeforeEach(func() {
+												stepPods.live = func() []string { return []string{handles["attempt-1/image-get"]} }
+											})
+
+											It("makes no further attempt", func() {
+												waitGroup.Wait()
+												Expect(attempt2.RunCallCount()).To(BeZero())
+											})
+										})
+
+										Context("with a running pod of the build that no container row names", func() {
+											BeforeEach(func() {
+												stepPods.live = func() []string { return []string{"a-handle-of-no-row"} }
+											})
+
+											It("makes no further attempt", func() {
+												waitGroup.Wait()
+												Expect(attempt2.RunCallCount()).To(BeZero())
+											})
+										})
+
+										Context("with the build's pods not to be listed", func() {
+											BeforeEach(func() {
+												stepPods.fails = errors.New("pods is forbidden")
+											})
+
+											It("makes no further attempt, and the build fails", func() {
+												waitGroup.Wait()
+												Expect(attempt2.RunCallCount()).To(BeZero())
+												Expect(realBuild.Reload()).To(BeTrue())
+												Expect(realBuild.Status()).To(Equal(db.BuildStatusFailed))
+											})
+										})
+
+										Context("with a sibling step's pod, and a later attempt's, still running", func() {
+											BeforeEach(func() {
+												stepPods.live = func() []string { return []string{handles["sibling"], handles["attempt-2"]} }
+											})
+
+											It("goes on to the next attempt", func() {
+												waitGroup.Wait()
+												Expect(attempt2.RunCallCount()).To(Equal(1))
+												Expect(realBuild.Reload()).To(BeTrue())
+												Expect(realBuild.Status()).To(Equal(db.BuildStatusSucceeded))
+											})
+										})
+
+										Context("with every pod of that attempt known dead", func() {
+											It("goes on to the next attempt", func() {
+												waitGroup.Wait()
+												Expect(attempt2.RunCallCount()).To(Equal(1))
+												Expect(stepPods.builds()).To(Equal([]int{realBuild.ID()}))
+											})
+										})
+									})
+								})
+
+								Context("in a build nothing ran before", func() {
+									BeforeEach(func() {
+										stepPods.fails = errors.New("nothing is to be asked of a build nothing ran before")
+									})
+
+									Context("when a step is lost", func() {
+										BeforeEach(func() {
+											fakeStep.RunReturns(false, interrupted())
+										})
+
+										It("reruns the build and lists no pod", func() {
 											waitGroup.Wait()
 											Expect(pendingReruns()).To(HaveLen(1))
+											Expect(stepPods.builds()).To(BeEmpty())
+										})
+									})
+
+									Context("when an attempt of `attempts:` failed", func() {
+										var attempt2 *scriptedStep
+
+										BeforeEach(func() {
+											attempt1 := new(scriptedStep)
+											attempt1.RunReturns(false, nil)
+											attempt2 = new(scriptedStep)
+											attempt2.RunReturns(true, nil)
+											plan := exec.RetryUnder([][]atc.PlanID{{"attempt-1"}, {"attempt-2"}}, attempt1, attempt2)
+											fakeStep.RunStub = func(ctx context.Context, state exec.RunState) (bool, error) {
+												return plan.Run(ctx, state)
+											}
+										})
+
+										It("goes on to the next attempt and lists no pod", func() {
+											waitGroup.Wait()
+											Expect(attempt2.RunCallCount()).To(Equal(1))
+											Expect(stepPods.builds()).To(BeEmpty())
 										})
 									})
 								})

@@ -3,6 +3,8 @@ package engine
 import (
 	"context"
 	"errors"
+	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -19,13 +21,25 @@ import (
 	"github.com/concourse/concourse/tracing"
 )
 
+// StepPods is what the engine asks of the runtime's pods before something is
+// run beside what an earlier run of a build left: the name of a step pod, or
+// of something that may still make one, that carries the build's id, is not
+// known dead (ADR-0015) and that asked says is one to ask about, by the
+// handle of the container it was made for. "" is none. An error is no
+// answer, and nothing is run on one.
+type StepPods interface {
+	NotKnownDead(ctx context.Context, buildID int, asked func(handle string) (bool, error)) (string, error)
+}
+
 func NewEngine(
 	stepperFactory StepperFactory,
 	secrets creds.Secrets,
 	varSourcePool creds.VarSourcePool,
+	stepPods StepPods,
 ) Engine {
 	return Engine{
 		stepperFactory: stepperFactory,
+		stepPods:       stepPods,
 		release:        make(chan bool),
 		trackedStates:  new(sync.Map),
 		waitGroup:      new(sync.WaitGroup),
@@ -37,6 +51,7 @@ func NewEngine(
 
 type Engine struct {
 	stepperFactory StepperFactory
+	stepPods       StepPods
 	release        chan bool
 	trackedStates  *sync.Map
 	waitGroup      *sync.WaitGroup
@@ -67,6 +82,7 @@ func (engine Engine) NewBuild(build db.Build) builds.Runnable {
 		engine.release,
 		engine.trackedStates,
 		engine.waitGroup,
+		engine.stepPods,
 	)
 }
 
@@ -78,10 +94,12 @@ func NewBuild(
 	release chan bool,
 	trackedStates *sync.Map,
 	waitGroup *sync.WaitGroup,
+	stepPods StepPods,
 ) builds.Runnable {
 	return &engineBuild{
-		build:   build,
-		builder: builder,
+		build:    build,
+		builder:  builder,
+		stepPods: stepPods,
 
 		globalSecrets: globalSecrets,
 		varSourcePool: varSourcePool,
@@ -93,8 +111,9 @@ func NewBuild(
 }
 
 type engineBuild struct {
-	build   db.Build
-	builder StepperFactory
+	build    db.Build
+	builder  StepperFactory
+	stepPods StepPods
 
 	globalSecrets creds.Secrets
 	varSourcePool creds.VarSourcePool
@@ -181,15 +200,16 @@ func (b *engineBuild) Run(ctx context.Context) {
 	ctx, b.lostRuns = exec.WithLostRuns(ctx)
 	// A build that already has a container for a step was run before: by a
 	// web before this one, or by this one on an earlier tracking. A step of
-	// it may have a pod from then, which only that step's runtime finds, so
-	// the build's steps are watched for one that ends before it looked
-	// (exec.LostRuns). A read that failed is taken as a build that was run
-	// before: the cost is a rerun a person has to ask for.
+	// it may have a pod from then, and the plan, run again from the top,
+	// does not reach every step it reached before. So the pods of such a
+	// build are asked about before anything is run beside them
+	// (exec.LostRuns.EarlierPodMayBeAlive). A read that failed is taken as a
+	// build that was run before: the cost is a listing.
 	if runBefore, err := b.build.HasStepContainers(); err != nil || runBefore {
 		if err != nil {
 			logger.Error("failed-to-read-step-containers", err)
 		}
-		b.lostRuns.BuildWasRunBefore()
+		b.lostRuns.BuildWasRunBefore(b.earlierPods)
 	}
 
 	abortSignal, unlisten, err := b.build.AbortSignal()
@@ -279,6 +299,73 @@ func (b *engineBuild) Run(ctx context.Context) {
 		// LogError wrapper on job builds); a panic did not.
 		b.finish(logger.Session("finish").WithData(b.build.LagerData()), runErr, succeeded, !panicked)
 	}
+}
+
+// earlierPods asks the runtime whether a pod of the build is not known dead
+// (exec.EarlierPods), and names one that is not.
+//
+// Every step pod carries its build's id, so the build's pods are asked about
+// whatever the plan did this time: a step the plan did not reach has a pod
+// all the same. Under plans, the pods asked about are those of the containers
+// made for those plans and for the plans made under them -- a step's image
+// fetch, the steps an across makes -- which carry the plan's id before a
+// "/". A container's plan is read from its row, by the handle its pod
+// carries. A pod whose handle has no row is asked about under any plans: its
+// row was read before it was written and is read again, or it is of nothing
+// the build knows, and nothing is run beside it.
+func (b *engineBuild) earlierPods(ctx context.Context, under []atc.PlanID) (string, error) {
+	if b.stepPods == nil {
+		return "", errors.New("the web has no runtime to ask about the build's pods")
+	}
+	var plans map[string]atc.PlanID
+	return b.stepPods.NotKnownDead(ctx, b.build.ID(), func(handle string) (bool, error) {
+		if under == nil {
+			return true, nil
+		}
+		plan, known := plans[handle]
+		if !known {
+			read, err := b.build.StepContainerPlans()
+			if err != nil {
+				return false, fmt.Errorf("reading the plans of the build's containers: %w", err)
+			}
+			plans = read
+			if plan, known = plans[handle]; !known {
+				return true, nil
+			}
+		}
+		for _, id := range under {
+			if plan == id || strings.HasPrefix(string(plan), string(id)+"/") {
+				return true, nil
+			}
+		}
+		return false, nil
+	})
+}
+
+// earlierPodMayBeAlive asks, as the build ends by an interruption, whether a
+// pod of it is not known dead, and says why when one is or when the pods
+// could not be asked about. Nothing is asked of a build nothing ran before.
+//
+// The runtime waits for a pod that is ending. A web that is draining does
+// not wait: the question ends unanswered, and the build is finished without
+// a rerun.
+func (b *engineBuild) earlierPodMayBeAlive(logger lager.Logger) string {
+	ctx, cancel := context.WithCancel(lagerctx.NewContext(context.Background(), logger))
+	defer cancel()
+	go func() {
+		select {
+		case <-b.release:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+
+	why, alive := b.lostRuns.EarlierPodMayBeAlive(ctx, nil)
+	if !alive {
+		return ""
+	}
+	logger.Info("not-rerun-beside-an-earlier-pod", lager.Data{"reason": why})
+	return why
 }
 
 // abortRequested reports whether the build has been marked as aborted. It
@@ -374,9 +461,13 @@ func (b *engineBuild) finish(logger lager.Logger, err error, succeeded bool, fro
 				// a `try`, an attempt gone past or a cancelled sibling can
 				// keep the word out of the error.
 				CommandMayBeAlive: exec.InterruptedRunMayBeAlive(err) || b.lostRuns.MayBeAlive(),
-				// A step that may have a pod from before the web restarted
-				// ended before that pod was looked for.
-				EarlierRunNotAsked: b.lostRuns.EarlierRunNotAsked(),
+			}
+			// A build that was run before is asked about its pods: a step
+			// the plan did not reach this time has the pod a web before
+			// made for it. The rerun is not made beside one that is not
+			// known dead, nor when the pods could not be asked about.
+			if !ended.CommandMayBeAlive {
+				ended.EarlierPodMayBeAlive = b.earlierPodMayBeAlive(logger)
 			}
 		}
 

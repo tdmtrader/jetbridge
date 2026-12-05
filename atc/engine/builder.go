@@ -269,15 +269,29 @@ func (factory *stepperFactory) buildEnsureStep(build db.Build, plan atc.Plan) ex
 
 func (factory *stepperFactory) buildRetryStep(build db.Build, plan atc.Plan) exec.Step {
 	steps := []exec.Step{}
+	// The plans each attempt's steps are of: what the attempt's containers,
+	// and so its pods, are told from the rest of the build's by.
+	plans := [][]atc.PlanID{}
 
 	for index, innerPlan := range *plan.Retry {
 		innerPlan.Attempts = append(plan.Attempts, index+1)
+
+		plans = append(plans, plansUnder(innerPlan))
 
 		step := factory.buildStep(build, innerPlan)
 		steps = append(steps, step)
 	}
 
-	return exec.Retry(steps...)
+	return exec.RetryUnder(plans, steps...)
+}
+
+// plansUnder is the id of plan and of every plan inside it. A plan made
+// while the build runs -- a step's image fetch, the steps an across makes --
+// is not among them: its id is one of these followed by a "/".
+func plansUnder(plan atc.Plan) []atc.PlanID {
+	var ids []atc.PlanID
+	plan.Each(func(p *atc.Plan) { ids = append(ids, p.ID) })
+	return ids
 }
 
 func (factory *stepperFactory) buildGetStep(build db.Build, plan atc.Plan) exec.Step {

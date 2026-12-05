@@ -224,13 +224,8 @@ func newContainer(
 }
 
 func (c *Container) Run(ctx context.Context, spec runtime.ProcessSpec, io runtime.ProcessIO) (_ runtime.Process, retErr error) {
-	// An interruption leaves carrying the way to show the run dead (lostRun),
-	// and a Run that got as far as a process or a pod's interruption has
-	// answered what the step's earlier runs left (earlier_run.go).
-	defer func() {
-		retErr = c.lostRun(retErr)
-		answerEarlierRuns(ctx, retErr)
-	}()
+	// An interruption leaves carrying the way to show the run dead (lostRun).
+	defer func() { retErr = c.lostRun(retErr) }()
 
 	if c.checkStart != nil {
 		if err := c.checkStart(ctx); err != nil {
@@ -484,13 +479,7 @@ func (c *Container) bindVolumesToPod(podName string) {
 
 func (c *Container) Attach(ctx context.Context, processID string, io runtime.ProcessIO) (runtime.Process, error) {
 	process, err := c.attach(ctx, processID, io)
-	err = c.lostRun(err)
-	if process != nil {
-		// A step that is attached to has found its earlier run. An attach
-		// that failed sends the step to Run, which answers.
-		answerEarlierRuns(ctx, err)
-	}
-	return process, err
+	return process, c.lostRun(err)
 }
 
 func (c *Container) attach(ctx context.Context, processID string, io runtime.ProcessIO) (runtime.Process, error) {
