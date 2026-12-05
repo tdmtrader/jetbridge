@@ -447,10 +447,14 @@ func (p *jobProcess) interruptedNotStopped(ctx context.Context, pod *corev1.Pod)
 	if p.stopping || ctx.Err() != nil {
 		return nil
 	}
-	if interruption := stoppedWithItsPod(pod); interruption != nil {
-		return interruption
+	interruption := stoppedWithItsPod(pod)
+	if interruption == nil {
+		return nil
 	}
-	return nil
+	if err := noteInterruptionOnJob(ctx, p.clientset, p.config.Namespace, p.jobName, p.exact.jobUID, interruption.Interruption()); err != nil {
+		lagerctx.FromContext(ctx).Info("interruption-not-noted-on-step-job", lager.Data{"job": p.jobName, "error": err.Error()})
+	}
+	return interruption
 }
 
 // recordedPodOutcome is an outcome recorded from the pod that started the
@@ -662,7 +666,8 @@ func (p *jobProcess) stopExactJob(ctx context.Context, podName string) (runtime.
 // pod is the execution's pod when it is still there, nil when it is not. A
 // pod that shows its command was stopped with it makes the step's error the
 // interruption, as it was for the web that recorded the outcome
-// (stoppedWithItsPod).
+// (stoppedWithItsPod); with the pod gone, the note that web left on the Job
+// does (interruptionAnnotationKey).
 func (p *jobProcess) reportLedgerOutcome(ctx context.Context, classified executioncontrol.ClassifyResult, pod *corev1.Pod) (runtime.ProcessResult, error) {
 	control := p.exact.control
 	if err := control.retainStartWitness(ctx); err != nil {
@@ -675,6 +680,12 @@ func (p *jobProcess) reportLedgerOutcome(ctx context.Context, classified executi
 	if pod != nil {
 		if interruption := p.interruptedNotStopped(ctx, pod); interruption != nil {
 			return runtime.ProcessResult{}, interruption
+		}
+	} else if !p.stopping && ctx.Err() == nil {
+		if job, err := p.container.stepJob(ctx); err == nil && job.UID == p.exact.jobUID {
+			if interruption := recordedInterruption(job, nil); interruption != nil {
+				return runtime.ProcessResult{}, interruption
+			}
 		}
 	}
 	exit := classified.Acknowledgement.Outcome.ExitCode
