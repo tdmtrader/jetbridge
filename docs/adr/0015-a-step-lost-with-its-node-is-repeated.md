@@ -45,7 +45,7 @@ interrupted.
   off every node that took an earlier run, when another node can take it. A
   node can take it when it exists, is Ready and schedulable, carries the
   required step node label if one is configured, and has a ready artifact
-  daemon, and is not being terminated (ADR-0017): a node that carries a
+  daemon, and is not being terminated (ADR-0018): a node that carries a
   preemption notice or a taint of a node Kubernetes has lost is kept off as
   well. When only a lost node can (one node, back and ready) the repeat is
   let back onto it. When no node can, the repeat is not started and the step
@@ -347,4 +347,4 @@ outcome is asked of the ledger, not inferred.
   `run_pipeline`, and no exact execution is run again. Phase 5 uses the
   preemption notice to keep steps and repeats off a node that is going, to
   mirror outputs off it first and to name the loss a preemption; it starts
-  no repeat sooner than the rule above allows (ADR-0017).
+  no repeat sooner than the rule above allows (ADR-0018).
