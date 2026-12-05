@@ -70,27 +70,9 @@ func (s *OutputSource) ExecBoundSession(ctx context.Context, node string, start 
 	if err != nil {
 		return err
 	}
-	seconds := int64((lifetime-1)/time.Second) + 1
-	if pod.Spec.ActiveDeadlineSeconds != nil && *pod.Spec.ActiveDeadlineSeconds < seconds {
-		seconds = *pod.Spec.ActiveDeadlineSeconds
-	}
-	deadline := pod.Status.StartTime.Add(time.Duration(seconds) * time.Second)
-	if !time.Now().Before(deadline) {
-		return fmt.Errorf("%w: session lifetime expired", output.ErrConflict)
-	}
-	if pod.Spec.ActiveDeadlineSeconds == nil || *pod.Spec.ActiveDeadlineSeconds > seconds {
-		patch, err := json.Marshal([]map[string]any{
-			{"op": "test", "path": "/metadata/uid", "value": string(pod.UID)},
-			{"op": "test", "path": "/metadata/resourceVersion", "value": pod.ResourceVersion},
-			{"op": "add", "path": "/spec/activeDeadlineSeconds", "value": seconds},
-		})
-		if err != nil {
-			return err
-		}
-		pod, err = s.client.CoreV1().Pods(pod.Namespace).Patch(ctx, pod.Name, types.JSONPatchType, patch, metav1.PatchOptions{})
-		if err != nil {
-			return err
-		}
+	pod, seconds, deadline, err := s.installSessionDeadline(ctx, pod, lifetime)
+	if err != nil {
+		return err
 	}
 	if err := s.checkBoundSession(ctx, pod.Name, node, start, containerID, seconds, deadline); err != nil {
 		return err
@@ -103,6 +85,38 @@ func (s *OutputSource) ExecBoundSession(ctx context.Context, node string, start 
 	// Exec addresses a name. Refuse a successful response if it crossed a Pod
 	// or node replacement; the caller must then treat readiness as uncertain.
 	return s.checkBoundSession(ctx, pod.Name, node, start, containerID, seconds, deadline)
+}
+
+// installSessionDeadline holds a session's pod to lifetime from the pod's
+// start, as its activeDeadlineSeconds: the kubelet ends the pod then, whatever
+// becomes of this web. A deadline the pod already has that is tighter is
+// kept, never raised. It returns the pod as patched, the seconds the pod is
+// held to and the moment they run out; a lifetime already spent is refused
+// and nothing is patched.
+func (s *OutputSource) installSessionDeadline(ctx context.Context, pod *corev1.Pod, lifetime time.Duration) (*corev1.Pod, int64, time.Time, error) {
+	seconds := int64((lifetime-1)/time.Second) + 1
+	if pod.Spec.ActiveDeadlineSeconds != nil && *pod.Spec.ActiveDeadlineSeconds < seconds {
+		seconds = *pod.Spec.ActiveDeadlineSeconds
+	}
+	deadline := pod.Status.StartTime.Add(time.Duration(seconds) * time.Second)
+	if !time.Now().Before(deadline) {
+		return nil, 0, time.Time{}, fmt.Errorf("%w: session lifetime expired", output.ErrConflict)
+	}
+	if pod.Spec.ActiveDeadlineSeconds == nil || *pod.Spec.ActiveDeadlineSeconds > seconds {
+		patch, err := json.Marshal([]map[string]any{
+			{"op": "test", "path": "/metadata/uid", "value": string(pod.UID)},
+			{"op": "test", "path": "/metadata/resourceVersion", "value": pod.ResourceVersion},
+			{"op": "add", "path": "/spec/activeDeadlineSeconds", "value": seconds},
+		})
+		if err != nil {
+			return nil, 0, time.Time{}, err
+		}
+		pod, err = s.client.CoreV1().Pods(pod.Namespace).Patch(ctx, pod.Name, types.JSONPatchType, patch, metav1.PatchOptions{})
+		if err != nil {
+			return nil, 0, time.Time{}, err
+		}
+	}
+	return pod, seconds, deadline, nil
 }
 
 func (s *OutputSource) checkBoundSession(ctx context.Context, name, node string, start executioncontrol.Acknowledgement, containerID string, seconds int64, deadline time.Time) error {
