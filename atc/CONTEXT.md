@@ -239,6 +239,10 @@ no run may be admitted in its place when one may not. It is never continued
 and its builds are never rerun. A run whose exact execution was lost with
 its node is one: the execution is closed as lost (the runtime glossary's
 **Lost outcome**), which lets its build end by the interruption.
+A run that something else ended too is not one, whatever it lost. If a
+lost run of it may still be running its command it says so all the same, in
+the same record marked `ended_otherwise`, and nothing is admitted in its
+place either: that word belongs to the run whatever ended it.
 _Avoid_: lost run (that is one run of a step, the runtime's), retried run
 
 **Re-admission**:
