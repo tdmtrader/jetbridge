@@ -166,6 +166,10 @@ const outputRecordBudget = 10 * time.Second
 // artifacts into the pod, then exec-s the actual command with ProcessIO
 // piped through.
 func (p *execProcess) Wait(ctx context.Context) (result runtime.ProcessResult, retErr error) {
+	// Last of all: an interruption leaves carrying the way to show the run
+	// dead (Container.lostRun).
+	defer func() { retErr = p.container.lostRun(retErr) }()
+
 	logger := lagerctx.FromContext(ctx).Session("exec-process-wait", lager.Data{
 		"pod":        p.podName,
 		"process-id": p.id,

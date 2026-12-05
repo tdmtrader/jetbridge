@@ -707,7 +707,7 @@ func (c *Container) attachJob(ctx context.Context, processID string) (runtime.Pr
 		if errors.Is(err, errJobPodNotFound) && !c.exactTaskOnJobRuntime() {
 			if lost := c.stepJobLostItsPod(ctx); lost != nil {
 				c.forgetEnvelope()
-				return &interruptedProcess{id: processID, err: lost}, nil
+				return &interruptedProcess{id: processID, err: lost, container: c}, nil
 			}
 		}
 		return nil, fmt.Errorf("attach: %w", err)
@@ -722,7 +722,7 @@ func (c *Container) attachJob(ctx context.Context, processID string) (runtime.Pr
 	if _, annotated := pod.Annotations[exitStatusAnnotationKey]; !annotated && !c.exactTaskOnJobRuntime() {
 		if lost := interruptionErrorForPod(pod, false, commandMayHaveStarted(pod), nil); lost != nil {
 			c.forgetEnvelope()
-			return &interruptedProcess{id: processID, err: lost}, nil
+			return &interruptedProcess{id: processID, err: lost, container: c}, nil
 		}
 	}
 	if statusStr, ok := pod.Annotations[exitStatusAnnotationKey]; ok {

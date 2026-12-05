@@ -53,6 +53,11 @@ func (p *Process) ID() string {
 // appear in the Concourse build log. If the context is cancelled, the Pod
 // is deleted and the context error is returned.
 func (p *Process) Wait(ctx context.Context) (runtime.ProcessResult, error) {
+	result, err := p.wait(ctx)
+	return result, p.container.lostRun(err)
+}
+
+func (p *Process) wait(ctx context.Context) (runtime.ProcessResult, error) {
 	logger := lagerctx.FromContext(ctx).Session("process-wait", lager.Data{
 		"pod":        p.podName,
 		"process-id": p.id,

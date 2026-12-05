@@ -3,6 +3,7 @@ package runtime
 import (
 	"context"
 	"errors"
+	"fmt"
 )
 
 // Repeat says that a step is being run again in place because an interruption
@@ -64,9 +65,41 @@ var ErrNeverRepeated = errors.New("an exact execution is never run again in plac
 // for the repeat still its cause.
 var ErrRepeatNotStarted = errors.New("the step could not be run again")
 
-// ErrEarlierRunMayBeAlive is in the chain of an ErrRepeatNotStarted when the
-// repeat was not started because the earlier run could not be shown to be
-// dead: its pod had not ended, or what it left could not be removed. The
-// node may still be running the command. Nothing is run beside it: not the
-// repeat, and not a rerun of the build either.
+// ErrEarlierRunMayBeAlive is in the chain of the error of a step whose lost
+// run could not be shown to be dead: its pod had not ended, or what it left
+// could not be removed. The node may still be running the command. Nothing
+// is run beside it: not a repeat of the step (the error is then an
+// ErrRepeatNotStarted as well), and not a rerun of the build either.
 var ErrEarlierRunMayBeAlive = errors.New("the earlier run may still be running")
+
+// LostRunConfirmer is implemented by the error a runtime returns for an
+// interruption when it can show the run the interruption took to be dead.
+// An interruption says the pod was being taken, not that its command has
+// ended.
+type LostRunConfirmer interface {
+	// ConfirmLostRunDead disposes of what the lost run left and returns once
+	// its command is known to have ended. It returns an error when that
+	// cannot be known; what may still be running is then left as it is.
+	ConfirmLostRunDead(context.Context) error
+}
+
+// ConfirmLostRunDead has the runtime that returned err, a step's
+// interruption, show the lost run dead. It is what a step that is not run
+// again asks before it ends: a repeat's setup shows the earlier run dead,
+// and with no repeat nothing else would before the build is rerun.
+//
+// It returns nil when the run is known dead, and when err carries no way to
+// ask (a runtime with nothing to confirm). Any other answer is an
+// ErrEarlierRunMayBeAlive. It waits as long as the runtime does, and stops
+// when ctx is done.
+func ConfirmLostRunDead(ctx context.Context, err error) error {
+	var lost LostRunConfirmer
+	if !errors.As(err, &lost) {
+		return nil
+	}
+	alive := lost.ConfirmLostRunDead(ctx)
+	if alive == nil || errors.Is(alive, ErrEarlierRunMayBeAlive) {
+		return alive
+	}
+	return fmt.Errorf("%w: %w", ErrEarlierRunMayBeAlive, alive)
+}
