@@ -888,3 +888,100 @@ var _ = Describe("An interrupted step cancelled by a failed sibling of a fail-fa
 		Expect(InterruptedRunMayBeAlive(err)).To(BeFalse())
 	})
 })
+
+// The runtime shows an earlier run dead when it sets a repeat up, but a
+// repeat can end without reaching the runtime, in any way at all. Whatever
+// way the step ends, each run it lost is asked about, and the build's own
+// record is told of one that may still be alive.
+var _ = Describe("A step that lost a run, however it then ends", func() {
+	var (
+		ctx       context.Context
+		lostRuns  *LostRuns
+		confirmed []string
+		stillRuns error
+	)
+
+	lost := func(node string) error {
+		return &confirmableLoss{
+			error: fmt.Errorf("run task: %w", runtime.NewInterruptionError(runtime.Interruption{
+				Reason: runtime.InterruptionPreempted, Pod: "task-" + node, Node: node, CommandStarted: true,
+			}, errors.New("pod interrupted"))),
+			confirm: func(context.Context) error {
+				confirmed = append(confirmed, node)
+				return stillRuns
+			},
+		}
+	}
+
+	// run runs a step whose runs return results in order.
+	run := func(results ...scriptedResult) (bool, error) {
+		runs := 0
+		inner := new(scriptedStep)
+		inner.RunStub = func(context.Context, RunState) (bool, error) {
+			result := results[runs]
+			runs++
+			return result.ok, result.err
+		}
+		factory := buildStepDelegateFactory(func(RunState) BuildStepDelegate { return unannouncedRepeats{} })
+		return RepeatInterrupted(inner, "task", factory).Run(ctx, NewRunState(noopStepper, vars.StaticVariables{}))
+	}
+
+	BeforeEach(func() {
+		ctx, lostRuns = WithLostRuns(context.Background())
+		confirmed, stillRuns = nil, nil
+	})
+
+	ordinary := errors.New("reading the task's config: input/output error")
+
+	for name, repeat := range map[string]scriptedResult{
+		"with an ordinary error before it reached the runtime": {err: ordinary},
+		"by succeeding, as a get answered from a cache does":   {ok: true},
+		"by failing": {ok: false},
+	} {
+		Context("when its repeat ends "+name, func() {
+			It("asks about the lost run, and ends as the repeat did", func() {
+				ok, err := run(scriptedResult{err: lost("spot-1")}, repeat)
+				Expect(ok).To(Equal(repeat.ok))
+				if repeat.err == nil {
+					Expect(err).NotTo(HaveOccurred())
+				} else {
+					Expect(err).To(Equal(repeat.err))
+				}
+				Expect(confirmed).To(Equal([]string{"spot-1"}))
+				Expect(lostRuns.MayBeAlive()).To(BeFalse())
+			})
+
+			It("tells the build of a lost run that cannot be shown dead, and still ends as the repeat did", func() {
+				stillRuns = errors.New("pod task-spot-1 has not ended and has not left the API")
+				ok, err := run(scriptedResult{err: lost("spot-1")}, repeat)
+				Expect(ok).To(Equal(repeat.ok))
+				if repeat.err == nil {
+					Expect(err).NotTo(HaveOccurred())
+				} else {
+					Expect(err).To(Equal(repeat.err))
+				}
+				Expect(lostRuns.MayBeAlive()).To(BeTrue())
+			})
+		})
+	}
+
+	It("asks about every run it lost, not only the last", func() {
+		_, err := run(scriptedResult{err: lost("spot-1")}, scriptedResult{err: lost("spot-2")}, scriptedResult{err: ordinary})
+		Expect(err).To(Equal(ordinary))
+		Expect(confirmed).To(Equal([]string{"spot-1", "spot-2"}))
+	})
+
+	It("asks nothing of a step that lost no run", func() {
+		_, err := run(scriptedResult{err: ordinary})
+		Expect(err).To(Equal(ordinary))
+		Expect(confirmed).To(BeEmpty())
+		Expect(lostRuns.MayBeAlive()).To(BeFalse())
+	})
+
+	It("does not ask twice about the last run of a step whose repeats are spent", func() {
+		_, err := run(scriptedResult{err: lost("spot-1")}, scriptedResult{err: lost("spot-2")}, scriptedResult{err: lost("spot-3")})
+		Expect(err).To(HaveOccurred())
+		Expect(confirmed).To(Equal([]string{"spot-3", "spot-1", "spot-2"}))
+		Expect(lostRuns.MayBeAlive()).To(BeFalse())
+	})
+})

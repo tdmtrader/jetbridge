@@ -125,6 +125,15 @@ original had, made exactly as a rerun a person asks for.
   be alive: it was never shown dead. `attempts:` makes no further attempt
   after one that ended beside such a run, which would be the command run
   beside it.
+- **Every run a step lost is asked about, however the step ends.** The
+  runtime shows an earlier run dead when it sets a repeat up, but the step
+  cannot see that it did: a repeat can end without reaching the runtime, on
+  an ordinary error (a config file that cannot be read), by a failure of a
+  step it runs inside itself, or by succeeding (a get answered from a
+  cache). So when a step that lost a run ends, in any way, each run it lost
+  that nothing here showed dead is asked about, and one that cannot be shown
+  dead is told to the build's record. The step's own result is not changed.
+  Asking of a run the runtime already disposed of finds nothing.
 - **What the build shows.** The original stays in history as `errored`. Its
   step's error says what was lost, as before. One more `error` event,
   written before the build's status event, says what was done. It is an
