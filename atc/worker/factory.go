@@ -23,8 +23,9 @@ type DefaultFactory struct {
 	// K8sConfig holds the Kubernetes runtime configuration. If nil, K8s
 	// workers cannot be created.
 	K8sConfig *jetbridge.Config
-	// K8sExecutor is the PodExecutor used for exec-mode I/O (resource
-	// get/put/check steps). If nil, exec-mode I/O is disabled.
+	// K8sExecutor is the web's exec transport, which the exec step runtime
+	// runs every step through. Nil on a web on the job step runtime, which
+	// holds none and runs every step as a step Job.
 	K8sExecutor jetbridge.PodExecutor
 
 	// K8sArtifactLocator tracks artifact → node mapping for DaemonSet mode

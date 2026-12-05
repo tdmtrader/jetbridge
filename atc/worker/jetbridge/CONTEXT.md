@@ -169,9 +169,8 @@ execution left open keeps its Run running until it is closed: by the step
 runtime that started it, or by aborting its build, which closes a step Job's
 execution on either runtime and a pause pod's only on a web on `exec`,
 which alone holds an exec transport, within the 24 hours its pause container
-lives. A
-one with no start recorded is closed by aborting its build on either. So
-builds are drained before the switch.
+lives. One with no start recorded is closed by aborting its build on either.
+So builds are drained before the switch.
 _Avoid_: runtime migration, mixed mode
 
 **Step Job**:

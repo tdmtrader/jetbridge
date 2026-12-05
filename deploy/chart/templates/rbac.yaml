@@ -72,10 +72,11 @@ rules:
   - apiGroups: [""]
     resources: ["pods"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
-  # pods/exec stays granted in both step runtimes. Under stepRuntime=job no
-  # step is run through it, a Run-owned exact execution included; what still
-  # execs there is fly intercept, the Run credential handoff, and reads of a
-  # step the exec runtime started before a switch.
+  # pods/exec is still granted in both step runtimes. Under stepRuntime=job
+  # nothing in this release's web uses it, nor pods create above: that web
+  # holds no exec transport and creates no pod. A web image from before it
+  # needs both, so the grants are taken out under job in a change of their
+  # own, deployed after the image.
   - apiGroups: [""]
     resources: ["pods/exec"]
     verbs: ["create"]

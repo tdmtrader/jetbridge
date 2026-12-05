@@ -24,8 +24,9 @@ a Run's steps no longer run on pause pods whatever the flag says. Under the
 when its command ends, so a finished step reserves nothing there by
 construction. This decision is now the `exec` step runtime's alone: a `job`
 web writes no owed mark and signals no pause shell for a step of its own.
-Its reaper's retry still ends a pause pod the `exec` runtime left owed its
-end before a runtime switch.
+Nor does its reaper end a pause pod the `exec` runtime left owed its end
+before a runtime switch: a web on `job` holds no exec transport, so that pod
+reserves its requests until its build ends and the reaper deletes it.
 
 ## Decision
 
@@ -99,7 +100,7 @@ selected capture.
 
 - A process a Run task left running in the background dies when the step
   ends, not when the build does.
-- The reaper holds the web's exec transport.
+- The reaper holds the web's exec transport, which only a web on `exec` has.
 - The sweeper's rule is not limited to Run tasks. Any step pod that is
   terminal while its object is kept -- a `job` step runtime pod after its
   Job finished, a capture-selected pod until its delete completes, an
