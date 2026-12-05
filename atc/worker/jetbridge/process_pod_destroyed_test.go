@@ -146,15 +146,18 @@ func TestExecProcessDoesNotReportExitZeroWhenPodIsDestroyed(t *testing.T) {
 			t.Fatalf("Wait() error = %q, want it to name %q", err, runtime.InterruptionPodDeleted)
 		}
 
-		// The load-bearing half. A runtime.InterruptionError is RETRYABLE, and
-		// a retryable step error leaves the build started for the tracker to
-		// resume -- which re-runs the whole plan, command side effects and
-		// all. A pod destroyed before its command ran may be retried; this one
-		// may not.
+		// The load-bearing half. The error is the typed interruption, and it
+		// says the command had started: a pod destroyed before its command
+		// ran may be replaced and the command run; this one's command has
+		// run, so nothing may claim it is safe to run again.
+		lost, ok := runtime.InterruptionOf(err)
+		if !ok || lost.Reason != runtime.InterruptionPodDeleted || !lost.CommandStarted || lost.Node != "node-1" {
+			t.Fatalf("Wait() error = %T (%v), want a pod_deleted interruption on node-1 whose command had started; got %+v", err, err, lost)
+		}
 		var retryable runtime.RetryableError
 		if errors.As(err, &retryable) && retryable.IsRetryable() {
 			t.Fatalf("Wait() error = %T (%v), want a NON-retryable error: "+
-				"the command had already run, so the build must not be re-run", err, err)
+				"the command had already run", err, err)
 		}
 	})
 
@@ -210,7 +213,7 @@ func TestExecProcessDoesNotReportExitZeroWhenPodIsDestroyed(t *testing.T) {
 		var retryable runtime.RetryableError
 		if errors.As(err, &retryable) && retryable.IsRetryable() {
 			t.Fatalf("Wait() error = %T (%v), want a NON-retryable error: "+
-				"the command had already run, so the build must not be re-run", err, err)
+				"the command had already run", err, err)
 		}
 	})
 

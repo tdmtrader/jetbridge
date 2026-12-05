@@ -154,7 +154,8 @@ func (p *execProcess) waitForRunning(ctx context.Context) error {
 			if errors.Is(err, ErrPodDeleted) && pod != nil {
 				writePodDiagnostics(pod, p.processIO.Stderr)
 				writeNodeDiagnostics(ctx, p.clientset, pod, p.processIO.Stderr)
-				return fmt.Errorf("pod deleted externally before reaching Running: %s", pod.Status.Phase)
+				return podDeletedInterruption(ctx, pod, p.commandMayHaveStarted(),
+					fmt.Errorf("pod deleted externally before reaching Running: %s", pod.Status.Phase))
 			}
 			// Check if this was a timeout vs other error.
 			if timeoutCtx.Err() == context.DeadlineExceeded && ctx.Err() == nil {
