@@ -846,12 +846,13 @@ func TestLiveJobRuntimeExactGet(t *testing.T) {
 	metadata := db.ContainerMetadata{Type: db.ContainerTypeGet, StepName: "job-exact-get"}
 	owner := db.NewFixedHandleContainerOwner(handle)
 	spec := runtime.ContainerSpec{TeamID: 1, Type: db.ContainerTypeGet, ImageSpec: runtime.ImageSpec{ImageURL: "docker:///busybox"}}
-	// The command answers with what it read, the envelope's stdin, and counts
-	// its runs in its own filesystem: a second run would answer "run 2".
+	// The command answers with what it read, the envelope's stdin. That it
+	// ran once is shown below by the Job: the second web's answer comes under
+	// the same Job UID, and a Job runs its command in one pod, once.
 	request := `{"source":{"uri":"https://example.invalid/secret-in-request"},"version":{"ref":"abc"}}`
 	command := runtime.ProcessSpec{Path: "/bin/sh", Args: []string{"-c",
-		`echo fetching >&2; echo x >> /tmp/runs; printf '{"version":{"ref":"abc"},"metadata":[{"name":"request","value":"run %s"}],"request":%s}' "$(wc -l < /tmp/runs | tr -d ' ')" "$(cat)"`}}
-	want := `{"version":{"ref":"abc"},"metadata":[{"name":"request","value":"run 1"}],"request":` + request + `}`
+		`echo fetching >&2; printf '{"version":{"ref":"abc"},"metadata":[],"request":%s}' "$(cat)"`}}
+	want := `{"version":{"ref":"abc"},"metadata":[],"request":` + request + `}`
 
 	container, _, err := f.web(t, first).FindOrCreateContainer(ctx, owner, metadata, spec, nil)
 	if err != nil {
@@ -922,11 +923,14 @@ func TestLiveJobRuntimeExactGet(t *testing.T) {
 		t.Errorf("the second web's exit = %d, want 0 from the ledger", result.ExitStatus)
 	}
 	if again.String() != want {
-		t.Errorf("the second web's answer = %q, want %q: the one run's answer", again.String(), want)
+		t.Errorf("the second web's answer = %q, want %q", again.String(), want)
 	}
 	after, err := f.clientset.BatchV1().Jobs(f.namespace).Get(ctx, jobName, metav1.GetOptions{})
 	if err != nil || after.UID != job.UID {
 		t.Fatalf("the step's Job was replaced rather than resumed: %v", err)
+	}
+	if pods, err := f.clientset.CoreV1().Pods(f.namespace).List(ctx, metav1.ListOptions{LabelSelector: "batch.kubernetes.io/job-name=" + jobName}); err != nil || len(pods.Items) != 1 || pods.Items[0].UID != pod.UID {
+		t.Errorf("the Job's pods after the second web: %d (%v), want the one pod %s that ran the command", len(pods.Items), err, pod.UID)
 	}
 	if retained := second.recorded(); len(retained) == 0 || retained[0] != started {
 		t.Errorf("the second web's Run witnesses = %+v, want the first web's start %+v retained again", retained, started)
