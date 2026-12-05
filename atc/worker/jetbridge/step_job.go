@@ -700,11 +700,26 @@ func (c *Container) runAsJob(ctx context.Context, spec runtime.ProcessSpec, pio 
 func (c *Container) attachJob(ctx context.Context, processID string) (runtime.Process, error) {
 	pod, err := c.findJobPod(ctx)
 	if err != nil {
+		if errors.Is(err, errJobPodNotFound) && !c.exactTaskOnJobRuntime() {
+			if lost := c.stepJobLostItsPod(ctx); lost != nil {
+				c.forgetEnvelope()
+				return &interruptedProcess{id: processID, err: lost}, nil
+			}
+		}
 		return nil, fmt.Errorf("attach: %w", err)
 	}
 	c.mu.Lock()
 	c.jobPodName = pod.Name
 	c.mu.Unlock()
+	// A pod lost with its node says so, and the exit the loss left on it is
+	// not the command's. An attach error here would send the step to Run,
+	// which replaces a finished Job and runs the command again.
+	if _, annotated := pod.Annotations[exitStatusAnnotationKey]; !annotated && !c.exactTaskOnJobRuntime() {
+		if lost := interruptionErrorForPod(pod, false, commandMayHaveStarted(pod), nil); lost != nil {
+			c.forgetEnvelope()
+			return &interruptedProcess{id: processID, err: lost}, nil
+		}
+	}
 	if statusStr, ok := pod.Annotations[exitStatusAnnotationKey]; ok {
 		if status, err := strconv.Atoi(statusStr); err == nil {
 			c.forgetEnvelope()
@@ -723,6 +738,29 @@ func (c *Container) attachJob(ctx context.Context, processID string) (runtime.Pr
 		return &exitedProcess{id: processID, result: runtime.ProcessResult{ExitStatus: exit}}, nil
 	}
 	return nil, fmt.Errorf("attach: step job %q is still running in pod %q", c.podName, pod.Name)
+}
+
+// stepJobLostItsPod is the interruption of a step Job that its pod failure
+// policy failed and whose pod is gone, or nil. The policy's one rule is a
+// pod with the DisruptionTarget condition (buildStepJob), so the Job says the
+// pod was disrupted; which disruption, and on which node, went with the pod.
+// A node that is deleted leaves exactly this: the pod garbage collector marks
+// the pod disrupted and deletes it.
+func (c *Container) stepJobLostItsPod(ctx context.Context) runtime.InterruptionError {
+	job, err := c.stepJob(ctx)
+	if err != nil {
+		return nil
+	}
+	for _, condition := range job.Status.Conditions {
+		if condition.Type == batchv1.JobFailed && condition.Status == corev1.ConditionTrue &&
+			condition.Reason == batchv1.JobReasonPodFailurePolicy {
+			return runtime.NewInterruptionError(
+				// The command is counted as started: nothing is left to say it was not.
+				runtime.Interruption{Reason: runtime.InterruptionEvicted, CommandStarted: true},
+				fmt.Errorf("step job %q was failed by its pod failure policy and its pod is gone", c.podName))
+		}
+	}
+	return nil
 }
 
 // WebImage is the image the web runs: the container of its own pod that

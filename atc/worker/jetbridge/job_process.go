@@ -303,7 +303,8 @@ func (p *jobProcess) followPod(ctx context.Context, podName string) (jobPodOutco
 			if errors.Is(err, ErrPodDeleted) && pod != nil {
 				writePodDiagnostics(pod, p.processIO.Stderr)
 				writeNodeDiagnostics(ctx, p.clientset, pod, p.processIO.Stderr)
-				return jobPodOutcome{}, fmt.Errorf("pod deleted externally: %s", pod.Status.Phase)
+				return jobPodOutcome{}, podDeletedInterruption(ctx, pod, commandMayHaveStarted(pod),
+					fmt.Errorf("pod deleted externally: %s", pod.Status.Phase))
 			}
 			return jobPodOutcome{}, err
 		}
