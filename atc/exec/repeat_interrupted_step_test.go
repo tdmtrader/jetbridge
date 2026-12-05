@@ -83,6 +83,53 @@ var _ = Describe("RepeatInterruptedStep", func() {
 		runOk, runErr = step.Run(ctx, state)
 	})
 
+	// A web that restarted has no count of its own. The runtime says which
+	// run of the step the lost one was, from what that run's Job or pod
+	// carries, and the step counts on from it.
+	Context("when the first run this web sees lost was already the step's repeat", func() {
+		lostAsRepeat := func(node string, number int) error {
+			return numberedLoss{error: lostOn(node, runtime.InterruptionNodeLost, true), number: number}
+		}
+
+		Context("repeat 1", func() {
+			BeforeEach(func() {
+				results = []scriptedResult{
+					{err: lostAsRepeat("spot-2", 1)},
+					{err: lostOn("spot-3", runtime.InterruptionNodeLost, true)},
+				}
+			})
+
+			It("runs the step once more, as repeat 2, and no more", func() {
+				Expect(inner.RunCallCount()).To(Equal(2))
+				Expect(repeats[1].Number).To(Equal(2))
+				Expect(repeats[1].LostNodes).To(Equal([]string{"spot-2"}))
+			})
+
+			It("says repeat 2 of 2 in the build log", func() {
+				Expect(execBuildLog(fixture, build, event.OriginSourceStderr)).To(ContainSubstring("(repeat 2 of 2)"))
+			})
+
+			It("counts the runs it did not see in the error the build shows", func() {
+				Expect(runErr).To(MatchError(ContainSubstring(
+					"the step was run 3 times and lost its pod each time (the last 2 on nodes spot-2, spot-3; " +
+						"the web restarted and does not know the nodes of the runs before them); it is not run again")))
+			})
+		})
+
+		Context("repeat 2, the last", func() {
+			BeforeEach(func() {
+				results = []scriptedResult{{err: lostAsRepeat("spot-3", 2)}}
+			})
+
+			It("is not run again", func() {
+				Expect(inner.RunCallCount()).To(Equal(1))
+				_, interrupted := runtime.InterruptionOf(runErr)
+				Expect(interrupted).To(BeTrue())
+				Expect(runErr).To(MatchError(ContainSubstring("the step was run 3 times and lost its pod each time")))
+			})
+		})
+	})
+
 	Context("when the step's pod is lost once and the second run succeeds", func() {
 		BeforeEach(func() {
 			results = []scriptedResult{
@@ -1106,3 +1153,13 @@ var _ = Describe("A step that loses its pod as its timeout expires", func() {
 		Expect(lostRuns.MayBeAlive()).To(BeFalse())
 	})
 })
+
+// numberedLoss is an interruption whose runtime says which run of the step
+// was lost (runtime.LostRunCounter).
+type numberedLoss struct {
+	error
+	number int
+}
+
+func (e numberedLoss) Unwrap() error      { return e.error }
+func (e numberedLoss) LostRunRepeat() int { return e.number }
