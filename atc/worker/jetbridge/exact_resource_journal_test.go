@@ -648,9 +648,9 @@ var _ = Describe("An exact command whose start was never delivered", func() {
 	// that started the step is gone, and the web that is there runs the job
 	// runtime. Its Run's cancellation is the real one, over a real database.
 	// The node plane dispatches on the start's process identity, and this
-	// start's stop and outcome are both an exec into the pause pod: a web
-	// that holds the exec transport closes it whatever its runtime, and a web
-	// that holds none leaves it open and says which web can close it.
+	// start's stop and outcome are both an exec into the pause pod. A web on
+	// job holds no exec transport: it leaves the execution open and says
+	// which web can close it. The deployment switched back to exec closes it.
 	Describe("of a build aborted after the deployment switched to the job step runtime", func() {
 		var caught *abortedRunBuild
 
@@ -669,29 +669,23 @@ var _ = Describe("An exact command whose start was never delivered", func() {
 			caught.abort()
 			return state, stopped
 		}
-		jobWeb := func() *OutputSource {
-			jobConfig := config
-			jobConfig.StepRuntime = StepRuntimeJob
-			return NewOutputSource(clientset, jobConfig, harness.Signer)
+		// The source of a web on either step runtime, as atccmd wires it: one
+		// on job is given no exec transport.
+		webOn := func(stepRuntime string) *OutputSource {
+			webConfig := config
+			webConfig.StepRuntime = stepRuntime
+			source := NewOutputSource(clientset, webConfig, harness.Signer)
+			if stepRuntime == StepRuntimeExec {
+				source.SetExecutor(&hostPodExecutor{})
+			}
+			return source
 		}
 
-		DescribeTable("is closed by a web that holds the exec transport",
+		DescribeTable("stays open on the job web, which says so once, until a web switched back to exec closes it",
 			func(kind db.ContainerType) {
 				state, stopped := leftStarted(kind)
-				source := jobWeb()
-				source.SetExecutor(&hostPodExecutor{})
-
-				caught.closes(ctx, source)
-				expectClosedAs(state, stopped)
-			},
-			Entry("task", db.ContainerTypeTask),
-			Entry("get", db.ContainerTypeGet),
-		)
-
-		DescribeTable("stays open on a web that holds none, which says so once, until a web that holds one closes it",
-			func(kind db.ContainerType) {
-				state, stopped := leftStarted(kind)
-				source := jobWeb()
+				source := webOn(StepRuntimeJob)
+				Expect(source.HasExecTransport()).To(BeFalse())
 				logs := lagertest.NewTestLogger("output-source")
 				source.SetLogger(logs)
 
@@ -719,8 +713,9 @@ var _ = Describe("An exact command whose start was never delivered", func() {
 				caught.cancel(ctx, source)
 				Expect(logs.LogMessages()).To(HaveLen(2))
 
-				source.SetExecutor(&hostPodExecutor{})
-				caught.closes(ctx, source)
+				back := webOn(StepRuntimeExec)
+				back.SetLogger(logs)
+				caught.closes(ctx, back)
 				expectClosedAs(state, stopped)
 				Expect(logs.LogMessages()).To(HaveLen(2), "a web that holds the transport still said it holds none")
 			},

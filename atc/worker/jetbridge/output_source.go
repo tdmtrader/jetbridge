@@ -33,6 +33,9 @@ type OutputSource struct {
 
 func (s *OutputSource) SetExecutor(executor PodExecutor) { s.executor = executor }
 
+// HasExecTransport reports whether this source can exec into a pod.
+func (s *OutputSource) HasExecTransport() bool { return s.executor != nil }
+
 // RecoverExecutionOutcome reads an existing journaled execution: a supervised
 // task or a Run-owned resource command. Its retained start names the original
 // Pod and journal; absence never permits launch.

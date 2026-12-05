@@ -171,33 +171,33 @@ func TestEveryPathThatRunsACommandOrReplacesAPodIsInventoried(t *testing.T) {
 }
 
 // execSitesUnderJobRuntime says, for every production call of the exec
-// transport, whether a web on the job step runtime can still reach it and
-// through what. A web on the job step runtime needs no exec transport for a
-// step of its own, so this is the list of what else reaches for one there: a
-// site added to the package has to say which kind it is, and with the kinds
-// other than "never" empty the transport need not be constructed under job.
+// transport, what stands between it and a web on the job step runtime. That
+// web holds no exec transport at all (atccmd: newExecTransport), so each of
+// these must be stopped before the transport is reached for, and stopped on
+// purpose: a site added to the package has to say which kind it is.
 //
 // The kinds:
 //
 //	never       no path under job reaches it. For a volume: a production
 //	            worker's volumes are the artifact daemon's, never exec'd
-//	            into. For the rest: it is reached only from an execProcess
-//	            running a step's own command -- a resource command, or an
-//	            exact execution's recovery -- and a job web makes an
-//	            execProcess only for a looked-up container, which is neither
+//	            into, in either runtime. For the rest: it is reached only
+//	            from an execProcess running a step's own command -- a
+//	            resource command, or an exact execution's recovery -- and a
+//	            job web makes no execProcess: every step it starts is a step
+//	            Job (Container.jobRuntime)
 //	intercept   the command of a looked-up container, which is fly
-//	            intercept: every step a job web starts is a step Job
-//	            (Container.jobRuntime), so nothing else gets an execProcess
+//	            intercept. A job web refuses it from its configuration
+//	            before any process is made (Container.InterceptRefusal)
 //	leftover    only for what a web on the exec runtime left behind when the
 //	            deployment switched (runtime_switch.go): a Run's interrupt or
 //	            recovery of a start whose process is a supervisor-v1: or
-//	            resource-v1: journal, or a pause pod still owed its end. With
-//	            no transport the Run's interrupt and recovery leave the
-//	            execution unresolved and say so in the log
-//	            (OutputSource.requireExecTransport), and the rest answer
-//	            that they cannot; none is a nil dereference
-//	credential  the Run credential handoff, which execs a fixed helper into
-//	            the pod a Run's start names, whichever runtime made it
+//	            resource-v1: journal, or a pause pod still owed its end. The
+//	            Run's interrupt and recovery leave the execution unresolved
+//	            and say so in the log (OutputSource.requireExecTransport);
+//	            the reaper ends no owed pause pod (finishOwedPausePods)
+//	credential  the exec handoff of a Run's credential to a pause pod. A job
+//	            web has only the pull, and refuses a pause pod's start by
+//	            name (CredentialTransport.side)
 var execSitesUnderJobRuntime = map[string]string{
 	"exec_process.go:Wait->ExecInPod":                              "intercept",
 	"resource_process.go:cancelResourceCommand->ExecInPod":         "never",

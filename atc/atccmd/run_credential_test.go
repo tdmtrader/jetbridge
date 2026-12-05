@@ -21,6 +21,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8sruntime "k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/rest"
 	k8stesting "k8s.io/client-go/testing"
 )
 
@@ -29,24 +30,27 @@ var (
 	pausePodStart = executioncontrol.Acknowledgement{ProcessIdentity: "supervisor-v1:/tmp/jb-exact"}
 )
 
-// A Run's credential reaches a pause pod by exec under either step runtime,
-// and a step Job's pod by pull only under job: a web on exec serves no pull
-// and refuses a step Job's start by name. A transport that is reached answers
-// ErrIncomplete here, for it is handed no credential (pull) and has no
-// executor (exec).
+// A web delivers a Run's credential by the one transport its step runtime
+// has: by exec to a pause pod under exec, by pull to a step Job's pod under
+// job. The start the other runtime made is refused by name, under either.
 func TestARunCredentialIsPulledOnlyUnderTheJobStepRuntime(t *testing.T) {
-	source := jetbridge.NewOutputSource(fake.NewSimpleClientset(), jetbridge.NewConfig("ci", ""), nil)
+	newSource := func() *jetbridge.OutputSource {
+		return jetbridge.NewOutputSource(fake.NewSimpleClientset(), jetbridge.NewConfig("ci", ""), nil)
+	}
 	deliver := func(transport runs.CredentialTransport, start executioncontrol.Acknowledgement) error {
 		return transport.DeliverCredential(context.Background(), "node-1", start, 7, time.Minute, nil)
 	}
 
 	exec := &RunCommand{}
 	exec.Kubernetes.StepRuntime = jetbridge.StepRuntimeExec
+	source := newSource()
+	source.SetExecutor(jetbridge.NewSPDYExecutor(fake.NewSimpleClientset(), &rest.Config{}))
 	transport, err := exec.credentialTransport(lagertest.NewTestLogger("exec"), source)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := deliver(transport, pausePodStart); !errors.Is(err, output.ErrIncomplete) {
+	// The exec transport is reached, and turns the empty start away itself.
+	if err := deliver(transport, pausePodStart); err == nil || strings.Contains(err.Error(), "this web holds no exec transport") {
 		t.Errorf("exec runtime, a pause pod's start: %v, want the exec transport's answer", err)
 	}
 	if err := deliver(transport, stepJobStart); err == nil || !strings.Contains(err.Error(), "this web serves no Run credential pull") {
@@ -58,13 +62,15 @@ func TestARunCredentialIsPulledOnlyUnderTheJobStepRuntime(t *testing.T) {
 
 	job := &RunCommand{}
 	job.Kubernetes.StepRuntime = jetbridge.StepRuntimeJob
+	source = newSource()
 	transport, err = job.credentialTransport(lagertest.NewTestLogger("job"), source)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// A pause pod started before the switch to job is still delivered to.
-	if err := deliver(transport, pausePodStart); !errors.Is(err, output.ErrIncomplete) {
-		t.Errorf("job runtime, a pause pod's start: %v, want the exec transport's answer", err)
+	// A pause pod started before the switch to job is a web on exec's to
+	// deliver to: this one holds no exec transport.
+	if err := deliver(transport, pausePodStart); err == nil || !strings.Contains(err.Error(), "this web holds no exec transport") {
+		t.Errorf("job runtime, a pause pod's start: %v, want a refusal naming the missing exec transport", err)
 	}
 	if err := deliver(transport, stepJobStart); !errors.Is(err, output.ErrIncomplete) {
 		t.Errorf("job runtime, a step Job's start: %v, want the pull transport's answer", err)

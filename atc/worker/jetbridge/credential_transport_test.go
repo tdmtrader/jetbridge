@@ -51,7 +51,7 @@ func TestACredentialIsDeliveredByTheTransportOfItsStartsRuntime(t *testing.T) {
 		{"a step Job's start, both sides", CredentialTransport{Exec: exec, Pull: pull}, jobStart, true, "", `"transport":"pull"`},
 		{"a pause pod's start, both sides", CredentialTransport{Exec: exec, Pull: pull}, pauseStart, true, "", `"transport":"exec"`},
 		{"a step Job's start, no pull side", CredentialTransport{Exec: exec}, jobStart, false, "this web serves no Run credential pull", `"transport":"pull"`},
-		{"a pause pod's start, no exec side", CredentialTransport{Pull: pull}, pauseStart, false, "this web has no exec credential transport", `"transport":"exec"`},
+		{"a pause pod's start, no exec side", CredentialTransport{Pull: pull}, pauseStart, false, "this web holds no exec transport", `"transport":"exec"`},
 	} {
 		logger := lagertest.NewTestLogger("dispatch")
 		tc.transport.Logger = logger

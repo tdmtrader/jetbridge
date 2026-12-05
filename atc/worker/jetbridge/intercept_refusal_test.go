@@ -127,12 +127,16 @@ var _ = Describe("Intercept refusal", func() {
 			Entry("into a container that has no pod", "no-pod", func(string) {}),
 		)
 
-		It("refuses the same way on a web that holds no exec transport", func() {
+		It("needs no exec transport to refuse: a web that holds none refuses the same way, and attaches to nothing", func() {
 			pausePod("no-transport")
 			container := lookedUp(jetbridge.StepRuntimeJob, jetbridge.WorkerDeps{}, "no-transport")
 
 			expectJobRuntimeRefusal(container.InterceptRefusal(), "no-transport")
 			expectJobRuntimeRefusal(run(container), "no-transport")
+			// Nor is the pod attached to: with no transport that would watch
+			// the pause pod as if this web had run a command in it.
+			_, err := container.Attach(ctx, "no-transport", runtime.ProcessIO{})
+			expectJobRuntimeRefusal(err, "no-transport")
 		})
 
 		It("stays within what the websocket dialer keeps of a refused handshake's body", func() {
