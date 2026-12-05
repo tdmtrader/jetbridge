@@ -849,6 +849,42 @@ var _ = Describe("Engine", func() {
 									})
 								})
 
+								// The step's repeat was refused because the lost run's
+								// pod had not ended: the node may still be running the
+								// command, and the build is not run beside it either.
+								Context("and the lost run may still be running its command", func() {
+									BeforeEach(func() {
+										runs := 0
+										refused := exec.RepeatInterrupted(&scriptedStep{RunStub: func(context.Context, exec.RunState) (bool, error) {
+											runs++
+											if runs == 1 {
+												return false, interrupted()
+											}
+											return false, fmt.Errorf("%w: %w: pod task-abc of the earlier run has not ended",
+												runtime.ErrRepeatNotStarted, runtime.ErrEarlierRunMayBeAlive)
+										}}, "task", unannouncedRepeats{})
+										fakeStep.RunStub = func(ctx context.Context, state exec.RunState) (bool, error) {
+											return refused.Run(ctx, state)
+										}
+									})
+
+									It("errors the build, records the interruption, reruns nothing and says why", func() {
+										waitGroup.Wait()
+										Expect(realBuild.Reload()).To(BeTrue())
+										Expect(realBuild.Status()).To(Equal(db.BuildStatusErrored))
+										Expect(realBuild.Interruption()).NotTo(BeNil())
+										Expect(pendingReruns()).To(BeEmpty())
+
+										var said string
+										Expect(fixture.Conn.QueryRow(`
+											SELECT payload::json->>'message' FROM build_events
+											WHERE build_id = $1 AND type = 'error' ORDER BY event_id DESC LIMIT 1
+										`, realBuild.ID()).Scan(&said)).To(Succeed())
+										Expect(said).To(Equal("this build was lost with node spot-1 (preempted); it is not rerun automatically: " +
+											"a step's lost run could not be shown to have ended, and nothing is run beside a command that may still be running"))
+									})
+								})
+
 								// An abort that came with the loss: the step ends by
 								// its interruption, not by the cancelled context.
 								Context("and the build was aborted", func() {
@@ -1048,3 +1084,14 @@ var _ = Describe("Engine", func() {
 		})
 	})
 })
+
+// unannouncedRepeats makes the delegate of a step whose repeats nobody reads.
+type unannouncedRepeats struct{}
+
+func (unannouncedRepeats) BuildStepDelegate(exec.RunState) exec.BuildStepDelegate {
+	return unannouncedRepeat{}
+}
+
+type unannouncedRepeat struct{ exec.BuildStepDelegate }
+
+func (unannouncedRepeat) RepeatingInterrupted(lager.Logger, runtime.Interruption, int, int) {}

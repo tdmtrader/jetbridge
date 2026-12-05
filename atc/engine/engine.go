@@ -342,13 +342,19 @@ func (b *engineBuild) finish(logger lager.Logger, err error, succeeded bool, fro
 		// one: the build records it and, where it is a job's build that is
 		// due one, its rerun is created with the status (ADR-0016). A build
 		// that also errored for another reason is errored like any other.
-		var ended *atc.BuildInterruption
+		//
+		// A step whose lost run could not be shown dead was not run again
+		// beside it; the build is told so, and is not rerun beside it either.
+		var ended *db.InterruptedBuild
 		if interruption, only := exec.EndedByInterruption(err); only {
-			ended = &atc.BuildInterruption{
-				Reason:         string(interruption.Reason),
-				Pod:            interruption.Pod,
-				Node:           interruption.Node,
-				CommandStarted: interruption.CommandStarted,
+			ended = &db.InterruptedBuild{
+				Interruption: atc.BuildInterruption{
+					Reason:         string(interruption.Reason),
+					Pod:            interruption.Pod,
+					Node:           interruption.Node,
+					CommandStarted: interruption.CommandStarted,
+				},
+				CommandMayBeAlive: exec.InterruptedRunMayBeAlive(err),
 			}
 		}
 
@@ -375,11 +381,11 @@ func (b *engineBuild) saveStatus(logger lager.Logger, status atc.BuildStatus) {
 
 // saveInterruptedStatus finishes the build errored; ended is the interruption
 // that alone ended it, nil when something else did.
-func (b *engineBuild) saveInterruptedStatus(logger lager.Logger, ended *atc.BuildInterruption) {
+func (b *engineBuild) saveInterruptedStatus(logger lager.Logger, ended *db.InterruptedBuild) {
 	b.saveStatusEndedBy(logger, atc.StatusErrored, ended)
 }
 
-func (b *engineBuild) saveStatusEndedBy(logger lager.Logger, status atc.BuildStatus, ended *atc.BuildInterruption) {
+func (b *engineBuild) saveStatusEndedBy(logger lager.Logger, status atc.BuildStatus, ended *db.InterruptedBuild) {
 	status, err := b.finishOverRunOutput(logger, status, ended)
 	if err != nil {
 		logger.Error("failed-to-finish-build", err)
@@ -426,7 +432,7 @@ func (b *engineBuild) saveStatusEndedBy(logger lager.Logger, status atc.BuildSta
 // ended is the interruption that alone ended the build, nil when something
 // else did. The build is finished by it only while its status is still
 // errored: one aborted while it waited is finished aborted.
-func (b *engineBuild) finishOverRunOutput(logger lager.Logger, status atc.BuildStatus, ended *atc.BuildInterruption) (atc.BuildStatus, error) {
+func (b *engineBuild) finishOverRunOutput(logger lager.Logger, status atc.BuildStatus, ended *db.InterruptedBuild) (atc.BuildStatus, error) {
 	for {
 		err := b.finishBuild(logger, status, ended)
 		if errors.Is(err, atc.ErrRunOutputLost) {
@@ -460,7 +466,7 @@ func (b *engineBuild) finishOverRunOutput(logger lager.Logger, status atc.BuildS
 // and, in the same transaction, creates the rerun the build is due, so no
 // restart falls between the two. The build's log already says which, written
 // with the status; here it is logged and counted.
-func (b *engineBuild) finishBuild(logger lager.Logger, status atc.BuildStatus, ended *atc.BuildInterruption) error {
+func (b *engineBuild) finishBuild(logger lager.Logger, status atc.BuildStatus, ended *db.InterruptedBuild) error {
 	if ended == nil || status != atc.StatusErrored {
 		return b.build.Finish(db.BuildStatus(status))
 	}
@@ -472,11 +478,11 @@ func (b *engineBuild) finishBuild(logger lager.Logger, status atc.BuildStatus, e
 
 	if rerun.Build != nil {
 		logger.Info("rerun-for-interruption", lager.Data{
-			"interruption": ended, "rerun": rerun.Build.Name(), "rerun_id": rerun.Build.ID(),
+			"interruption": ended.Interruption, "rerun": rerun.Build.Name(), "rerun_id": rerun.Build.ID(),
 		})
-		metric.RecordBuildInterruptionRerun(context.Background(), ended.Reason)
+		metric.RecordBuildInterruptionRerun(context.Background(), ended.Interruption.Reason)
 	} else {
-		logger.Info("not-rerun-for-interruption", lager.Data{"interruption": ended, "reason": rerun.NotRerun})
+		logger.Info("not-rerun-for-interruption", lager.Data{"interruption": ended.Interruption, "reason": rerun.NotRerun})
 	}
 	return nil
 }

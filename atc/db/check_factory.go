@@ -266,9 +266,9 @@ func (b *onFinishBuild) Finish(status BuildStatus) error {
 	return b.Build.Finish(status)
 }
 
-func (b *onFinishBuild) FinishInterrupted(interruption atc.BuildInterruption) (InterruptionRerun, error) {
+func (b *onFinishBuild) FinishInterrupted(ended InterruptedBuild) (InterruptionRerun, error) {
 	defer b.onFinish()
-	return b.Build.FinishInterrupted(interruption)
+	return b.Build.FinishInterrupted(ended)
 }
 
 // Discard clears the in-flight tracking of a check that will never run.

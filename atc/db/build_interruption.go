@@ -3,10 +3,12 @@ package db
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
 
+	sq "github.com/Masterminds/squirrel"
 	"github.com/concourse/concourse/atc"
 	"github.com/concourse/concourse/atc/event"
 )
@@ -27,13 +29,27 @@ type InterruptionRerun struct {
 	NotRerun string
 }
 
+// InterruptedBuild is how a build ended by an interruption is finished.
+type InterruptedBuild struct {
+	// Interruption is what the build was lost with.
+	Interruption atc.BuildInterruption
+	// CommandMayBeAlive is true when a step's lost run could not be shown to
+	// have ended: its pod was still there, on a node that still exists, when
+	// the step gave up on running again. Such a build is never rerun
+	// automatically: the rerun would run the command beside one that may
+	// still be running.
+	CommandMayBeAlive bool
+}
+
 // interruptedFinish is a finish by an interruption, carried into the
 // transaction that writes the build's status.
 type interruptedFinish struct {
-	interruption atc.BuildInterruption
-	// optedOut is read before the transaction opens: the job's config is on
-	// another row, behind the one connection a test's pool has.
-	optedOut bool
+	InterruptedBuild
+	// optedOut and unreadable are read before the transaction opens: the
+	// job's config is on another row, behind the one connection a test's
+	// pool has. unreadable is why the job's config could not be read.
+	optedOut   bool
+	unreadable error
 
 	outcome InterruptionRerun
 }
@@ -50,7 +66,9 @@ type interruptedFinish struct {
 //     on its interval);
 //   - for a Run's build: a Run recovers as a Run, not build by build;
 //   - for a build its user aborted;
-//   - for a job that says `repeat_on_node_loss: false`;
+//   - for a build one of whose lost runs may still be running its command;
+//   - for a job that says `repeat_on_node_loss: false`, or whose config
+//     cannot be read to tell;
 //   - for a job that is paused or no longer in its pipeline, or whose
 //     pipeline is paused or archived: nothing reruns it later either;
 //   - once InterruptionReruns automatic reruns of the original exist.
@@ -59,19 +77,22 @@ type interruptedFinish struct {
 // rerun are in the transaction that completes the build, which holds the
 // build's row: a second finish waits, finds the build completed and does
 // nothing. The unique index on builds.interrupted_build_id stands behind
-// that.
-func (b *build) FinishInterrupted(interruption atc.BuildInterruption) (InterruptionRerun, error) {
-	lost := &interruptedFinish{interruption: interruption}
+// that. The budget is counted holding the job's row, so two builds of one
+// original that end together are counted one after the other.
+func (b *build) FinishInterrupted(ended InterruptedBuild) (InterruptionRerun, error) {
+	lost := &interruptedFinish{InterruptedBuild: ended}
 
+	// A job whose config cannot be read still has its build finished: left
+	// started, the build would be tracked, lost and finished again for as
+	// long as the config stays unreadable.
 	if b.jobID != 0 {
 		job, found, err := b.Job()
 		if err != nil {
-			return InterruptionRerun{}, err
-		}
-		if found {
+			lost.unreadable = err
+		} else if found {
 			config, err := job.Config()
 			if err != nil {
-				return InterruptionRerun{}, err
+				lost.unreadable = err
 			}
 			lost.optedOut = !config.RepeatsOnNodeLoss()
 		}
@@ -85,7 +106,8 @@ func (b *build) FinishInterrupted(interruption atc.BuildInterruption) (Interrupt
 
 // rerunInterrupted decides, inside the build's finishing transaction, whether
 // the interrupted build is rerun, creates the rerun, and says in the build's
-// log what it did.
+// log what it did. It takes the job's row, after the build's, and holds it
+// while it counts the reruns already made and adds one.
 func (b *build) rerunInterrupted(tx Tx, lost *interruptedFinish) error {
 	if b.jobID == 0 {
 		return nil
@@ -106,6 +128,7 @@ func (b *build) rerunInterrupted(tx Tx, lost *interruptedFinish) error {
 		JOIN pipelines p ON p.id = j.pipeline_id
 		JOIN builds o ON o.id = COALESCE(b.rerun_of, b.rerun_of_old, b.id)
 		WHERE b.id = $1
+		FOR UPDATE OF j
 	`, b.id).Scan(&aborted, &buildRunID, &payloadRunID,
 		&jobActive, &jobPaused, &pipelinePaused, &pipelineArchived,
 		&originalID, &originalName)
@@ -118,11 +141,15 @@ func (b *build) rerunInterrupted(tx Tx, lost *interruptedFinish) error {
 	}
 
 	refuse := func(why string) error {
-		lost.outcome.NotRerun = "this build was " + lostWith(lost.interruption) + "; it is not rerun automatically: " + why
-		return b.saveInterruptionRerunEvent(tx, lost)
+		lost.outcome.NotRerun = "this build was " + lostWith(lost.Interruption) + "; it is not rerun automatically: " + why
+		return b.saveInterruptionRerunEvent(tx, lost.outcome.NotRerun)
 	}
 
 	switch {
+	case lost.CommandMayBeAlive:
+		return refuse("a step's lost run could not be shown to have ended, and nothing is run beside a command that may still be running")
+	case lost.unreadable != nil:
+		return refuse("its job's config could not be read (" + lost.unreadable.Error() + ")")
 	case lost.optedOut:
 		return refuse("its job says repeat_on_node_loss: false")
 	case !jobActive:
@@ -160,37 +187,54 @@ func (b *build) rerunInterrupted(tx Tx, lost *interruptedFinish) error {
 	}
 
 	lost.outcome.Build = rerun
-	return b.saveInterruptionRerunEvent(tx, lost)
+	return b.saveInterruptionRerunEvent(tx, fmt.Sprintf(
+		"this build was %s; rerun %s was started automatically with the same inputs (automatic rerun %d of %d)",
+		lostWith(lost.Interruption), rerun.Name(), automatic+1, InterruptionReruns))
 }
 
-// saveInterruptionRerunEvent says in the build's log, as an error at the
-// build's own origin, that the build was lost and what was done about it.
-func (b *build) saveInterruptionRerunEvent(tx Tx, lost *interruptedFinish) error {
-	message := lost.outcome.NotRerun
-	if rerun := lost.outcome.Build; rerun != nil {
-		var automatic int
-		err := tx.QueryRow(`
-			SELECT COUNT(*) FROM builds
-			WHERE (rerun_of = $1 OR rerun_of_old = $1) AND interrupted_build_id IS NOT NULL
-		`, rerun.RerunOf()).Scan(&automatic)
-		if err != nil {
-			return err
-		}
-		message = fmt.Sprintf("this build was %s; rerun %s was started automatically with the same inputs (automatic rerun %d of %d)",
-			lostWith(lost.interruption), rerun.Name(), automatic, InterruptionReruns)
+// saveInterruptionRerunEvent says in the build's log that the build was lost
+// and what was done about it. It is an error of the step that was lost, the
+// one whose own error event carries the interruption: the web UI shows a
+// step's errors and draws nothing for the plan's root when that is an
+// in_parallel or a hook. A build none of whose steps said so is told at its
+// root.
+func (b *build) saveInterruptionRerunEvent(tx Tx, message string) error {
+	origin, err := b.interruptedStepOrigin(tx)
+	if err != nil {
+		return err
 	}
-
 	return b.saveEvent(tx, event.Error{
 		Message: message,
-		Origin:  event.Origin{ID: event.OriginID(b.privatePlan.ID)},
+		Origin:  origin,
 		Time:    time.Now().Unix(),
-		Interruption: &event.Interruption{
-			Reason:         lost.interruption.Reason,
-			Pod:            lost.interruption.Pod,
-			Node:           lost.interruption.Node,
-			CommandStarted: lost.interruption.CommandStarted,
-		},
 	})
+}
+
+// interruptedStepOrigin is the origin of the build's latest error event that
+// carries an interruption, or the plan's root when there is none.
+func (b *build) interruptedStepOrigin(tx Tx) (event.Origin, error) {
+	rows, err := psql.Select("payload").
+		From(b.eventsTable()).
+		Where(sq.Eq{"build_id": b.id, "type": string(event.EventTypeError)}).
+		OrderBy("event_id DESC").
+		RunWith(tx).
+		Query()
+	if err != nil {
+		return event.Origin{}, err
+	}
+	defer Close(rows)
+
+	for rows.Next() {
+		var payload string
+		if err := rows.Scan(&payload); err != nil {
+			return event.Origin{}, err
+		}
+		var errored event.Error
+		if json.Unmarshal([]byte(payload), &errored) == nil && errored.Interruption != nil && errored.Origin.ID != "" {
+			return event.Origin{ID: errored.Origin.ID}, rows.Err()
+		}
+	}
+	return event.Origin{ID: event.OriginID(b.privatePlan.ID)}, rows.Err()
 }
 
 // interruptedRuns names each build of an original's chain that was lost, and
