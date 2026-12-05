@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -29,6 +30,25 @@ func exactStepJobPod(name string) *corev1.Pod {
 	pod := stepJobPod(name, name+"-job")
 	pod.Labels[exactExecutionLabelKey] = "execution-" + name
 	return pod
+}
+
+// connRecorder is a ResponseRecorder that takes deadlines as a connection's
+// writer does, and remembers them.
+type connRecorder struct {
+	*httptest.ResponseRecorder
+	readDeadline, writeDeadline time.Time
+}
+
+func newConnRecorder() *connRecorder { return &connRecorder{ResponseRecorder: httptest.NewRecorder()} }
+
+func (r *connRecorder) SetReadDeadline(deadline time.Time) error {
+	r.readDeadline = deadline
+	return nil
+}
+
+func (r *connRecorder) SetWriteDeadline(deadline time.Time) error {
+	r.writeDeadline = deadline
+	return nil
 }
 
 // credentialRoutes is the two routes over one rendezvous, with three pods
@@ -78,11 +98,19 @@ func (c *credentialRoutes) request(method, path, token, body string) *httptest.R
 	if token != "" {
 		request.Header.Set("Authorization", "Bearer "+token)
 	}
-	recorder := httptest.NewRecorder()
+	conn := newConnRecorder()
+	began := time.Now()
 	if path == RunCredentialReadyPath {
-		c.handler.ServeReady(recorder, request)
+		c.handler.ServeReady(conn, request)
 	} else {
-		c.handler.ServePoll(recorder, request)
+		c.handler.ServePoll(conn, request)
+	}
+	recorder := conn.ResponseRecorder
+	for name, deadline := range map[string]time.Time{"read": conn.readDeadline, "write": conn.writeDeadline} {
+		if deadline.Before(began.Add(runCredentialRequestBudget)) || deadline.After(time.Now().Add(runCredentialRequestBudget)) {
+			c.t.Errorf("%s %s answered %d with its connection's %s deadline at %v; every request is held to its budget from its start",
+				method, path, recorder.Code, name, deadline)
+		}
 	}
 	if got := recorder.Header().Get("Cache-Control"); got != "private, no-store" {
 		c.t.Errorf("%s %s answered %d with Cache-Control %q; every answer must be uncacheable", method, path, recorder.Code, got)
@@ -490,8 +518,107 @@ func TestTheRunCredentialURLIsTheEnvelopeURLWithItsLastSegmentReplaced(t *testin
 	}
 }
 
+// These routes sit outside the web's auth and the web's server sets no
+// timeout, so each request bounds its own connection, and a connection that
+// cannot be bounded is not served at all.
+func TestTheRunCredentialRoutesServeNoConnectionTheyCannotBound(t *testing.T) {
+	c := newCredentialRoutes(t)
+	offer, err := c.store.offer("uid-exact-a", 7, canaryCredential)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer offer.close()
+	for path, serve := range map[string]http.HandlerFunc{RunCredentialPath: c.handler.ServePoll, RunCredentialReadyPath: c.handler.ServeReady} {
+		request := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"run_id":7}`))
+		request.Header.Set("Authorization", "Bearer tok-a")
+		// A bare recorder takes no deadline.
+		recorder := httptest.NewRecorder()
+		serve(recorder, request)
+		if recorder.Code != http.StatusServiceUnavailable || recorder.Body.Len() != 0 {
+			t.Errorf("POST %s on a connection that takes no deadline answered %d %q, want a bare 503", path, recorder.Code, recorder.Body)
+		}
+	}
+	if logged := string(c.logger.Buffer().Contents()); !strings.Contains(logged, "run-credential-connection-unbounded") {
+		t.Errorf("the refusal was not logged: %s", logged)
+	}
+}
+
+// A caller that sends its body, or reads its answer, slower than the
+// request's budget is cut off at the budget: the handler returns, and with
+// it the wait it held and its copy of the credential.
+func TestARunCredentialRequestIsOverAtItsBudgetHoweverSlowItsCaller(t *testing.T) {
+	const budget = 300 * time.Millisecond
+	serve := func(t *testing.T, c *credentialRoutes, path string) (address string, returned <-chan time.Duration) {
+		done := make(chan time.Duration, 1)
+		c.handler.requestBudget = budget
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			began := time.Now()
+			if path == RunCredentialReadyPath {
+				c.handler.ServeReady(w, r)
+			} else {
+				c.handler.ServePoll(w, r)
+			}
+			done <- time.Since(began)
+		}))
+		t.Cleanup(server.Close)
+		return server.Listener.Addr().String(), done
+	}
+	over := func(t *testing.T, returned <-chan time.Duration) {
+		t.Helper()
+		select {
+		case took := <-returned:
+			if took < budget {
+				t.Errorf("the handler returned after %s, before its %s budget: the caller was not slow enough to prove anything", took, budget)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("the handler was still serving its caller long after its %s budget", budget)
+		}
+	}
+
+	for _, path := range []string{RunCredentialPath, RunCredentialReadyPath} {
+		t.Run("a body that never arrives, "+path, func(t *testing.T) {
+			c := newCredentialRoutes(t)
+			address, returned := serve(t, c, path)
+			conn, err := net.Dial("tcp", address)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			// The headers promise a body the caller then withholds.
+			fmt.Fprintf(conn, "POST %s HTTP/1.1\r\nHost: web\r\nAuthorization: Bearer tok-a\r\nContent-Length: 64\r\n\r\n{", path)
+			over(t, returned)
+			if logged := string(c.logger.Buffer().Contents()); !strings.Contains(logged, "malformed request") {
+				t.Errorf("the withheld body was not refused as malformed: %s", logged)
+			}
+		})
+	}
+
+	t.Run("an answer that is never read", func(t *testing.T) {
+		c := newCredentialRoutes(t)
+		// Larger than any socket buffer, so the write cannot finish unread.
+		offer, err := c.store.offer("uid-exact-a", 7, bytes.Repeat([]byte("k"), 32<<20))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer offer.close()
+		address, returned := serve(t, c, RunCredentialPath)
+		conn, err := net.Dial("tcp", address)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		body := `{"run_id":7}`
+		fmt.Fprintf(conn, "POST %s HTTP/1.1\r\nHost: web\r\nAuthorization: Bearer tok-a\r\nContent-Length: %d\r\n\r\n%s", RunCredentialPath, len(body), body)
+		over(t, returned)
+		logged := string(c.logger.Buffer().Contents())
+		if !strings.Contains(logged, "run-credential-answer-not-written") || strings.Contains(logged, "run-credential-taken") {
+			t.Errorf("an answer that was not written was logged as taken: %s", logged)
+		}
+	})
+}
+
 // unwritable is a connection whose response body cannot be written.
-type unwritable struct{ *httptest.ResponseRecorder }
+type unwritable struct{ *connRecorder }
 
 func (unwritable) Write([]byte) (int, error) { return 0, errors.New("the connection is gone") }
 
@@ -506,7 +633,7 @@ func TestAPollWhoseAnswerCouldNotBeWrittenIsNotLoggedAsTaken(t *testing.T) {
 	defer offer.close()
 	request := httptest.NewRequest(http.MethodPost, RunCredentialPath, strings.NewReader(`{"run_id":7}`))
 	request.Header.Set("Authorization", "Bearer tok-a")
-	c.handler.ServePoll(unwritable{httptest.NewRecorder()}, request)
+	c.handler.ServePoll(unwritable{newConnRecorder()}, request)
 	logged := string(c.logger.Buffer().Contents())
 	if !strings.Contains(logged, "run-credential-answer-not-written") || strings.Contains(logged, "run-credential-taken") {
 		t.Errorf("an answer that was not written was logged as taken: %s", logged)
