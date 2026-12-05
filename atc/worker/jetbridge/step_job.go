@@ -4,7 +4,7 @@ package jetbridge
 //
 // A step is one suspended batch/v1 Job whose pod template carries the step's
 // command in its own spec, so admission control sees exactly what runs. The
-// main container's entrypoint is the launcher, a static binary an init
+// main container's entrypoint is the launcher, a static binary its own init
 // container copies from the jetbridge image into an emptyDir; the launcher
 // runs the command, forwards signals to its process group and exits with its
 // code. Nothing is ever exec'd into the pod.
@@ -16,6 +16,8 @@ package jetbridge
 // Its request JSON, which carries interpolated source and params, never
 // appears in a Kubernetes object: the launcher fetches it as the step
 // envelope, presenting a projected ServiceAccount token bound to its pod.
+// With an https step envelope URL the pod verifies the web against the step
+// channel trust anchor, which the web stamps into the Job (docs/adr/0019).
 
 import (
 	"context"
@@ -31,6 +33,7 @@ import (
 	"github.com/concourse/concourse/atc/db"
 	"github.com/concourse/concourse/atc/metric"
 	"github.com/concourse/concourse/atc/runtime"
+	"github.com/concourse/concourse/atc/worker/jetbridge/launcher"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -46,6 +49,12 @@ const (
 	launcherMountPath  = "/jb"
 	launcherBinary     = "/usr/local/concourse/bin/jb-launcher"
 	launcherInitName   = "jb-launcher"
+
+	// stepTrustAnchorPath is where the launcher init writes the step channel
+	// trust anchor, in the same emptyDir: one file, which the launcher
+	// verifies the web against for the step envelope and a Run's worker for
+	// the Run credential pull.
+	stepTrustAnchorPath = launcherMountPath + "/step-ca.pem"
 
 	// stepTokenVolumeName mounts the projected ServiceAccount token the
 	// launcher presents when fetching the step envelope. Its audience is
@@ -153,6 +162,9 @@ func (c *Container) buildStepJob(spec runtime.ProcessSpec, hasEnvelope bool) (*b
 		return nil, privilegeAllowance{}, errors.New("job step runtime: no launcher image configured")
 	}
 	launcherArgs := []string{}
+	// anchored says the step reaches the web over the step channel's TLS, and
+	// so is given the trust anchor to verify the web against.
+	anchored := false
 	if hasEnvelope {
 		if c.config.StepEnvelopeURL == "" {
 			return nil, privilegeAllowance{}, errors.New("job step runtime: no step envelope URL configured")
@@ -160,6 +172,13 @@ func (c *Container) buildStepJob(spec runtime.ProcessSpec, hasEnvelope bool) (*b
 		launcherArgs = append(launcherArgs,
 			"--envelope-url="+c.config.StepEnvelopeURL,
 			"--token-file="+filepath.Join(stepTokenMountPath, stepTokenFile))
+		var err error
+		if anchored, err = c.config.stepChannelAnchored(); err != nil {
+			return nil, privilegeAllowance{}, fmt.Errorf("job step runtime: %w", err)
+		}
+		if anchored {
+			launcherArgs = append(launcherArgs, "--ca-file="+stepTrustAnchorPath)
+		}
 	}
 	resource := c.resourceStep()
 	if resource {
@@ -180,23 +199,35 @@ func (c *Container) buildStepJob(spec runtime.ProcessSpec, hasEnvelope bool) (*b
 		Name:         launcherVolumeName,
 		VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}},
 	})
+	// The launcher init runs the launcher itself, from the jetbridge image:
+	// it copies its own binary into the emptyDir, writes the trust anchor it
+	// is handed in its environment beside it, and opens the answer directory.
+	// No shell and no tool of the image's is involved (launcher/install.go).
+	installArgs := []string{launcher.InstallMode, "--to=" + filepath.Join(launcherMountPath, "jb-launcher")}
 	launcherInit := corev1.Container{
 		Name:            launcherInitName,
 		Image:           c.config.LauncherImage,
 		ImagePullPolicy: corev1.PullIfNotPresent,
-		Command:         []string{"cp", launcherBinary, filepath.Join(launcherMountPath, "jb-launcher")},
 		VolumeMounts:    []corev1.VolumeMount{{Name: launcherVolumeName, MountPath: launcherMountPath}},
 		SecurityContext: &corev1.SecurityContext{AllowPrivilegeEscalation: &allowEscalation},
+	}
+	if anchored {
+		// The anchor is a public certificate, so it is a literal of the pod
+		// spec: fixed when the pod is created, and nothing in the cluster can
+		// change it under the pod afterwards. Main mounts the emptyDir
+		// read-only, so the step cannot change the file either.
+		installArgs = append(installArgs, "--trust-anchor-file="+stepTrustAnchorPath)
+		launcherInit.Env = []corev1.EnvVar{{Name: launcher.TrustAnchorEnv, Value: escapeKubernetesExpansion(c.config.StepChannelCA)}}
 	}
 	if resource {
 		// The kubelet creates the answer directory root-owned; the launcher
 		// init, which runs as the jetbridge image's root, opens it so a
 		// resource image running as another user can write its answer.
-		launcherInit.Command = []string{"sh", "-ec", fmt.Sprintf("cp %s %s && chmod 1777 %s",
-			launcherBinary, filepath.Join(launcherMountPath, "jb-launcher"), answerMountPath)}
+		installArgs = append(installArgs, "--open-dir="+answerMountPath)
 		launcherInit.VolumeMounts = append(launcherInit.VolumeMounts, corev1.VolumeMount{Name: answerVolumeName, MountPath: answerMountPath})
 	}
-	// The launcher copy goes after every other init: the cleanup init
+	launcherInit.Command = append([]string{launcherBinary}, installArgs...)
+	// The launcher init goes after every other init: the cleanup init
 	// recreates the step directory, so the answer directory it opens must
 	// be opened after that.
 	pod.Spec.InitContainers = append(pod.Spec.InitContainers, launcherInit)
@@ -232,7 +263,7 @@ func (c *Container) buildStepJob(spec runtime.ProcessSpec, hasEnvelope bool) (*b
 		main.VolumeMounts = append(main.VolumeMounts, corev1.VolumeMount{Name: stepTokenVolumeName, MountPath: stepTokenMountPath, ReadOnly: true})
 	}
 	if c.pullsRunCredential() {
-		pull, err := c.runCredentialPullEnv(hasEnvelope)
+		pull, err := c.runCredentialPullEnv(hasEnvelope, anchored)
 		if err != nil {
 			return nil, allowance, err
 		}
@@ -348,15 +379,20 @@ func (c *Container) reservedRunParam() error {
 }
 
 // runCredentialPullEnv is how an exact task's command learns where to ask
-// for its Run's credential and which file holds the pod's step token: two
-// variables on its main container. Neither is a secret -- a URL of the web's
-// and a path in the pod -- so they are literals in the pod spec, not entries
-// of the step's params Secret. The token they point at is the projected one
-// the launcher fetched its envelope with, so the step must have an envelope.
+// for its Run's credential, which file holds the pod's step token, and, over
+// the step channel's TLS, which file holds the trust anchor to verify the web
+// against: variables on its main container. None is a secret -- a URL of the
+// web's and paths in the pod -- so they are literals in the pod spec, not
+// entries of the step's params Secret. The token they point at is the
+// projected one the launcher fetched its envelope with, so the step must have
+// an envelope; the anchor is the file the launcher verified the web against.
 //
-// The names are the runtime's: a task param of either name is refused before
+// The trust anchor's variable is set only with an https URL: the worker
+// refuses a CA file given with any other.
+//
+// The names are the runtime's: a task param of any of them is refused before
 // the step runs, on either step runtime (reservedRunParam).
-func (c *Container) runCredentialPullEnv(hasEnvelope bool) ([]corev1.EnvVar, error) {
+func (c *Container) runCredentialPullEnv(hasEnvelope, anchored bool) ([]corev1.EnvVar, error) {
 	if !hasEnvelope {
 		return nil, errors.New("job step runtime: an exact task has no step token to ask for its Run's credential with")
 	}
@@ -367,10 +403,14 @@ func (c *Container) runCredentialPullEnv(hasEnvelope bool) ([]corev1.EnvVar, err
 	if err != nil {
 		return nil, fmt.Errorf("job step runtime: %w", err)
 	}
-	return []corev1.EnvVar{
+	pull := []corev1.EnvVar{
 		{Name: RunCredentialURLEnv, Value: escapeKubernetesExpansion(credentialURL)},
 		{Name: StepTokenFileEnv, Value: filepath.Join(stepTokenMountPath, stepTokenFile)},
-	}, nil
+	}
+	if anchored {
+		pull = append(pull, corev1.EnvVar{Name: StepCAFileEnv, Value: stepTrustAnchorPath})
+	}
+	return pull, nil
 }
 
 // createStepJob creates the suspended Job, then unsuspends it, and reports
