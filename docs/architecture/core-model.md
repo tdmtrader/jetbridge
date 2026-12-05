@@ -115,7 +115,20 @@ Completion, under the run lock, whenever a run build finishes:
 4. A would-be success is refused while any expected job has no terminal
    build in this run. Any other status settles immediately.
 5. Write the status, pause the payload as run-completed, and announce.
-   Announcement is a wake-up, not delivery.
+   Announcement is a wake-up, not delivery. An errored run whose errored
+   deciding builds all record an interruption, with no aborted build among
+   the deciding ones, also writes its interruption in the same statement: it
+   is an interrupted run (ADR-0017). It is errored all the same.
+
+A run is never continued, its steps are never repeated in place and its
+builds are never rerun automatically. An interrupted run is recovered by a
+re-admission: whoever admitted it and waits on it (a landing queue's gate, a
+waited `run_pipeline` step) admits another run in its place, at most twice,
+unless the run says a lost run of one of its steps may still be running its
+command or a job of its template says `repeat_on_node_loss: false`. A run
+whose build cannot end is not interrupted: an exact execution lost after its
+command started has no closure, so its build stays started and its run
+running.
 
 Reclamation, when a run is terminal and past its retention:
 
