@@ -4,8 +4,11 @@ import (
 	"bytes"
 	"code.cloudfoundry.org/lager/v3/lagertest"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -14,6 +17,7 @@ import (
 	"github.com/concourse/concourse/atc"
 	"github.com/concourse/concourse/atc/db"
 	"github.com/concourse/concourse/atc/runtime"
+	"github.com/concourse/concourse/hangar/executioncontrol"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -628,4 +632,152 @@ func TestANativeSidecarsExitIsNotAFailedInitContainer(t *testing.T) {
 	if name, exit, failed := failedInitContainer(pod); !failed || name != "stage-inputs" || exit != 137 {
 		t.Fatalf("failedInitContainer = %q, %d, %v; want the ordinary init container that exited 137", name, exit, failed)
 	}
+}
+
+// exactJobRuntimeContainer is jobRuntimeContainer for a Run-owned exact
+// execution of kind.
+func exactJobRuntimeContainer(t *testing.T, kind db.ContainerType, spec runtime.ContainerSpec) *Container {
+	t.Helper()
+	spec.ExecutionControl = &runtime.ExecutionControl{
+		Version:  runtime.ExecutionControlVersion,
+		Phase:    runtime.ControlPhaseAdmitted,
+		Identity: executioncontrol.Identity{ExecutionID: "22222222-2222-4222-8222-222222222222", Fence: 1},
+		Endpoint: "https://node.invalid:7788", Capability: "base-capability",
+	}
+	container := jobRuntimeContainer(t, fake.NewSimpleClientset(), kind, spec)
+	container.outputControls = staticOutputControls{}
+	return container
+}
+
+// runCredentialPullEnvOf is the two variables of the Run credential pull on a
+// Job's main container, by name, and their positions in its env.
+func runCredentialPullEnvOf(job *batchv1.Job) (map[string]corev1.EnvVar, []int) {
+	found := map[string]corev1.EnvVar{}
+	var at []int
+	for i, env := range job.Spec.Template.Spec.Containers[0].Env {
+		if env.Name == RunCredentialURLEnv || env.Name == StepTokenFileEnv {
+			found[env.Name] = env
+			at = append(at, i)
+		}
+	}
+	return found, at
+}
+
+// A Run's result producer is an exact task, and under the job step runtime
+// it asks the web for its Run's credential (ADR-0017). Its command learns
+// where, and with which token, from two variables only the runtime sets. The
+// worker reads them by the names and the token path the wire golden pins.
+func TestAnExactTasksStepJobTellsItsCommandWhereToPullItsRunCredential(t *testing.T) {
+	var golden struct {
+		URLEnv       string `json:"url_env"`
+		TokenFileEnv string `json:"token_file_env"`
+		TokenFile    string `json:"token_file"`
+		Poll         struct {
+			Path string `json:"path"`
+		} `json:"poll"`
+	}
+	raw, err := os.ReadFile(filepath.Join("..", "..", "..", "agent", "session", "testdata", "run-credential-pull.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(raw, &golden); err != nil {
+		t.Fatal(err)
+	}
+	if golden.URLEnv == "" || golden.TokenFileEnv == "" || golden.TokenFile == "" || golden.Poll.Path == "" {
+		t.Fatalf("the wire golden names nothing to hold the Job to: %+v", golden)
+	}
+
+	container := exactJobRuntimeContainer(t, db.ContainerTypeTask, runtime.ContainerSpec{
+		Dir:    "/tmp/build/task",
+		Env:    []string{"FROM_CONTAINER=1"},
+		Params: []runtime.Param{{Name: "TOKEN", Value: "s3cr3t"}},
+	})
+	job, _, err := container.buildStepJob(runtime.ProcessSpec{Path: "sh", Env: []string{"FROM_PROCESS=1"}}, true)
+	if err != nil {
+		t.Fatalf("buildStepJob: %v", err)
+	}
+	main := job.Spec.Template.Spec.Containers[0]
+	pull, at := runCredentialPullEnvOf(job)
+	if len(at) != 2 || at[0] != len(main.Env)-2 || at[1] != len(main.Env)-1 {
+		t.Fatalf("the pull variables are at %v of %d env entries, want the last two, once each", at, len(main.Env))
+	}
+	if main.Env[at[0]].Name != golden.URLEnv || main.Env[at[1]].Name != golden.TokenFileEnv {
+		t.Errorf("the pull variables are %s then %s, want %s then %s", main.Env[at[0]].Name, main.Env[at[1]].Name, golden.URLEnv, golden.TokenFileEnv)
+	}
+	if got, want := pull[golden.URLEnv].Value, "http://web.test-ns.svc:8080"+golden.Poll.Path; got != want {
+		t.Errorf("%s = %q, want %q", golden.URLEnv, got, want)
+	}
+	if got := pull[golden.TokenFileEnv].Value; got != golden.TokenFile {
+		t.Errorf("%s = %q, want the golden's %q", golden.TokenFileEnv, got, golden.TokenFile)
+	}
+	for name, env := range pull {
+		if env.ValueFrom != nil {
+			t.Errorf("%s is read from %+v; it is not a secret and is a literal", name, env.ValueFrom)
+		}
+	}
+	// The file the variable names is there: the projected token is mounted
+	// on main at the directory of that path.
+	mounted := false
+	for _, mount := range main.VolumeMounts {
+		mounted = mounted || (mount.Name == stepTokenVolumeName && mount.MountPath == filepath.Dir(golden.TokenFile) && mount.ReadOnly)
+	}
+	if !mounted {
+		t.Errorf("no read-only step token mount at %s: %+v", filepath.Dir(golden.TokenFile), main.VolumeMounts)
+	}
+	// The params Secret holds the task's params and nothing of the runtime's.
+	secret, err := container.buildStepEnvSecret(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(secret.Data) != 1 {
+		t.Errorf("the params Secret holds %d entries, want the one param", len(secret.Data))
+	}
+}
+
+func TestOnlyAnExactTasksStepJobCarriesTheRunCredentialPullVariables(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		container *Container
+	}{
+		{"an ordinary build's task", jobRuntimeContainer(t, fake.NewSimpleClientset(), db.ContainerTypeTask, runtime.ContainerSpec{Dir: "/tmp/build/task"})},
+		{"a Run's check", exactJobRuntimeContainer(t, db.ContainerTypeCheck, runtime.ContainerSpec{})},
+		{"a Run's get", exactJobRuntimeContainer(t, db.ContainerTypeGet, runtime.ContainerSpec{})},
+		{"a Run's put", exactJobRuntimeContainer(t, db.ContainerTypePut, runtime.ContainerSpec{})},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			job, _, err := tc.container.buildStepJob(runtime.ProcessSpec{Path: "/bin/true"}, true)
+			if err != nil {
+				t.Fatalf("buildStepJob: %v", err)
+			}
+			if pull, _ := runCredentialPullEnvOf(job); len(pull) != 0 {
+				t.Errorf("the Job carries %v", pull)
+			}
+		})
+	}
+}
+
+func TestAnExactTasksStepJobIsRefusedWhereItsPullVariablesCouldNotBeTrue(t *testing.T) {
+	t.Run("a task param of a pull variable's name", func(t *testing.T) {
+		for _, name := range []string{RunCredentialURLEnv, StepTokenFileEnv} {
+			container := exactJobRuntimeContainer(t, db.ContainerTypeTask, runtime.ContainerSpec{
+				Dir: "/tmp/build/task", Params: []runtime.Param{{Name: name, Value: "elsewhere"}},
+			})
+			if _, _, err := container.buildStepJob(runtime.ProcessSpec{Path: "sh"}, true); err == nil || !strings.Contains(err.Error(), name) {
+				t.Errorf("a param named %s: err = %v, want a refusal naming it", name, err)
+			}
+		}
+	})
+	t.Run("no step token", func(t *testing.T) {
+		container := exactJobRuntimeContainer(t, db.ContainerTypeTask, runtime.ContainerSpec{Dir: "/tmp/build/task"})
+		if _, _, err := container.buildStepJob(runtime.ProcessSpec{Path: "sh"}, false); err == nil || !strings.Contains(err.Error(), "step token") {
+			t.Errorf("err = %v, want a refusal for the missing step token", err)
+		}
+	})
+	t.Run("an envelope URL the credential URL cannot be derived from", func(t *testing.T) {
+		container := exactJobRuntimeContainer(t, db.ContainerTypeTask, runtime.ContainerSpec{Dir: "/tmp/build/task"})
+		container.config.StepEnvelopeURL = "http://web.test-ns.svc:8080/elsewhere"
+		if _, _, err := container.buildStepJob(runtime.ProcessSpec{Path: "sh"}, true); err == nil || !strings.Contains(err.Error(), "Run credential URL") {
+			t.Errorf("err = %v, want a refusal naming the Run credential URL", err)
+		}
+	})
 }
