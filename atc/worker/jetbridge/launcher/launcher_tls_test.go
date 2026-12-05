@@ -307,3 +307,29 @@ func TestATrustAnchorWithAURLThatIsNotHTTPSIsRefusedBeforeAnyRequest(t *testing.
 		t.Errorf("the record is %+v", msg)
 	}
 }
+
+// Given a trust anchor, the launcher's roots are that anchor and nothing
+// else: not the anchor added to the roots of the image the step runs in,
+// which the step's author chooses. A certificate from a CA those roots hold
+// would then be accepted for the web's name. What a system root pool holds
+// differs by platform and is read once per process, so a served certificate
+// cannot show this the same way everywhere; the pool the client was given is
+// read instead.
+func TestTheTrustAnchorIsTheOnlyRootOfTheEnvelopeFetch(t *testing.T) {
+	anchor := newHandMadeAuthority(t).anchorPEM()
+	client, err := newHTTPClient("https://web-step.ci.svc:8444/runtime/v1/step-envelope", writeAnchor(t, anchor))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := x509.NewCertPool()
+	if !want.AppendCertsFromPEM(anchor) {
+		t.Fatal("the anchor is no certificate")
+	}
+	roots := client.Transport.(*http.Transport).TLSClientConfig.RootCAs
+	if roots == nil {
+		t.Fatal("the client has no roots of its own: it would verify the web against the system's")
+	}
+	if !roots.Equal(want) {
+		t.Error("the client's roots are not the trust anchor alone")
+	}
+}
