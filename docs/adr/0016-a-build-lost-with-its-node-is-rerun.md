@@ -109,8 +109,10 @@ original had, made exactly as a rerun a person asks for.
   repeats are spent, `exec.WithoutInterruptionRepeatsStep` for a step whose
   repeats are off. A task, a get, a put and a check all pass through one of
   the two. A refusal becomes the step's error, with
-  `ErrEarlierRunMayBeAlive` in its chain. Asking twice is harmless: the
-  second finds nothing. A web that restarts in the middle tracks the build
+  `ErrEarlierRunMayBeAlive` in its chain. The runtime asks by the step's
+  name, so a run is never asked about once a repeat of the step has been set
+  up: the repeat's Job or pod then stands under that name, and would be taken
+  for the lost one, its record of a finished command with it. A web that restarts in the middle tracks the build
   again; its step finds the lost pod, ends with the interruption and asks
   again. An exact execution's error carries no such way, so nothing of a
   Run's lost execution is removed.
@@ -133,7 +135,9 @@ original had, made exactly as a rerun a person asks for.
   cache). So when a step that lost a run ends, in any way, each run it lost
   that nothing here showed dead is asked about, and one that cannot be shown
   dead is told to the build's record. The step's own result is not changed.
-  Asking of a run the runtime already disposed of finds nothing.
+  A run that a repeat's setup disposed of is not asked about again: the
+  setup says when it has (`runtime.LostRunsDisposed`), and from then on the
+  step holds nothing against the runs before that repeat.
 - **What the build shows.** The original stays in history as `errored`. Its
   step's error says what was lost, as before. One more `error` event,
   written before the build's status event, says what was done. It is an

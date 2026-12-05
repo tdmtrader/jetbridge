@@ -985,3 +985,74 @@ var _ = Describe("A step that lost a run, however it then ends", func() {
 		Expect(lostRuns.MayBeAlive()).To(BeFalse())
 	})
 })
+
+// A repeat's pod takes the place of the lost one, under the step's name. The
+// runtime disposed of the lost run in setting the repeat up, and says so;
+// asking about it again would have the runtime take the repeat's pod for it.
+var _ = Describe("A step whose repeat the runtime set up", func() {
+	It("asks about no run the repeat's setup disposed of, however the repeat ends", func() {
+		for _, repeat := range []scriptedResult{{ok: true}, {ok: false}, {err: errors.New("the pod's image could not be pulled")},
+			{err: fmt.Errorf("fetching an input: %w", runtime.ErrInputLost)}} {
+			ctx, lostRuns := WithLostRuns(context.Background())
+			var confirmed []string
+			runs := 0
+			inner := new(scriptedStep)
+			inner.RunStub = func(ctx context.Context, _ RunState) (bool, error) {
+				runs++
+				if runs == 1 {
+					return false, &confirmableLoss{
+						error: fmt.Errorf("run task: %w", runtime.NewInterruptionError(runtime.Interruption{
+							Reason: runtime.InterruptionPreempted, Pod: "task", Node: "spot-1", CommandStarted: true,
+						}, errors.New("pod interrupted"))),
+						confirm: func(context.Context) error {
+							confirmed = append(confirmed, "spot-1")
+							return nil
+						},
+					}
+				}
+				runtime.LostRunsDisposed(ctx)
+				return repeat.ok, repeat.err
+			}
+			factory := buildStepDelegateFactory(func(RunState) BuildStepDelegate { return unannouncedRepeats{} })
+			ok, _ := RepeatInterrupted(inner, "task", factory).Run(ctx, NewRunState(noopStepper, vars.StaticVariables{}))
+			Expect(ok).To(Equal(repeat.ok))
+			Expect(runs).To(Equal(2))
+			Expect(confirmed).To(BeEmpty(), "the repeat ended with %v", repeat.err)
+			Expect(lostRuns.MayBeAlive()).To(BeFalse())
+		}
+	})
+
+	It("still asks about the run the repeat itself then lost", func() {
+		ctx, _ := WithLostRuns(context.Background())
+		var confirmed []string
+		lost := func(node string) error {
+			return &confirmableLoss{
+				error: fmt.Errorf("run task: %w", runtime.NewInterruptionError(runtime.Interruption{
+					Reason: runtime.InterruptionPreempted, Pod: "task", Node: node, CommandStarted: true,
+				}, errors.New("pod interrupted"))),
+				confirm: func(context.Context) error {
+					confirmed = append(confirmed, node)
+					return nil
+				},
+			}
+		}
+		runs := 0
+		inner := new(scriptedStep)
+		inner.RunStub = func(ctx context.Context, _ RunState) (bool, error) {
+			runs++
+			switch runs {
+			case 1:
+				return false, lost("spot-1")
+			case 2:
+				runtime.LostRunsDisposed(ctx)
+				return false, lost("spot-2")
+			default:
+				return false, errors.New("reading the task's config: input/output error")
+			}
+		}
+		factory := buildStepDelegateFactory(func(RunState) BuildStepDelegate { return unannouncedRepeats{} })
+		_, err := RepeatInterrupted(inner, "task", factory).Run(ctx, NewRunState(noopStepper, vars.StaticVariables{}))
+		Expect(err).To(HaveOccurred())
+		Expect(confirmed).To(Equal([]string{"spot-2"}))
+	})
+})

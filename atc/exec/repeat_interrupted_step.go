@@ -82,7 +82,8 @@ func repeatInterruptedRuns(
 	// Whatever way the step ends -- an ordinary error, a failure, success --
 	// every run it lost is asked about, and one left possibly alive is the
 	// build's to know (LostRuns), so that nothing reruns the build beside
-	// it. Asking of a run the runtime already disposed of finds nothing.
+	// it. A run the runtime disposed of in setting a repeat up is not asked
+	// about again (runtime.LostRunsDisposal).
 	defer func() {
 		noteUnsettledLostRuns(ctx, unsettled, err)
 		err = noteLostRun(ctx, err)
@@ -113,7 +114,9 @@ func repeatInterruptedRuns(
 		if alive := runtime.ConfirmLostRunDead(ctx, lastErr); alive != nil {
 			return fmt.Errorf("%w; %w", cause, alive)
 		}
-		unsettled = unsettled[:len(unsettled)-1]
+		if len(unsettled) > 0 {
+			unsettled = unsettled[:len(unsettled)-1]
+		}
 		return cause
 	}
 	for repeat := 0; ; repeat++ {
@@ -121,7 +124,14 @@ func repeatInterruptedRuns(
 		if repeat > 0 {
 			runCtx = runtime.WithRepeat(ctx, runtime.Repeat{Number: repeat, ID: newRepeatID(), LostNodes: knownNodes(lost)})
 		}
+		// A repeat that reached the runtime had every earlier run disposed
+		// of there. None of them is asked about again: the repeat's pod now
+		// stands under the step's name.
+		runCtx, disposal := runtime.WithLostRunsDisposal(runCtx)
 		ok, err := run(runCtx)
+		if disposal.Disposed() {
+			unsettled, lastErr = nil, nil
+		}
 		if err == nil {
 			return ok, nil
 		}
