@@ -8,6 +8,7 @@ import (
 
 	"github.com/concourse/concourse/atc"
 	"github.com/concourse/concourse/atc/runs"
+	"github.com/lib/pq"
 )
 
 // Request is one node of one build asking for one child run.
@@ -38,6 +39,15 @@ type Request struct {
 	// admits none: a call that has none is answered with a Result that
 	// says Absent.
 	ExistingOnly bool
+
+	// After is the plans of the calls the same step of the same build made
+	// before this one: the earlier attempts of an `attempts:`. A Run is
+	// admitted for this call only once the last Run of each of them has
+	// ended, and not at all when one says a lost run of it may be alive;
+	// the Result then names that Run as Earlier and nothing was admitted.
+	// A call that already has its Run re-attaches to it whatever the
+	// earlier ones say.
+	After []atc.PlanID
 }
 
 // Result is what the caller gets back: the child run, and whether this call
@@ -56,6 +66,11 @@ type Result struct {
 	// Absent answers an ExistingOnly request for which no Run was ever
 	// admitted. Nothing else of the Result is set.
 	Absent bool
+
+	// Earlier answers a request with After for which nothing was admitted:
+	// the Run of an earlier call that has not ended, or that ended saying
+	// a lost run of it may be alive. Nothing else of the Result is set.
+	Earlier *runs.RunStatus
 }
 
 // Service admits child runs through the port.
@@ -85,6 +100,23 @@ func NewService(admitter runs.Admitter) *Service {
 // The digest is compared, never keyed on. A replay whose digest moved is a
 // typed conflict, returned before commit, so nothing is recorded.
 func (s *Service) Admit(ctx context.Context, req Request) (Result, error) {
+	// One child of a step runs at a time, across its attempts too. The rule
+	// is kept here, from the calls this package recorded, so it holds
+	// whichever web asks and however often the build's plan is run again: a
+	// new Run waits for the last Run of each earlier call to end, and is not
+	// admitted beside one that says a lost run of it may be alive. The
+	// earlier calls are of attempts that have ended, so nothing is added to
+	// them between this reading and the admission.
+	if len(req.After) > 0 {
+		earlier, err := s.earlier(ctx, req)
+		if err != nil {
+			return Result{}, err
+		}
+		if earlier != nil {
+			return Result{Earlier: earlier}, nil
+		}
+	}
+
 	tx, err := s.admitter.Begin(ctx)
 	if err != nil {
 		return Result{}, err
@@ -159,6 +191,74 @@ func (s *Service) Admit(ctx context.Context, req Request) (Result, error) {
 	}
 
 	return Result{RunID: run.ID, Number: run.Number, Replayed: replayed}, nil
+}
+
+// earlier is the Run of an earlier call of the request's step that stands in
+// the way of a new one: the last Run of a call in req.After that has not
+// ended, or that ended saying a lost run of it may be alive. It is nil when
+// there is none, and when the request's own Run is already recorded, which
+// is re-attached to whatever the earlier ones say. The Runs are read through
+// the port, as the request's principal, once this package's own reading is
+// done.
+func (s *Service) earlier(ctx context.Context, req Request) (*runs.RunStatus, error) {
+	runIDs, err := s.earlierRuns(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	for _, runID := range runIDs {
+		status, err := s.admitter.ObserveRun(ctx, runID, req.Principal)
+		if err != nil {
+			return nil, err
+		}
+		if status.Status == atc.RunStatusRunning || status.Interruption.MayBeAlive() {
+			return &status, nil
+		}
+	}
+	return nil, nil
+}
+
+func (s *Service) earlierRuns(ctx context.Context, req Request) ([]int, error) {
+	tx, err := s.admitter.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	var recorded bool
+	err = tx.QueryRowContext(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM composition_iterations i
+			JOIN composition_calls c ON c.id = i.call_id
+			WHERE c.build_id = $1 AND c.plan_id = $2 AND i.ordinal = $3
+		)
+	`, req.BuildID, string(req.PlanID), req.Readmission+1).Scan(&recorded)
+	if err != nil || recorded {
+		return nil, err
+	}
+
+	plans := make([]string, len(req.After))
+	for i, plan := range req.After {
+		plans[i] = string(plan)
+	}
+	rows, err := tx.QueryContext(ctx, `
+		SELECT DISTINCT ON (c.id) i.run_id FROM composition_calls c
+		JOIN composition_iterations i ON i.call_id = c.id
+		WHERE c.build_id = $1 AND c.plan_id = ANY($2)
+		ORDER BY c.id, i.ordinal DESC
+	`, req.BuildID, pq.Array(plans))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var runIDs []int
+	for rows.Next() {
+		var runID int
+		if err := rows.Scan(&runID); err != nil {
+			return nil, err
+		}
+		runIDs = append(runIDs, runID)
+	}
+	return runIDs, rows.Err()
 }
 
 // Observe reads a child run's status through the port. It holds no

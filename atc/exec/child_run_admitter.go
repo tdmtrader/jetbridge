@@ -69,6 +69,15 @@ type ChildRunRequest struct {
 	// in place of an interrupted one still finds the run a web before it
 	// admitted, which it is always attached to again.
 	ReattachOnly bool
+
+	// After is the plans of the calls the same step made in the attempts
+	// of an `attempts:` before this one, each with a child run of its own.
+	// A run is admitted for this call only once the last run of each of
+	// them has ended, and not at all when one of them says a lost run of
+	// it may be alive: the answer is then a ChildRun that names that run
+	// as Earlier, and nothing was admitted. A request the port already
+	// holds a run for re-attaches to it whatever the earlier ones say.
+	After []atc.PlanID
 }
 
 // ChildRun is the admitted run, in the terms the step reports it in.
@@ -80,11 +89,16 @@ type ChildRunRequest struct {
 //
 // Absent answers a ReattachOnly request for which no run was ever admitted:
 // there is no run, and none was admitted by the asking.
+//
+// Earlier answers a request with After for which nothing was admitted: the
+// run of an earlier call of the step that has not ended, or that ended
+// saying a lost run of it may be alive.
 type ChildRun struct {
 	RunID    int
 	Number   int
 	Replayed bool
 	Absent   bool
+	Earlier  *ChildRunStatus
 }
 
 // ChildRunObservation is a step asking after the child run it admitted, as
