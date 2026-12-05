@@ -242,3 +242,29 @@ func TestExecPodWatchLeavesARunningCommandAlone(t *testing.T) {
 		t.Fatalf("Wait = %v: a surviving pod was reported lost", err)
 	}
 }
+
+// Kubernetes can mark a pod a disruption target and then abandon the
+// disruption, clearing the condition later. A pod that is neither being
+// deleted nor ended has lost nothing, so its command is left to finish.
+func TestExecCommandOnAPodOnlyMarkedADisruptionTargetIsLeftToFinish(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	clientset := fake.NewSimpleClientset(runningPausePod())
+	executor := &destroyingExecutor{onExec: func() {
+		updatePausePod(t, clientset, func(pod *corev1.Pod) {
+			pod.Status.Conditions = []corev1.PodCondition{{
+				Type: corev1.DisruptionTarget, Status: corev1.ConditionTrue, Reason: "EvictionByEvictionAPI",
+			}}
+		})
+		// Long enough for the watch beside the exec to see the condition.
+		time.Sleep(500 * time.Millisecond)
+	}}
+	result, err := execProcessOn(clientset, executor).Wait(ctx)
+	if err != nil {
+		t.Fatalf("a command on a pod that was only marked a disruption target was ended: %v", err)
+	}
+	if result.ExitStatus != 0 {
+		t.Fatalf("exit status %d, want the command's own 0", result.ExitStatus)
+	}
+}
