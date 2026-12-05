@@ -227,6 +227,27 @@ var _ = Describe("an exact execution closed as lost", func() {
 		Expect(classification).To(Equal("authoritative_finish"))
 	})
 
+	// What is asked of a build's pods leaves out the pod of an execution
+	// whose command is known to have ended: one with an outcome. A lost one
+	// says nothing of its command, and an open one is not closed at all.
+	It("names, as ended, the plan of an execution closed with an outcome, and not one that is open or lost", func() {
+		Expect(build.EndedRunExecutionPlans()).To(BeEmpty())
+
+		admission := admit(true)
+		Expect(build.EndedRunExecutionPlans()).To(BeEmpty(), "an open execution has not ended")
+
+		Expect(inTx(func(tx db.Tx) error {
+			return factory.RecordRunExecutionWitness(ctx, tx, build.ID(), admission.PlanID, witness(admission, executioncontrol.AcknowledgementFinish, 2))
+		})).To(Succeed())
+		Expect(build.EndedRunExecutionPlans()).To(Equal(map[atc.PlanID]bool{"task-step": true}))
+	})
+
+	It("does not name, as ended, the plan of an execution closed as lost", func() {
+		admit(true)
+		lose(db.LostRunExecution{Interruption: spot, PodKnownDead: false, Ledger: "did not answer"})
+		Expect(build.EndedRunExecutionPlans()).To(BeEmpty())
+	})
+
 	It("records that the pod was not shown dead, which the build and its Run then say", func() {
 		admit(true)
 		alive := db.LostRunExecution{Interruption: spot, PodKnownDead: false, Ledger: "did not answer"}

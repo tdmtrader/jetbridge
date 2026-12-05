@@ -159,6 +159,9 @@ type engineBuild struct {
 	// lostRunNoted is true once the build's row says a lost run of it may
 	// be alive (noteLostRunMayBeAlive).
 	lostRunNoted atomic.Bool
+	// lostRunNoteRetried is true once a failed write of that word is being
+	// made again in the background.
+	lostRunNoteRetried atomic.Bool
 }
 
 func (b *engineBuild) Run(ctx context.Context) {
@@ -232,7 +235,7 @@ func (b *engineBuild) Run(ctx context.Context) {
 	// The build's row is told as soon as a step says it leaves a lost run
 	// that may be alive, not with the build's status: the word is the
 	// build's whatever it ends as, and whoever finishes it (ADR-0017). A
-	// write that failed is made again as the build ends.
+	// write that failed is made again until it lands, and as the build ends.
 	b.lostRuns.OnMayBeAlive(func() { b.noteLostRunMayBeAlive(logger) })
 	// What a run of the build before this one said is the build's too: the
 	// engine's own record ends with the web, and a plan that is run again
@@ -245,6 +248,12 @@ func (b *engineBuild) Run(ctx context.Context) {
 		return
 	}
 	b.lostRunNoted.Store(said)
+	if said {
+		// The steps are told too: an `attempts:` makes no further attempt in
+		// a build that left such a run, and the row does not say which step
+		// left it.
+		b.lostRuns.SaidBefore()
+	}
 	// A build that already has a container for a step was run before: by a
 	// web before this one, or by this one on an earlier tracking. A step of
 	// it may have a pod from then, and the plan, run again from the top,
@@ -360,15 +369,22 @@ func (b *engineBuild) Run(ctx context.Context) {
 // carries. A pod whose handle has no row is asked about under any plans: its
 // row was read before it was written and is read again, or it is of nothing
 // the build knows, and nothing is run beside it.
+//
+// A pod of a step whose exact execution is closed with an outcome, a stop or
+// as never started is not asked about: its command is known to have ended,
+// whatever the pod says. On the exec step runtime the pause pod of a Run's
+// task that a web recovered after a restart has no exit recorded on it and
+// outlives its command, and would otherwise read as running it. A closure as
+// lost says nothing of the command, and its pod is asked about.
 func (b *engineBuild) earlierPods(ctx context.Context, under []atc.PlanID) (string, error) {
 	if b.stepPods == nil {
-		return "", errors.New("the web has no runtime to ask about the build's pods")
+		return "", fmt.Errorf("the web has no runtime to ask about the build's pods: %w", exec.ErrNoRuntimeToAsk)
 	}
-	var plans map[string]atc.PlanID
+	var (
+		plans  map[string]atc.PlanID
+		closed map[atc.PlanID]bool
+	)
 	return b.stepPods.NotKnownDead(ctx, b.build.ID(), func(handle string) (bool, error) {
-		if under == nil {
-			return true, nil
-		}
 		plan, known := plans[handle]
 		if !known {
 			read, err := b.build.StepContainerPlans()
@@ -376,9 +392,25 @@ func (b *engineBuild) earlierPods(ctx context.Context, under []atc.PlanID) (stri
 				return false, fmt.Errorf("reading the plans of the build's containers: %w", err)
 			}
 			plans = read
-			if plan, known = plans[handle]; !known {
-				return true, nil
+			plan, known = plans[handle]
+		}
+		if known {
+			if closed == nil {
+				read, err := b.build.EndedRunExecutionPlans()
+				if err != nil {
+					return false, fmt.Errorf("reading the closures of the build's executions: %w", err)
+				}
+				closed = read
+				if closed == nil {
+					closed = map[atc.PlanID]bool{}
+				}
 			}
+			if closed[plan] {
+				return false, nil
+			}
+		}
+		if under == nil || !known {
+			return true, nil
 		}
 		for _, id := range under {
 			if plan == id || strings.HasPrefix(string(plan), string(id)+"/") {
@@ -389,63 +421,208 @@ func (b *engineBuild) earlierPods(ctx context.Context, under []atc.PlanID) (stri
 	})
 }
 
-// earlierPodMayBeAlive asks, as the build ends by an interruption, whether a
-// pod of it is not known dead, and says why when one is or when the pods
-// could not be asked about. Nothing is asked of a build nothing ran before.
+// podsAsked is how a question about the build's pods ended.
+type podsAsked int
+
+const (
+	// podsAnswered: the runtime answered.
+	podsAnswered podsAsked = iota
+	// podsUnanswered: the question could not be put, or failed.
+	podsUnanswered
+	// podsAskReleased: the web let the build go while it asked.
+	podsAskReleased
+	// podsAskAborted: the build was aborted while it asked.
+	podsAskAborted
+)
+
+// askEarlierPods asks, as the build ends, whether a pod of an earlier run of
+// it is not known dead, and names one that is not. Nothing is asked of a
+// build nothing ran before.
 //
-// The runtime waits for a pod that is ending. A web that is draining does
-// not wait: the question ends unanswered, and the build is finished without
-// a rerun.
-func (b *engineBuild) earlierPodMayBeAlive(logger lager.Logger) string {
+// The runtime waits up to two minutes for a pod that is ending. A web that
+// is draining does not wait, and neither does a build that is aborted: the
+// build's own abort listener ended with its plan, so the flag is read here
+// while the runtime waits. Either ends the question unanswered, and says
+// which; err is why a question that was put got no answer.
+func (b *engineBuild) askEarlierPods(logger lager.Logger) (found string, asked podsAsked, err error) {
 	ctx, cancel := context.WithCancel(lagerctx.NewContext(context.Background(), logger))
 	defer cancel()
+	var released, aborted atomic.Bool
+	watching := make(chan struct{})
 	go func() {
-		select {
-		case <-b.release:
-			cancel()
-		case <-ctx.Done():
+		defer close(watching)
+		abort := time.NewTicker(lostExecutionsAbortInterval)
+		defer abort.Stop()
+		for {
+			select {
+			case <-b.release:
+				released.Store(true)
+				cancel()
+				return
+			case <-ctx.Done():
+				return
+			case <-abort.C:
+				if b.abortRequested(logger) {
+					aborted.Store(true)
+					cancel()
+					return
+				}
+			}
 		}
 	}()
 
-	why, alive := b.lostRuns.EarlierPodMayBeAlive(ctx, nil)
-	if !alive {
-		return ""
+	found, err = b.lostRuns.AskEarlierPods(ctx, nil)
+	cancel()
+	<-watching
+	switch {
+	case err == nil:
+		return found, podsAnswered, nil
+	case released.Load():
+		return "", podsAskReleased, err
+	case aborted.Load():
+		return "", podsAskAborted, err
+	default:
+		return "", podsUnanswered, err
 	}
-	logger.Info("not-rerun-beside-an-earlier-pod", lager.Data{"reason": why})
-	return why
 }
 
 // noteLostRunMayBeAlive writes, on the build's row, that a lost run of the
 // build may be alive (db.Build.NoteLostRunMayBeAlive). It reports whether the
 // row says so: a build whose row could not be told is not finished, because
 // its finish is what lets something be admitted in its Run's place.
+//
+// A write that fails is made again until it lands or the web lets the build
+// go, when it is made one last time: the step that said so may run for hours
+// yet, and the build may be finished by something other than this web.
 func (b *engineBuild) noteLostRunMayBeAlive(logger lager.Logger) bool {
 	if b.lostRunNoted.Load() {
 		return true
 	}
 	if err := b.build.NoteLostRunMayBeAlive(); err != nil {
 		logger.Error("failed-to-note-lost-run-may-be-alive", err)
+		if b.lostRunNoteRetried.CompareAndSwap(false, true) {
+			go b.retryLostRunNote(logger)
+		}
 		return false
 	}
 	b.lostRunNoted.Store(true)
 	return true
 }
 
-// keepLostRunWord makes sure, before the build is finished with anything but
-// an interruption's own record, that its row says what its steps said of a
-// lost run that may be alive. A build that was run before is asked about its
-// pods too, when askPods is true: a step the plan did not reach this time has
-// the pod a web before made for it, and a build that succeeds or fails beside
-// one says so like any other. It reports false when the row could not be
-// told; the build is then left started, and the tracker runs it again.
-func (b *engineBuild) keepLostRunWord(logger lager.Logger, mayBeAlive bool, askPods bool) bool {
-	if !mayBeAlive && !b.lostRuns.MayBeAlive() && askPods {
-		mayBeAlive = b.earlierPodMayBeAlive(logger) != ""
+func (b *engineBuild) retryLostRunNote(logger lager.Logger) {
+	for !b.lostRunNoted.Load() {
+		last := false
+		select {
+		case <-b.release:
+			last = true
+		case <-time.After(lostRunNoteRetry):
+		}
+		if err := b.build.NoteLostRunMayBeAlive(); err == nil {
+			b.lostRunNoted.Store(true)
+			return
+		} else if last {
+			logger.Error("lost-run-may-be-alive-not-written-before-release", err)
+			return
+		}
 	}
-	if !mayBeAlive && !b.lostRuns.MayBeAlive() {
+}
+
+// hearStoppedChildRuns waits, before the build finishes, for the child runs
+// its waited run_pipeline steps asked to stop and left
+// (exec.LostRuns.StoppedChildRuns), and hears what each says of itself as it
+// ends: one that says a lost run of it may be alive makes the build say so.
+//
+// A run that is stopping is not a lost run, and says nothing until it ends.
+// So the build waits rather than guesses, for stoppedChildWait in all. A run
+// that has not ended by then is left: the build finishes as it would have
+// and says nothing of it (ADR-0017 records what that leaves open). It
+// reports false when the web lets the build go first: the build is left
+// started, and the next web's run of the plan attaches to the child again.
+func (b *engineBuild) hearStoppedChildRuns(logger lager.Logger) bool {
+	children := b.lostRuns.StoppedChildRuns()
+	if len(children) == 0 || b.build.Name() == db.CheckBuildName {
 		return true
 	}
-	return b.noteLostRunMayBeAlive(logger)
+	ctx := lagerctx.NewContext(context.Background(), logger)
+	deadline := time.Now().Add(stoppedChildWait)
+	for _, child := range children {
+		for {
+			status, err := child.Observe(ctx)
+			if err == nil && status.Terminal() {
+				if status.Interruption.MayBeAlive() {
+					logger.Info("stopped-child-run-says-a-lost-run-may-be-alive", lager.Data{"run": child.RunID})
+					b.lostRuns.NoteMayBeAlive()
+				}
+				break
+			}
+			if err != nil {
+				logger.Error("failed-to-observe-stopped-child-run", err, lager.Data{"run": child.RunID})
+			}
+			if time.Now().After(deadline) {
+				logger.Info("stopped-child-run-not-seen-to-end", lager.Data{"run": child.RunID, "waited": stoppedChildWait.String()})
+				break
+			}
+			select {
+			case <-b.release:
+				return false
+			case <-time.After(stoppedChildPoll):
+			}
+		}
+	}
+	return true
+}
+
+// keepLostRunWord makes sure, before the build is finished with anything but
+// an interruption's own record, that its row says what is known of a lost
+// run of it that may be alive: what its steps said (mayBeAlive, and the
+// build's own record), and, for a build of a Run that was run before, whether
+// a pod of an earlier run of it is not known dead. A step the plan did not
+// reach this time has the pod a web before made for it, and the build's Run
+// may be admitted again on another job's account.
+//
+// The word blocks that for good, so it is written on an answer only. A
+// question that could not be put is asked again, for earlierPodsAskFor;
+// after that the build is finished as it would have been and says nothing,
+// because nobody answered. A build of no Run is not asked about: nothing
+// reads the word of one.
+//
+// finish is false when the build is not to be finished now: its row could
+// not be told, or the web let it go while it asked. It is left started, and
+// asked about again by whoever runs it next. aborted is true when the build
+// was aborted while it asked, and is finished aborted.
+func (b *engineBuild) keepLostRunWord(logger lager.Logger, mayBeAlive bool, askPods bool) (finish bool, aborted bool) {
+	if mayBeAlive || b.lostRuns.MayBeAlive() || b.lostRunNoted.Load() {
+		return b.noteLostRunMayBeAlive(logger), false
+	}
+	if !askPods || !b.build.OfPipelineRun() {
+		return true, false
+	}
+
+	deadline := time.Now().Add(earlierPodsAskFor)
+	for {
+		found, asked, err := b.askEarlierPods(logger)
+		switch asked {
+		case podsAnswered:
+			if found == "" {
+				return true, false
+			}
+			logger.Info("ended-beside-an-earlier-pod", lager.Data{"pod": found})
+			return b.noteLostRunMayBeAlive(logger), false
+		case podsAskReleased:
+			return false, false
+		case podsAskAborted:
+			return true, true
+		}
+		if errors.Is(err, exec.ErrNoRuntimeToAsk) || time.Now().After(deadline) {
+			logger.Error("finished-without-asking-about-earlier-pods", err)
+			return true, false
+		}
+		select {
+		case <-b.release:
+			return false, false
+		case <-time.After(earlierPodsAskRetry):
+		}
+	}
 }
 
 // abortRequested reports whether the build has been marked as aborted. It
@@ -499,11 +676,18 @@ func (b *engineBuild) saveErrorEvent(logger lager.Logger, message string, interr
 // LogError-wrapped, and pre-step / drain / panic errors never reach a wrapper,
 // so those still emit here (review finding, 2026-07-12).
 func (b *engineBuild) finish(logger lager.Logger, err error, succeeded bool, fromRunningStep bool) {
+	// What a child run the build's steps asked to stop says of itself is
+	// heard before anything else is decided.
+	if !b.hearStoppedChildRuns(logger) {
+		logger.Info("released-while-waiting-for-stopped-child-runs")
+		return
+	}
+
 	if errors.Is(err, context.Canceled) {
 		// An aborted build's pods are being taken down and are not asked
 		// about: an aborted build makes its Run one that is not admitted
 		// again. What its steps said is kept all the same.
-		if !b.keepLostRunWord(logger, false, false) {
+		if finish, _ := b.keepLostRunWord(logger, false, false); !finish {
 			return
 		}
 		b.saveStatus(logger, atc.StatusAborted)
@@ -558,13 +742,48 @@ func (b *engineBuild) finish(logger lager.Logger, err error, succeeded bool, fro
 			// the plan did not reach this time has the pod a web before
 			// made for it. The rerun is not made beside one that is not
 			// known dead, nor when the pods could not be asked about.
+			//
+			// Here an unanswered question is taken as a pod that may be
+			// alive, because the answer decides a rerun. An answer is
+			// written on the build's row when it is had, not only in the
+			// interruption's record: the build may yet be finished some
+			// other way. A build aborted while it was asked about is
+			// finished aborted (an abort wins over an interruption), and a
+			// Run's build the web lets go while it asks is left started,
+			// for the next web to ask about: its record is its Run's word.
 			if !ended.CommandMayBeAlive {
-				ended.EarlierPodMayBeAlive = b.earlierPodMayBeAlive(logger)
+				found, asked, askErr := b.askEarlierPods(logger)
+				switch {
+				case asked == podsAnswered && found == "":
+				case asked == podsAnswered:
+					ended.EarlierPodMayBeAlive = found + " of the build is not known to have ended"
+					if !b.noteLostRunMayBeAlive(logger) {
+						return
+					}
+				case asked == podsAskAborted:
+					b.saveStatus(logger, atc.StatusAborted)
+					logger.Info("aborted")
+					return
+				case asked == podsAskReleased && b.build.OfPipelineRun():
+					logger.Info("released-while-asking-about-earlier-pods")
+					return
+				default:
+					ended.EarlierPodMayBeAlive = "the build's pods could not be asked about (" + askErr.Error() + ")"
+				}
+				if ended.EarlierPodMayBeAlive != "" {
+					logger.Info("not-rerun-beside-an-earlier-pod", lager.Data{"reason": ended.EarlierPodMayBeAlive})
+				}
 			}
 		}
 		// The interruption's record carries the word for the build it alone
 		// ended; the row is told of it for every other.
-		if !b.keepLostRunWord(logger, mayBeAlive, ended == nil) {
+		finish, aborted := b.keepLostRunWord(logger, mayBeAlive, ended == nil)
+		if !finish {
+			return
+		}
+		if aborted {
+			b.saveStatus(logger, atc.StatusAborted)
+			logger.Info("aborted")
 			return
 		}
 
@@ -577,20 +796,54 @@ func (b *engineBuild) finish(logger lager.Logger, err error, succeeded bool, fro
 		// be alive -- under a `try`, an attempt gone past, a hook -- keeps
 		// that word: another job of its Run may end interrupted, and the Run
 		// is not admitted again beside it.
-		if !b.keepLostRunWord(logger, false, true) {
+		finish, aborted := b.keepLostRunWord(logger, false, true)
+		if !finish {
+			return
+		}
+		if aborted {
+			// Aborted while it was asked about its pods: its user ended
+			// it, and an aborted build's Run is not admitted again.
+			b.saveStatus(logger, atc.StatusAborted)
+			logger.Info("aborted")
 			return
 		}
 		b.saveStatus(logger, atc.StatusSucceeded)
 		logger.Info("succeeded")
 
 	} else {
-		if !b.keepLostRunWord(logger, false, true) {
+		finish, aborted := b.keepLostRunWord(logger, false, true)
+		if !finish {
+			return
+		}
+		if aborted {
+			b.saveStatus(logger, atc.StatusAborted)
+			logger.Info("aborted")
 			return
 		}
 		b.saveStatus(logger, atc.StatusFailed)
 		logger.Info("failed")
 	}
 }
+
+// earlierPodsAskFor is how long a build that ends for a reason of its own
+// keeps asking about its pods when the question cannot be put, and
+// earlierPodsAskRetry how often it asks.
+var (
+	earlierPodsAskFor   = 2 * time.Minute
+	earlierPodsAskRetry = 5 * time.Second
+)
+
+// stoppedChildWait is how long a build waits, before it finishes, for the
+// child runs its steps asked to stop, and stoppedChildPoll how often it
+// looks at them.
+var (
+	stoppedChildWait = 2 * time.Minute
+	stoppedChildPoll = time.Second
+)
+
+// lostRunNoteRetry is how often a failed write of the build's lost run word
+// is made again.
+var lostRunNoteRetry = time.Second
 
 // lostExecutionsAbortInterval is how often a build that is asking whether its
 // executions are lost looks for an abort.
@@ -795,9 +1048,13 @@ func (b *engineBuild) closeLostExecutions(logger lager.Logger, ended *db.Interru
 		ended = &db.InterruptedBuild{Interruption: closed.Lost[0].Interruption}
 	}
 	if mayBeAlive {
+		// Written on the row for a build an interruption ends too: it may
+		// yet be finished some other way, by an abort that lands while its
+		// finish is held.
 		if ended != nil {
 			ended.CommandMayBeAlive = true
-		} else if !b.noteLostRunMayBeAlive(logger) {
+		}
+		if !b.noteLostRunMayBeAlive(logger) {
 			return ended, false
 		}
 	}

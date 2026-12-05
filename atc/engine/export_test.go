@@ -32,3 +32,29 @@ func SetLostExecutionsAbortInterval(d time.Duration) func() {
 	lostExecutionsAbortInterval = d
 	return func() { lostExecutionsAbortInterval = previous }
 }
+
+// SetEarlierPodsAsk overrides how long a build that ends for a reason of its
+// own keeps asking about its pods when the question fails, and how often,
+// and returns a func that restores them.
+func SetEarlierPodsAsk(retry, bound time.Duration) func() {
+	previousRetry, previousBound := earlierPodsAskRetry, earlierPodsAskFor
+	earlierPodsAskRetry, earlierPodsAskFor = retry, bound
+	return func() { earlierPodsAskRetry, earlierPodsAskFor = previousRetry, previousBound }
+}
+
+// SetStoppedChildWait overrides how long a build waits, before it finishes,
+// for the child runs its steps asked to stop, and how often it looks, and
+// returns a func that restores them.
+func SetStoppedChildWait(poll, bound time.Duration) func() {
+	previousPoll, previousBound := stoppedChildPoll, stoppedChildWait
+	stoppedChildPoll, stoppedChildWait = poll, bound
+	return func() { stoppedChildPoll, stoppedChildWait = previousPoll, previousBound }
+}
+
+// SetLostRunNoteRetry overrides how often a failed write of a build's lost
+// run word is made again, and returns a func that restores it.
+func SetLostRunNoteRetry(d time.Duration) func() {
+	previous := lostRunNoteRetry
+	lostRunNoteRetry = d
+	return func() { lostRunNoteRetry = previous }
+}

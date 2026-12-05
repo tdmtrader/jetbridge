@@ -206,6 +206,14 @@ type Build interface {
 	// LostRunMayBeAlive reads, from the database, whether the build was
 	// said to have left such a run: by this run of it or by a web before.
 	LostRunMayBeAlive() (bool, error)
+	// EndedRunExecutionPlans is the plans of the build's exact executions
+	// that are closed with an outcome, a stop or as never started: their
+	// commands are known to have ended. One closed as lost is not among
+	// them.
+	EndedRunExecutionPlans() (map[atc.PlanID]bool, error)
+	// OfPipelineRun reports whether the build is a build of a pipeline
+	// run: one whose terminal publication reads what the build says.
+	OfPipelineRun() bool
 
 	Variables(lager.Logger, creds.Secrets, creds.VarSourcePool) (vars.Variables, error)
 
@@ -1184,6 +1192,27 @@ func (b *build) IsAbortedInDB() (bool, error) {
 func (b *build) NoteLostRunMayBeAlive() error {
 	_, err := b.conn.Exec(`UPDATE builds SET lost_run_may_be_alive = true WHERE id = $1 AND NOT lost_run_may_be_alive`, b.id)
 	return err
+}
+
+func (b *build) OfPipelineRun() bool { return b.pipelineRunID != 0 }
+
+func (b *build) EndedRunExecutionPlans() (map[atc.PlanID]bool, error) {
+	rows, err := b.conn.Query(`SELECT e.plan_id FROM pipeline_run_executions e
+ JOIN pipeline_run_execution_closures c USING(execution_id,execution_fence)
+ WHERE e.build_id=$1 AND c.classification<>'lost'`, b.id)
+	if err != nil {
+		return nil, err
+	}
+	defer Close(rows)
+	ended := map[atc.PlanID]bool{}
+	for rows.Next() {
+		var plan string
+		if err := rows.Scan(&plan); err != nil {
+			return nil, err
+		}
+		ended[atc.PlanID(plan)] = true
+	}
+	return ended, rows.Err()
 }
 
 func (b *build) LostRunMayBeAlive() (bool, error) {
