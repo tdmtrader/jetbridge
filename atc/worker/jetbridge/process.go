@@ -36,9 +36,9 @@ const sidecarLogGrace = 2 * time.Second
 // test can shorten it.
 var execSidecarLogGrace = 5 * time.Second
 
-// sidecarFlushGrace is how long an exec step waits, once it has cancelled the
-// sidecar log streams still following, for them to end and close their
-// writers.
+// sidecarFlushGrace is how long a step waits, once it has cancelled the
+// sidecar log streams still following, for them to end: an exec step's close
+// their writers as they do, a step Job's are closed after (closeSidecarLogs).
 const sidecarFlushGrace = time.Second
 
 // waitWithGrace waits for wg, giving up after grace. It reports whether the

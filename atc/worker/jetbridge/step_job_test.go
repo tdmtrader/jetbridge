@@ -540,3 +540,25 @@ func TestWebImageIsTheWebContainersImage(t *testing.T) {
 		t.Error("an empty pod name is not an error")
 	}
 }
+
+// A native sidecar is an init container only in the pod spec. The kubelet
+// ends it when the pod ends, usually non-zero, and that is not the step's
+// setup failing: only an ordinary init container's exit is.
+func TestANativeSidecarsExitIsNotAFailedInitContainer(t *testing.T) {
+	always := corev1.ContainerRestartPolicyAlways
+	killed := corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 137}}
+	pod := &corev1.Pod{
+		Spec: corev1.PodSpec{InitContainers: []corev1.Container{{Name: "stage-inputs"}, {Name: "db", RestartPolicy: &always}}},
+		Status: corev1.PodStatus{InitContainerStatuses: []corev1.ContainerStatus{
+			{Name: "stage-inputs", State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{}}},
+			{Name: "db", State: killed},
+		}},
+	}
+	if name, _, failed := failedInitContainer(pod); failed {
+		t.Fatalf("the sidecar %q the kubelet ended was taken for a failed init container", name)
+	}
+	pod.Status.InitContainerStatuses[0].State = killed
+	if name, exit, failed := failedInitContainer(pod); !failed || name != "stage-inputs" || exit != 137 {
+		t.Fatalf("failedInitContainer = %q, %d, %v; want the ordinary init container that exited 137", name, exit, failed)
+	}
+}

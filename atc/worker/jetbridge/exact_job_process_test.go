@@ -24,6 +24,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -47,8 +48,10 @@ import (
 	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/concourse/concourse/artifactwire"
+	"github.com/concourse/concourse/atc"
 	"github.com/concourse/concourse/atc/db"
 	"github.com/concourse/concourse/atc/runtime"
+	"github.com/concourse/concourse/hangar"
 	"github.com/concourse/concourse/hangar/executioncontrol"
 	"github.com/concourse/concourse/hangar/output"
 )
@@ -192,6 +195,14 @@ var _ = Describe("An exact execution on the job step runtime", func() {
 		// pinnedNode is the node newWeb's execution control pins, as a Run's
 		// admission does. Nil is an execution the scheduler placed.
 		pinnedNode *runtime.ExecutionNode
+		// webStep, when set, changes the step newWeb's container runs and the
+		// config it runs under: a sidecar, a selected capture.
+		webStep func(*runtime.ContainerSpec, *Config)
+		// webBackend, when set, is the storage backend newWeb's container
+		// composes its pod with; a capture's step directory needs one.
+		webBackend func(Config) StorageBackend
+		// sidecarLogs are the step's writers for its sidecars' logs.
+		sidecarLogs map[string]io.Writer
 		// podWatches is how many watches are open on each pod, by name.
 		podWatches map[string]int
 		watchesMu  sync.Mutex
@@ -289,7 +300,7 @@ var _ = Describe("An exact execution on the job step runtime", func() {
 	// and reads its answer back from the node's artifact daemon.
 	run := func() *jobProcess {
 		stdout, stderr = &lockedBuffer{}, &lockedBuffer{}
-		pio := runtime.ProcessIO{Stdout: stdout, Stderr: stderr}
+		pio := runtime.ProcessIO{Stdout: stdout, Stderr: stderr, SidecarWriters: sidecarLogs}
 		if answers != nil {
 			pio.Stdin = strings.NewReader(`{"source":{"uri":"https://example.invalid/repo"}}`)
 		}
@@ -384,6 +395,9 @@ var _ = Describe("An exact execution on the job step runtime", func() {
 		}
 		webParams = nil
 		pinnedNode = nil
+		webStep = nil
+		webBackend = nil
+		sidecarLogs = nil
 		witnesses = nil
 		failStartWitnesses = 0
 
@@ -422,7 +436,7 @@ var _ = Describe("An exact execution on the job step runtime", func() {
 		newWeb = func() *Container {
 			config := jobRuntimeConfig()
 			metadata := db.ContainerMetadata{Type: stepKind, PipelineName: "p", JobName: "j", BuildName: "1", StepName: "s"}
-			web := newContainer("exact-job-handle", metadata, runtime.ContainerSpec{
+			spec := runtime.ContainerSpec{
 				Type:      stepKind,
 				Dir:       "/tmp/build/task",
 				ImageSpec: runtime.ImageSpec{ImageURL: "docker:///busybox"},
@@ -435,7 +449,16 @@ var _ = Describe("An exact execution on the job step runtime", func() {
 					Capability: "base-capability",
 					Node:       pinnedNode,
 				},
-			}, nil, clientset, config, "worker", nil, nil, nil, stepPodIdentities{}, false, false)
+			}
+			if webStep != nil {
+				webStep(&spec, &config)
+			}
+			var backend StorageBackend
+			if webBackend != nil {
+				backend = webBackend(config)
+			}
+			web := newContainer("exact-job-handle", metadata, spec, nil, clientset, config, "worker", nil, nil,
+				backend, stepPodIdentities{}, false, false)
 			web.envelopes = NewStepEnvelopes()
 			web.outputControls = staticOutputControls{control: ordered}
 			web.recordWitness = func(_ context.Context, witness executioncontrol.Acknowledgement) error {
@@ -508,6 +531,26 @@ var _ = Describe("An exact execution on the job step runtime", func() {
 		Eventually(done, 15*time.Second).Should(Receive(&finished))
 		Expect(finished.err).ToNot(HaveOccurred())
 		Expect(finished.result.ExitStatus).To(Equal(3))
+	})
+
+	// ADR-0014's owed end is a pause pod's: a pause container sleeps on after
+	// its step. A step Job's pod ended with its command, so nothing is owed
+	// and nothing marks it; the reaper's finish, which asks by that mark,
+	// never has a step Job's pod to end.
+	It("writes the exit status on its pod and never marks the pod's end owed", func() {
+		done := start()
+		Expect(fetch("tok-main")).To(Equal(http.StatusOK))
+		terminate(0, launcherRecord(0))
+		var finished waited
+		Eventually(done, 15*time.Second).Should(Receive(&finished))
+		Expect(finished.err).ToNot(HaveOccurred())
+
+		pod, err := clientset.CoreV1().Pods("test-ns").Get(ctx, mainPod, metav1.GetOptions{})
+		Expect(err).ToNot(HaveOccurred())
+		Expect(pod.Annotations).To(HaveKeyWithValue(exitStatusAnnotationKey, "0"))
+		Expect(pod.Annotations).ToNot(HaveKey(pauseFinishOwedAnnotationKey))
+		Expect(finishedPausePod(pod)).To(BeFalse())
+		Expect(owedAndRunning(pod)).To(BeFalse())
 	})
 
 	It("serves a launcher's retry by the same pod again without a second start", func() {
@@ -1721,6 +1764,244 @@ var _ = Describe("An exact execution on the job step runtime", func() {
 			Expect(finished.err).To(MatchError(ErrExactOutcomeUnresolved))
 			Expect(fetch("tok-main")).ToNot(Equal(http.StatusOK))
 			Expect(jobExists()).To(BeTrue())
+		})
+	})
+
+	// templatePod is the pod the Job controller makes of a Job's template,
+	// as the kubelet has it once main runs: every init container done, every
+	// native sidecar and main running.
+	templatePod := func(n int, job *batchv1.Job) *corev1.Pod {
+		pod := runningJobPod(nthJobPod(jobName, n), "node-1")
+		pod.Annotations = job.Spec.Template.Annotations
+		pod.Spec = *job.Spec.Template.Spec.DeepCopy()
+		pod.Spec.NodeName = "node-1"
+		for _, init := range pod.Spec.InitContainers {
+			status := corev1.ContainerStatus{Name: init.Name, State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{}}}
+			if init.RestartPolicy != nil && *init.RestartPolicy == corev1.ContainerRestartPolicyAlways {
+				status.State = corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}
+			}
+			pod.Status.InitContainerStatuses = append(pod.Status.InitContainerStatuses, status)
+		}
+		return pod
+	}
+
+	Describe("with a sidecar", func() {
+		var dbLog *closeRecordingBuffer
+
+		BeforeEach(func() {
+			dbLog = &closeRecordingBuffer{}
+			sidecarLogs = map[string]io.Writer{"db": dbLog}
+			webStep = func(spec *runtime.ContainerSpec, _ *Config) {
+				spec.Sidecars = []atc.SidecarConfig{{Name: "db", Image: "postgres:16"}}
+			}
+			container = newWeb()
+			podFor = templatePod
+		})
+
+		// endMain is main's exit in a pod whose sidecar the kubelet has not
+		// stopped yet: the pod is still Running.
+		endMain := func(exit int32, message string) {
+			followed(mainPod)
+			pod, err := clientset.CoreV1().Pods("test-ns").Get(ctx, mainPod, metav1.GetOptions{})
+			Expect(err).ToNot(HaveOccurred())
+			pod.Status.ContainerStatuses = []corev1.ContainerStatus{{
+				Name:  mainContainerName,
+				State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: exit, Message: message}},
+			}}
+			_, err = clientset.CoreV1().Pods("test-ns").Update(ctx, pod, metav1.UpdateOptions{})
+			Expect(err).ToNot(HaveOccurred())
+		}
+
+		It("records the outcome when the command exits, without waiting for the sidecar to stop", func() {
+			done := start()
+			pod, err := clientset.CoreV1().Pods("test-ns").Get(ctx, mainPod, metav1.GetOptions{})
+			Expect(err).ToNot(HaveOccurred())
+			Expect(pod.Spec.Containers).To(HaveLen(1), "the sidecar is a container beside main, so the pod never completes")
+			Expect(fetch("tok-main")).To(Equal(http.StatusOK))
+
+			endMain(4, launcherRecord(4))
+			var finished waited
+			Eventually(done, 15*time.Second).Should(Receive(&finished))
+			Expect(finished.err).ToNot(HaveOccurred())
+			Expect(finished.result.ExitStatus).To(Equal(4))
+			closed := classify()
+			Expect(closed.Classification).To(Equal(executioncontrol.ClassificationAuthoritativeFinish))
+			Expect(closed.Acknowledgement.Outcome.ExitCode).To(Equal(4))
+			Expect(jobExists()).To(BeTrue())
+		})
+
+		It("streams the sidecar's log to its writer and closes it once the step is over", func() {
+			done := start()
+			Expect(fetch("tok-main")).To(Equal(http.StatusOK))
+			terminate(0, launcherRecord(0))
+			var finished waited
+			Eventually(done, 15*time.Second).Should(Receive(&finished))
+			Expect(finished.err).ToNot(HaveOccurred())
+
+			Expect(dbLog.String()).To(Equal("fake logs"))
+			Expect(dbLog.Closed()).To(BeTrue(), "the sidecar's writer was left open: its last line is never saved")
+			Expect(stdout.String()).To(Equal("fake logs"), "the sidecar's log reached the command's")
+		})
+
+		It("does not take the sidecar the kubelet killed for a failed init container, and replaces a pod lost before its start", func() {
+			done := start()
+			followed(mainPod)
+			pod, err := clientset.CoreV1().Pods("test-ns").Get(ctx, mainPod, metav1.GetOptions{})
+			Expect(err).ToNot(HaveOccurred())
+			pod.Status.Phase, pod.Status.Reason = corev1.PodFailed, "Evicted"
+			pod.Status.ContainerStatuses = nil
+			for i := range pod.Status.InitContainerStatuses {
+				if pod.Status.InitContainerStatuses[i].Name == "db" {
+					pod.Status.InitContainerStatuses[i].State = corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 137}}
+				}
+			}
+			_, err = clientset.CoreV1().Pods("test-ns").Update(ctx, pod, metav1.UpdateOptions{})
+			Expect(err).ToNot(HaveOccurred())
+
+			Eventually(func() int { return fetch("tok-2") }, 10*time.Second, 50*time.Millisecond).Should(Equal(http.StatusOK))
+			terminatePod(nthJobPod(jobName, 2), 0, launcherRecord(0))
+			var finished waited
+			Eventually(done, 15*time.Second).Should(Receive(&finished))
+			Expect(finished.err).ToNot(HaveOccurred())
+			Expect(dbLog.Closed()).To(BeTrue())
+		})
+	})
+
+	// A capture-selected exact task on a step Job. Its pod ends by itself
+	// when the command does, so the capture's seal -- which waits for every
+	// container of the producing pod to have terminated -- needs nothing
+	// deleted, and nothing is: the pod stays, with its Job, for a web that
+	// resumes the step.
+	Describe("selected for capture", func() {
+		var deletes *atomic.Int32
+
+		BeforeEach(func() {
+			webStep = func(spec *runtime.ContainerSpec, config *Config) {
+				spec.Outputs = runtime.OutputPaths{"result": "/tmp/build/result"}
+				Expect(spec.ExecutionControl.SelectCapture(runtime.DurableOutputCapture{
+					Version: runtime.DurableOutputCaptureVersion, Identity: identity, Output: "result",
+					SourceControlGrant: "source-control-grant", CaptureDeadline: time.Now().Add(time.Hour),
+					Node: "node-1", NodeUID: executioncontrol.NodeUID(harnessNodeUID),
+				})).To(Succeed())
+				config.ArtifactDaemonResolveCapabilityKey = capKey()
+				config.ArtifactHelperImage = "busybox:latest"
+				config.ArtifactDaemonPort = 7780
+				config.OutputPlaneEnabled = true
+			}
+			webBackend = func(config Config) StorageBackend { return NewDaemonSetBackend(config, nil, nil, nil) }
+			container = newWeb()
+			podFor = templatePod
+			deletes = countDeletes(clientset)
+		})
+
+		// hold is the capture control init's half: it binds the capture's
+		// step directory to the pod it runs in before main may start.
+		hold := func(pod string) {
+			warrant, err := harness.Client.MintGrant(hangar.PurposeControlCapture, "hold", identity)
+			Expect(err).ToNot(HaveOccurred())
+			_, err = postHold(harness.Endpoint, string(warrant), output.CaptureHoldRequest{
+				ProtocolVersion: output.ProtocolVersion, Execution: identity, Output: "result",
+				PodUID: executioncontrol.PodUID("uid-" + pod),
+			})
+			Expect(err).ToNot(HaveOccurred())
+		}
+		// everyWriterStopped is the question the node's seal asks of the
+		// producing pod (outputplane.PodTerminated), asked of the fake API
+		// server: the daemon here runs standalone and is told the answer.
+		everyWriterStopped := func(name string) bool {
+			pod, err := clientset.CoreV1().Pods("test-ns").Get(ctx, name, metav1.GetOptions{})
+			if apierrors.IsNotFound(err) {
+				return true
+			}
+			Expect(err).ToNot(HaveOccurred())
+			return pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed
+		}
+		seal := func(pod string) (output.CaptureSealResult, error) {
+			return harness.Client.Seal(ctx, output.CaptureSealRequest{
+				ProtocolVersion: output.ProtocolVersion, Execution: identity, Output: "result",
+				PodUID: executioncontrol.PodUID("uid-" + pod),
+			})
+		}
+		// runToOutcome runs the captured task to its recorded outcome.
+		runToOutcome := func() {
+			done := start()
+			hold(mainPod)
+			Expect(fetch("tok-main")).To(Equal(http.StatusOK))
+			Expect(everyWriterStopped(mainPod)).To(BeFalse())
+			terminate(0, launcherRecord(0))
+			var finished waited
+			Eventually(done, 15*time.Second).Should(Receive(&finished))
+			Expect(finished.err).ToNot(HaveOccurred())
+			Expect(finished.result.ExitStatus).To(BeZero())
+		}
+
+		It("carries the capture control init and the step directory on the Job's pod", func() {
+			run()
+			job, err := clientset.BatchV1().Jobs("test-ns").Get(ctx, jobName, metav1.GetOptions{})
+			Expect(err).ToNot(HaveOccurred())
+			var inits []string
+			for _, init := range job.Spec.Template.Spec.InitContainers {
+				inits = append(inits, init.Name)
+			}
+			Expect(inits).To(ContainElement(controlInitName))
+			Expect(job.Spec.Template.Annotations).To(HaveKeyWithValue(captureStepAnnotation, container.containerSpec.ExecutionControl.Capture.Directory()))
+		})
+
+		It("is sealed once its pod has ended by itself, with nothing deleted", func() {
+			runToOutcome()
+
+			Expect(classify().Classification).To(Equal(executioncontrol.ClassificationAuthoritativeFinish))
+			Expect(deletes.Load()).To(BeZero(), "the web deleted something of a finished captured step")
+			Expect(jobExists()).To(BeTrue())
+			Expect(everyWriterStopped(mainPod)).To(BeTrue(), "the pod did not end with its command; the seal would wait for its deadline")
+			Expect(os.WriteFile(filepath.Join(harness.TerminationsDir, "uid-"+mainPod), nil, 0o600)).To(Succeed())
+			Eventually(func() (output.StepMarkerState, error) {
+				sealed, err := seal(mainPod)
+				return sealed.Marker.State, err
+			}, 30*time.Second, 100*time.Millisecond).Should(Equal(output.StepSealed))
+
+			// A web that restarts resumes the Job and reports the node's
+			// outcome; the pod that witnessed it is still there.
+			resumed := restartWeb()
+			var again waited
+			Eventually(resumed, 15*time.Second).Should(Receive(&again))
+			Expect(again.err).ToNot(HaveOccurred())
+			Expect(again.result.ExitStatus).To(BeZero())
+			Expect(deletes.Load()).To(BeZero())
+		})
+
+		It("reports the outcome from the capture's node when the pod is gone before a web resumes the Job", func() {
+			runToOutcome()
+			// The pod garbage collector takes the terminal pod.
+			Expect(clientset.Tracker().Delete(schema.GroupVersionResource{Version: "v1", Resource: "pods"}, "test-ns", mainPod)).To(Succeed())
+
+			resumed := restartWeb()
+			var again waited
+			Eventually(resumed, 15*time.Second).Should(Receive(&again))
+			Expect(again.err).ToNot(HaveOccurred())
+			Expect(again.result.ExitStatus).To(BeZero())
+			Expect(jobExists()).To(BeTrue())
+		})
+
+		It("asks the node its pod was on whether the source is held, before replacing a pod lost before its start", func() {
+			classifier := &heldClassifier{class: captureClassUnmanaged}
+			container.captureClass = classifier
+			done := start()
+			followed(mainPod)
+			pod, err := clientset.CoreV1().Pods("test-ns").Get(ctx, mainPod, metav1.GetOptions{})
+			Expect(err).ToNot(HaveOccurred())
+			pod.Status.Phase, pod.Status.Reason = corev1.PodFailed, "Evicted"
+			pod.Status.ContainerStatuses = nil
+			_, err = clientset.CoreV1().Pods("test-ns").Update(ctx, pod, metav1.UpdateOptions{})
+			Expect(err).ToNot(HaveOccurred())
+
+			Eventually(func() int { return fetch("tok-2") }, 10*time.Second, 50*time.Millisecond).Should(Equal(http.StatusOK))
+			Expect(classifier.nodes).To(Equal([]string{"node-1"}), "the ledger was asked on no node, which production refuses")
+			Expect(classifier.asked).To(Equal([]string{container.containerSpec.ExecutionControl.Capture.Directory()}))
+			terminatePod(nthJobPod(jobName, 2), 0, launcherRecord(0))
+			var finished waited
+			Eventually(done, 15*time.Second).Should(Receive(&finished))
+			Expect(finished.err).ToNot(HaveOccurred())
 		})
 	})
 

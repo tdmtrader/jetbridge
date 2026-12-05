@@ -157,11 +157,11 @@ func (c *Container) stepOfOtherRuntime(ctx context.Context, nodeName string, ref
 }
 
 // classifyOtherRuntimeExecution asks the node the other runtime's pod is on,
-// or failing a pod with a node, the node the Run pinned the execution to.
+// or failing a pod with a node, the node the Run bound the execution to.
 func (c *Container) classifyOtherRuntimeExecution(ctx context.Context, nodeName string) (executioncontrol.ClassifyResult, error) {
 	control := c.containerSpec.ExecutionControl
-	if nodeName == "" && control.Node != nil {
-		nodeName = control.Node.Name
+	if bound := boundExecutionNode(control); nodeName == "" && bound != nil {
+		nodeName = bound.Name
 	}
 	if nodeName == "" {
 		return executioncontrol.ClassifyResult{}, errors.New("the step has no node to ask")

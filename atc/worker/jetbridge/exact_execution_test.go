@@ -1172,10 +1172,13 @@ type heldClassifier struct {
 	class string
 	err   error
 	asked []string
+	// nodes is the node each question was put to.
+	nodes []string
 }
 
-func (classifier *heldClassifier) CaptureClass(_ context.Context, handle, _ string) (string, error) {
+func (classifier *heldClassifier) CaptureClass(_ context.Context, handle, node string) (string, error) {
 	classifier.asked = append(classifier.asked, handle)
+	classifier.nodes = append(classifier.nodes, node)
 
 	return classifier.class, classifier.err
 }
