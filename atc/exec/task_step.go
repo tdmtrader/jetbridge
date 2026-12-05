@@ -352,6 +352,16 @@ func (step *TaskStep) run(ctx context.Context, state RunState, delegate TaskDele
 
 	result, runErr := process.Wait(ctx)
 
+	// A run that was interrupted leaves nothing behind it: its outputs and
+	// caches are part of a pod that is gone, and the step may be run again
+	// (RepeatInterruptedStep) against this same state. Registering them
+	// would put the lost run's output in place of an input of the same
+	// name, and the repeat would read that instead of what the task was
+	// given.
+	if _, interrupted := runtime.InterruptionOf(runErr); interrupted {
+		return false, runErr
+	}
+
 	// A Run producer's outputs reach later steps only as its published
 	// result, through an in-Run result input; none is a build artifact.
 	if step.plan.RunResult == nil {
