@@ -78,6 +78,12 @@ Build ─ step ──▶ Composition call ──1:n──▶ Composition iterati
   beside one that ended saying a lost run of it may be alive. The service
   answers with that run (`Result.Earlier`) and admits nothing; a call that
   already has its run re-attaches regardless.
+  An attempt that a later one has followed is over: a call also names the
+  calls of the later attempts (`Request.Before`), and once one of them has a
+  run the service admits nothing for the earlier call that it does not
+  already have (`Result.Superseded`). A plan run again from the top by a web
+  that restarted re-attaches the earlier attempt and starts nothing beside
+  the later attempt's run.
 
 ## Invariants the store enforces
 
