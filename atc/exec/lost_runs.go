@@ -46,3 +46,30 @@ func noteLostRun(ctx context.Context, err error) error {
 	}
 	return err
 }
+
+// noteUnsettledLostRuns asks about each run a step lost that nothing has
+// shown dead, as the step ends with err, and tells the build's LostRuns of
+// one that may still be alive. It changes nothing of how the step ended.
+//
+// A step that was cancelled waits on no pod: its runs were not shown dead,
+// and are told as such. An err that already says a run may be alive has
+// asked.
+func noteUnsettledLostRuns(ctx context.Context, unsettled []error, err error) {
+	if len(unsettled) == 0 || errors.Is(err, runtime.ErrEarlierRunMayBeAlive) {
+		return
+	}
+	lostRuns, ok := ctx.Value(lostRunsKey{}).(*LostRuns)
+	if !ok {
+		return
+	}
+	if ctx.Err() != nil {
+		lostRuns.mayBeAlive.Store(true)
+		return
+	}
+	for _, lost := range unsettled {
+		if runtime.ConfirmLostRunDead(ctx, lost) != nil {
+			lostRuns.mayBeAlive.Store(true)
+			return
+		}
+	}
+}
