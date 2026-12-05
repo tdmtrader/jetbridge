@@ -51,24 +51,34 @@ interrupted.
   never scheduled waits out the scheduling timeout and ends the same way.
 - **One command at a time.** The earlier run's Job (`job` step runtime) or
   pause pod (`exec` step runtime) is deleted, without force, and the repeat
-  runs only once that run is known dead: its pod is terminal; or its pod has
-  left the API, which an unforced deletion does only when the kubelet
-  confirms the containers ended; or its Node object no longer exists. Only a
-  terminal pod or one whose node is gone is removed by force. A pod that has
-  not ended after its termination grace and fifteen seconds, on a node that
-  still exists, is left as it is and the step is not run again: it ends
-  errored and says the node may still be running the command.
+  runs only once that run is known dead: its pod is terminal, or its pod has
+  left the API. Both are Kubernetes' word, never the web's own judgement of
+  the node. A pod leaves the API when its kubelet confirms the containers
+  ended; when it was never bound to a node; when Kubernetes' pod garbage
+  collector removes the pod of a node that no longer exists; or when an
+  operator forces it. The web forces away only a terminal pod, which runs
+  nothing. A missing Node object is not taken as proof: deleting the object
+  stops no machine. A pod that is neither terminal nor gone after two minutes
+  is left as it is and the step is not run again: it ends errored and says
+  the node may still be running the command.
 - **A repeat that was not started keeps the cause.** In each of those cases,
   and when what the earlier run left cannot be removed, the step's error is
   still the interruption (`runtime.InterruptionOf`), with why the repeat did
   not run.
-- **Whose Job it is.** The repeat has the same handle, names and step
-  directory as the run it replaces. Each run of a repeat has an ID of its
+- **Whose Job it is.** The repeat has the same handle and the same Job and
+  pod name as the run it replaces. Each run of a repeat has an ID of its
   own, carried on its Job or pod, and a repeat replaces any Job or pod that
   does not carry its ID, whatever repeat number that one has: a web that
   restarted counts from 1 again. A step that runs inside another (a task's
-  image check) has repeats of its own and never the outer step's. The lost
-  run's step directory is deleted from a lost node that still answers.
+  image check) has repeats of its own and never the outer step's.
+- **A step directory of its own.** A first run writes `steps/<handle>` on
+  its node, as before. Each repeat writes `steps/<handle>.repeat-<id>`, and
+  its pod says so in the annotation `concourse.ci/step-directory`. Only a
+  run that finished files its outputs, under the directory it wrote, so a
+  later step is told to resolve the finished run's directory and no other.
+  What an interrupted run left is under a name nothing asks for. It is
+  deleted from a lost node that still answers, as disk hygiene; where that
+  fails, the node's sweeper removes it.
 - **A check.** A check runs its command again inside the step, holding the
   check lock and past the interval gate it passed once, and tells the
   resource's scope the check ended once, when the step ends. Run again from
@@ -96,10 +106,33 @@ state only. That state says the pod was being taken, not that its command has
 ended: a pause pod being deleted on a node that stopped answering is an
 interruption while the command may still run. So the repeat does not take the
 interruption as the proof. It deletes the earlier pod without force and runs
-only when the pod is terminal, has left the API, or has no node left to run
-on; it never forces away a pod whose node still exists, and when it cannot
-show the first command dead it does not run. The repeat is a second command,
-never a second copy of a live one.
+only when the pod is terminal or has left the API; it never forces away a pod
+that is not terminal, and when Kubernetes has not said the first command is
+dead it does not run. The repeat is a second command, never a second copy of
+a live one, to the extent Kubernetes knows.
+
+The web does not judge the node itself. An earlier version took a missing
+Node object as proof and forced the pod away. A Node object can be deleted
+while its machine runs on, cut off from the API server, and its containers
+with it. The web now waits for the pod to become terminal or leave the API.
+
+The wait is two minutes because of the machine that is taken with no notice:
+a spot VM killed before its kubelet wrote anything. Its pod stays Running in
+the API until the cloud's controller deletes the Node object and the pod
+garbage collector removes the pod. The collector runs every 20 seconds,
+quarantines a node it finds missing for 40 seconds, and removes its pods on
+the next pass: up to 80 seconds after the Node object went
+(kube-controller-manager `podgc`: `gcCheckPeriod`, `quarantineTime`). A pod
+deleted on a live node needs its 30-second termination grace. Two minutes
+covers both with margin.
+
+**The limit that remains.** The pod garbage collector removes the pods of a
+node whose Node object is gone without asking the machine. If someone deletes
+a Node object by hand while its machine still runs, the collector removes the
+pod, the web sees the pod gone, and the repeat runs beside a command that may
+still be alive. Nothing inside Kubernetes tells that case from a machine that
+is gone. An operator who removes a Node object must have stopped the machine
+first.
 
 What the proof does not cover is what the first command did before it died. A
 put may have pushed; a task may have deployed. The owner ruled that the
@@ -120,15 +153,28 @@ outcome is asked of the ledger, not inferred.
 - The repeat count is held in memory by the running step. A web that restarts
   mid-step resumes the step with a new budget.
 - A node that stops answering without being removed leaves its pod neither
-  terminal nor gone. The step waits out the grace and ends errored; nothing
-  is repeated until the Node object is deleted. On clouds that remove a
-  preempted node this is the short window before removal.
+  terminal nor gone. The step waits two minutes and ends errored. On clouds
+  that remove a preempted node, the Node object goes and the pod garbage
+  collector removes the pod within the wait.
+- A Node object deleted by hand while its machine still runs leads the pod
+  garbage collector to remove the pod, and the repeat then runs beside a
+  command that may still be alive (above).
 - Each run has the step's own `timeout:`; three runs can take three times as
   long as one.
 - A lost node that is unreachable when the repeat is set up keeps the lost
   run's partial step directory until the daemon's sweeper removes it. If the
-  node comes back with its disk first, its daemon serves that directory for
-  the step's key ahead of a peer's copy.
+  node comes back with its disk first, that directory is still there and
+  nothing reads it: the repeat's outputs are under the repeat's directory,
+  which the returned node fetches from a peer like any output it does not
+  hold.
+- The artifact daemon's sweeper learns a repeat's directory from the pod
+  annotation. A daemon older than this change does not read it and may sweep
+  the directory of a repeat that has run longer than the sweep TTL, so the
+  daemons are upgraded with the web.
+- A web that restarts mid-step runs the step with no repeat. If it finds a
+  repeat's Job or pod it takes that pod's step directory. If it finds none
+  and makes a pod, that pod writes `steps/<handle>`, as a restarted step
+  always has.
 - A node that stops answering while its pod still reads Running is not an
   interruption until Kubernetes deletes or fails the pod (phase 1's limit),
   so nothing is repeated until then.

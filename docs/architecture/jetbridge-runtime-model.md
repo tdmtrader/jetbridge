@@ -117,19 +117,34 @@ a repeat spends no attempt; the runtime only does what the repeat needs:
 
 - **The earlier run is known dead first.** The lost run's Job (job step
   runtime) or pause pod (exec step runtime) is deleted by UID, without force.
-  The repeat goes on only when the earlier pod is terminal, or has left the
-  API, or its Node object no longer exists; a terminal pod and one whose node
-  is gone are then removed with no grace. A pod that is still there after
-  its termination grace plus fifteen seconds, on a node that still exists, is
-  never forced away: the repeat is not started and the step ends errored,
-  saying the node may still be running the command.
-- **The repeat is told apart by its ID.** It has the same handle, Job and pod
-  name and step directory. Its Job or pod is labelled
+  The repeat goes on only when the earlier pod is terminal or has left the
+  API. Kubernetes decides both: the kubelet confirms the containers ended,
+  or the pod garbage collector removes the pod of a node that no longer
+  exists (within about 80 seconds of the Node object going), or an operator
+  forces the pod. The web removes with no grace only a terminal pod, and
+  does not take a missing Node object as proof of anything. A pod that is
+  neither terminal nor gone after two minutes is never forced away: the
+  repeat is not started and the step ends errored, saying the node may still
+  be running the command. A Node object deleted by hand while its machine
+  runs is the case this cannot see: the collector removes the pod and the
+  repeat runs.
+- **The repeat is told apart by its ID.** It has the same handle and the same
+  Job and pod name. Its Job or pod is labelled
   `concourse.ci/interruption-repeat=<n>` and
   `concourse.ci/interruption-repeat-id=<id>`; the ID is unique to that run in
   that web process, and a repeat replaces any Job or pod without its ID. A
-  step run inside another has its own repeats, not the outer step's. The lost
-  run's step directory is deleted from a lost node that still answers.
+  step run inside another has its own repeats, not the outer step's.
+- **The repeat writes a step directory of its own.** A first run's is
+  `steps/<handle>`; a repeat's is `steps/<handle>.repeat-<id>`, named on its
+  Job and pod by the annotation `concourse.ci/step-directory`. Its volumes,
+  its fetched inputs, its answer and its recorded outputs are all under that
+  name; the volume keys (`<handle>-output-<name>`) are unchanged and are
+  filed, by the run that finished, at the directory it wrote. The lost run's
+  directory is a key no step is told to resolve. It is deleted from a lost
+  node that still answers and otherwise left to that node's sweeper, which
+  spares a directory while a pod that names it is on the node. A web that
+  restarts and finds a repeat's Job or pod reads the directory from the
+  annotation. The Reaper deletes a repeat's directory with the container's.
 - **The repeat keeps off the lost nodes when another node can take it.** Its
   pod carries a required node affinity term, `metadata.name NotIn` each node
   that took an earlier run. A node can take it when it exists, is Ready and
