@@ -1542,6 +1542,36 @@ var _ = Describe("TaskStep", func() {
 			})
 		})
 
+		Context("when the task's pod is lost while its command runs", func() {
+			var upstream *runtimetest.Volume
+
+			BeforeEach(func() {
+				// The task reads an artifact and declares an output of the
+				// same name, as a task that changes its input in place does.
+				upstream = runtimetest.NewVolume("upstream")
+				repo.RegisterArtifact("some-output", upstream, false)
+				taskPlan.Config.Inputs = []atc.TaskInputConfig{{Name: "some-output", Path: "some-output-configured-path"}}
+				declareOneOutput()
+				chosenContainer.ProcessDefs[0].Stub.Do = func(context.Context, *runtimetest.Process) error {
+					return runtime.NewInterruptionError(runtime.Interruption{
+						Reason: runtime.InterruptionPreempted, Pod: "task-pod", Node: "spot-1", CommandStarted: true,
+					}, errors.New("pod gone"))
+				}
+			})
+
+			It("returns the interruption", func() {
+				_, interrupted := runtime.InterruptionOf(stepErr)
+				Expect(interrupted).To(BeTrue())
+				Expect(stepOk).To(BeFalse())
+			})
+
+			It("leaves the artifact the task was given in place, for the run that repeats it", func() {
+				artifact, _, found := repo.ArtifactFor("some-output")
+				Expect(found).To(BeTrue())
+				Expect(artifact).To(BeIdenticalTo(upstream))
+			})
+		})
+
 		Context("when sidecars are configured", func() {
 			BeforeEach(func() {
 				sidecarYAML := `
