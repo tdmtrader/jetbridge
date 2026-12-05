@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -64,7 +65,8 @@ func (cmd *RunCommand) stepEnvelopeURL() (*url.URL, error) {
 // validateStepChannel is the step channel's rules on the flags alone, under
 // the job step runtime.
 //
-// The listener's port must be one the web can bind beside its others. And a
+// The listener's port must be one the web can bind beside its others: every
+// other listener this command binds is named here. And a
 // web whose step envelope URL is https stamps its trust anchor into every
 // step Job, so the key that anchor is derived from must be one every replica
 // and every restart of the web shares: a session signing key `concourse web`
@@ -82,6 +84,7 @@ func (cmd *RunCommand) validateStepChannel() error {
 		{"--bind-port", cmd.BindPort},
 		{"--tls-bind-port", cmd.TLSBindPort},
 		{"--debug-bind-port", cmd.DebugBindPort},
+		{"--prometheus-bind-port", cmd.prometheusBindPort()},
 	} {
 		if other.port == port {
 			return fmt.Errorf("--kubernetes-step-channel-bind-port and %s are both %d: the step channel has a listener of its own; give one of them another port", other.flag, port)
@@ -97,6 +100,19 @@ func (cmd *RunCommand) validateStepChannel() error {
 			"process that created it. Give every web the same key with --session-signing-key")
 	}
 	return nil
+}
+
+// prometheusBindPort is the port of the Prometheus metrics listener, or zero
+// when the web has none or its flag names no port number.
+func (cmd *RunCommand) prometheusBindPort() uint16 {
+	if !cmd.Metrics.Prometheus.IsConfigured() {
+		return 0
+	}
+	port, err := strconv.ParseUint(cmd.Metrics.Prometheus.BindPort, 10, 16)
+	if err != nil {
+		return 0
+	}
+	return uint16(port)
 }
 
 // stepChannelAuthority is this web's step channel authority, derived once
@@ -157,23 +173,49 @@ func (cmd *RunCommand) stepChannelRoutes() http.Handler {
 // stepChannelServer runs the step channel's listener as a member of the web:
 // it listens when the web starts, fails the web if it cannot, and drains
 // with the web's other servers when the web is told to stop.
+//
+// A web whose step envelope URL is plain HTTP sends no step pod to the
+// listener, and is not kept from starting by it: where no certificate can be
+// made for that URL's host, or the web has no session signing key, it starts
+// as it did before there was a step channel, without the listener, and says
+// so (stepChannelNotServed).
 func (cmd *RunCommand) stepChannelServer(logger lager.Logger) (ifrit.Runner, error) {
-	authority, err := cmd.stepChannelAuthority()
-	if err != nil {
-		return nil, err
-	}
+	logger = logger.Session("step-channel")
 	envelope, err := cmd.stepEnvelopeURL()
 	if err != nil {
 		return nil, err
 	}
+	authority, err := cmd.stepChannelAuthority()
+	if err != nil {
+		if envelope.Scheme != "https" {
+			return stepChannelNotServed{logger: logger, reason: err}, nil
+		}
+		return nil, err
+	}
 	return &stepChannelServer{
-		logger:        logger.Session("step-channel"),
+		logger:        logger,
 		headerTimeout: stepChannelHeaderTimeout,
 		address:       net.JoinHostPort(cmd.BindIP.String(), fmt.Sprint(cmd.Kubernetes.StepChannelBindPort)),
 		handler:       cmd.stepChannelRoutes(),
 		authority:     authority,
 		scheme:        envelope.Scheme,
 	}, nil
+}
+
+// stepChannelNotServed stands in for the listener in a web that sends no
+// step pod to it and cannot make its certificate. It logs why once.
+type stepChannelNotServed struct {
+	logger lager.Logger
+	reason error
+}
+
+func (s stepChannelNotServed) Run(signals <-chan os.Signal, ready chan<- struct{}) error {
+	s.logger.Error("step-channel-not-listening", s.reason, lager.Data{
+		"consequence": "no step pod is sent to the step channel while --kubernetes-step-envelope-url is plain HTTP; it cannot be https until this is put right",
+	})
+	close(ready)
+	<-signals
+	return nil
 }
 
 type stepChannelServer struct {
