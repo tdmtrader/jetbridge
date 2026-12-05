@@ -34,6 +34,15 @@ pod, or a running step Job, is reused only after it passes the privilege rule
 again (re-admission, privilege only); one refused is deleted and its step
 fails, except an exact execution's, which is left in place.
 
+A looked-up container is what `fly intercept` is served from. On the exec
+step runtime the web execs the intercept's command into the step's live pause
+pod. On the job step runtime the web takes no intercept: the container's
+runtime refuses it from the web's configuration alone, whichever runtime made
+the pod and whether or not the web holds an exec transport, so the API answers
+409 with the refusal before it opens a session, and a looked-up container's
+`Run` returns the same refusal without reading the pod. The refusal names the
+step namespace and the `concourse.ci/handle` label for `kubectl exec`.
+
 ## Pause pod and replacement
 
 This is the `exec` step runtime, for every step under it. Under `job` no step
