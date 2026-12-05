@@ -10,8 +10,8 @@ package jetbridge
 // the only path that removes a pod whose command had started so that the
 // command can be run again, and it is taken only for a container whose spec
 // carries a Repeat: a task, a get, a put or a check the engine decided to
-// repeat. It removes that pod by force only once the earlier run is known
-// dead (awaitInterruptedPodDead), and it loosens nothing for
+// repeat. It removes by force only a pod that is terminal
+// (awaitInterruptedPodDead), and it loosens nothing for
 // recreatePausePod, which still refuses once the exec transport has carried a
 // byte.
 
@@ -43,10 +43,24 @@ const repeatLabelKey = "concourse.ci/interruption-repeat"
 const repeatIDLabelKey = "concourse.ci/interruption-repeat-id"
 
 // interruptedRunGrace is how long a repeat waits for the earlier run to be
-// known dead (awaitInterruptedPodDead). A pod that was deleted on a node that
-// is still there may run its command through its termination grace. A
-// variable so a test can shorten it.
-var interruptedRunGrace = time.Duration(stepJobTerminationGrace+15) * time.Second
+// known dead (awaitInterruptedPodDead). It covers the two ways a pod that is
+// not yet terminal leaves the API without anyone at the web forcing it:
+//
+//   - a pod deleted on a node that is still there runs its command through
+//     its termination grace (stepJobTerminationGrace) before the kubelet
+//     confirms its end;
+//   - a pod on a machine that was taken with no notice (a spot VM killed
+//     before its kubelet wrote anything) is removed by Kubernetes' pod
+//     garbage collector once the cloud's controller has deleted the Node
+//     object. The collector runs every 20 seconds, holds a node it finds
+//     missing in quarantine for 40 seconds, and removes the node's pods on
+//     the first pass after that (kube-controller-manager, podgc:
+//     gcCheckPeriod, quarantineTime): up to 80 seconds after the Node object
+//     went.
+//
+// Two minutes is that worst case and half as much again. A variable so a test
+// can shorten it.
+var interruptedRunGrace = 2 * time.Minute
 
 // interruptedRunRemoval bounds the wait for a dead pod removed outright to
 // leave the API.
@@ -166,22 +180,36 @@ func (c *Container) discardInterruptedRun(ctx context.Context, logger lager.Logg
 // an interruption while its command still runs. The earlier run is known
 // dead only when
 //
-//   - its pod is terminal (Succeeded or Failed): no container of it runs; or
-//   - its pod has left the API. It was deleted without force, and such a
-//     deletion completes only when the pod's kubelet confirms the containers
-//     ended; or
-//   - its Node object no longer exists (or it was never bound to one): there
-//     is no kubelet to run it.
+//   - its pod is terminal (Succeeded or Failed): Kubernetes says no container
+//     of it runs. The kubelet wrote that, or the pod garbage collector did on
+//     its way to removing the pod of a node that no longer exists; or
+//   - its pod has left the API. The web deleted it without force, so
+//     Kubernetes removed it: the pod's kubelet confirmed the containers
+//     ended; or the pod was never bound to a node, and the API server removes
+//     such a pod at once; or Kubernetes' pod garbage collector removed the
+//     pod of a node that no longer exists; or an operator forced it away.
 //
-// In the first and the last case what is left is an object, and it is removed
-// with no grace. Otherwise the pod is waited on for interruptedRunGrace, and
-// if none of the three came true it is left as it is, never forced, and the
-// repeat is refused: the node still exists and may still be running the
-// command.
+// The web takes Kubernetes' word (or the operator's) in both and makes no
+// judgement of its own about the node. In particular a Node object that no
+// longer exists is not proof: deleting the object stops no machine, and a
+// machine cut off from the API server goes on running its containers. A pod
+// on such a node is waited on like any other.
+//
+// A terminal pod is an object with nothing running, and is removed with no
+// grace. No other pod is ever forced. One that is neither terminal nor gone
+// after interruptedRunGrace is left as it is and the repeat is refused: its
+// node may still be running the command.
+//
+// What this cannot see: Kubernetes itself removes the pods of a node whose
+// Node object is gone, without asking the machine. A Node object deleted by
+// hand while its machine still runs therefore ends with the pod removed and
+// the repeat run beside a command that may still be alive. Nothing inside
+// Kubernetes tells that case from a machine that is gone.
 func (c *Container) awaitInterruptedPodDead(ctx context.Context, logger lager.Logger, lost *corev1.Pod) error {
 	pods := c.clientset.CoreV1().Pods(c.config.Namespace)
 	graceEnds := time.Now().Add(interruptedRunGrace)
 	var removalEnds time.Time
+	poll := 50 * time.Millisecond
 	for {
 		pod, err := pods.Get(ctx, lost.Name, metav1.GetOptions{})
 		if apierrors.IsNotFound(err) || (err == nil && pod.UID != lost.UID) {
@@ -191,12 +219,8 @@ func (c *Container) awaitInterruptedPodDead(ctx context.Context, logger lager.Lo
 			return fmt.Errorf("waiting for pod %s of the earlier run to end: %w", lost.Name, err)
 		}
 		if removalEnds.IsZero() {
-			dead, why, err := c.podKnownDead(ctx, pod)
-			if err != nil {
-				return err
-			}
-			if dead {
-				logger.Info("removing-dead-interrupted-pod", lager.Data{"pod": pod.Name, "node": pod.Spec.NodeName, "why": why})
+			if podTerminal(pod) {
+				logger.Info("removing-terminal-interrupted-pod", lager.Data{"pod": pod.Name, "node": pod.Spec.NodeName, "phase": string(pod.Status.Phase)})
 				noGrace := int64(0)
 				uid := pod.UID
 				err := pods.Delete(ctx, pod.Name, metav1.DeleteOptions{
@@ -210,9 +234,9 @@ func (c *Container) awaitInterruptedPodDead(ctx context.Context, logger lager.Lo
 			}
 			if time.Now().After(graceEnds) {
 				logger.Info("interrupted-pod-may-be-alive", lager.Data{"pod": pod.Name, "node": pod.Spec.NodeName, "phase": string(pod.Status.Phase)})
-				return fmt.Errorf("%w: pod %s of the earlier run has not ended after %s and its node %s still exists: "+
+				return fmt.Errorf("%w: pod %s of the earlier run, on node %s, has not ended and has not left the API after %s: "+
 					"the node may still be running the command, so the pod is left as it is and nothing is run beside it",
-					runtime.ErrRepeatNotStarted, pod.Name, interruptedRunGrace, pod.Spec.NodeName)
+					runtime.ErrRepeatNotStarted, pod.Name, pod.Spec.NodeName, interruptedRunGrace)
 			}
 		} else if time.Now().After(removalEnds) {
 			return fmt.Errorf("pod %s of the earlier run is still present %s after its removal", lost.Name, interruptedRunRemoval)
@@ -220,27 +244,17 @@ func (c *Container) awaitInterruptedPodDead(ctx context.Context, logger lager.Lo
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-time.After(100 * time.Millisecond):
+		case <-time.After(poll):
+		}
+		if poll < time.Second {
+			poll *= 2
 		}
 	}
 }
 
-// podKnownDead reports whether no container of pod can be running, and why.
-func (c *Container) podKnownDead(ctx context.Context, pod *corev1.Pod) (bool, string, error) {
-	if pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
-		return true, "the pod is terminal", nil
-	}
-	if pod.Spec.NodeName == "" {
-		return true, "the pod was never bound to a node", nil
-	}
-	_, err := c.clientset.CoreV1().Nodes().Get(ctx, pod.Spec.NodeName, metav1.GetOptions{})
-	if apierrors.IsNotFound(err) {
-		return true, "the pod's node no longer exists", nil
-	}
-	if err != nil {
-		return false, "", fmt.Errorf("reading node %s of the earlier run's pod %s: %w", pod.Spec.NodeName, pod.Name, err)
-	}
-	return false, "", nil
+// podTerminal reports whether Kubernetes says no container of pod runs.
+func podTerminal(pod *corev1.Pod) bool {
+	return pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed
 }
 
 // removeStaleStepDirs asks the artifact daemon of each lost node, if it still
