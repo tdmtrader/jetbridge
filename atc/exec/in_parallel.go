@@ -107,7 +107,11 @@ func (p parallelExecutor) run(ctx context.Context) (bool, error) {
 	var result error
 	for i := 0; i < executedSteps; i++ {
 		err := <-errs
-		if err != nil && !errors.Is(err, context.Canceled) {
+		// The one cancelled step whose error is kept is one an interruption
+		// ended beside a run that may still be alive: without it the build
+		// would end by a sibling's interruption alone and be rerun beside
+		// that run.
+		if err != nil && (!errors.Is(err, context.Canceled) || InterruptedRunMayBeAlive(err)) {
 			// The Run context being cancelled only means that one or more steps failed, not
 			// in_parallel itself. If we return context.Canceled error messages the step will
 			// be marked as errored instead of failed, and therefore they should be ignored.
