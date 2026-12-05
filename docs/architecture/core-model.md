@@ -143,9 +143,13 @@ nothing: the queue pauses, and the step fails and tells its build. A waited
 step whose wait is cut short asks its child to stop and leaves it with the
 build. A run that is stopping is not a lost run and nothing is said of it;
 the build waits for it before it finishes, two minutes at most, and says a
-lost run may be alive only if the child ends saying so. The word is written
-on an answer and never for a question nobody answered: a build that cannot
-ask is left started and asked about again. A run that succeeded goes on as
+lost run may be alive only if the child ends saying so. A job's build ended
+by an interruption is not rerun while such a child was not seen to end. The
+word is written on an answer and never for a question nobody answered. Pods
+that could not be asked about are recorded as that and nothing more: a job's
+build is not rerun on it, and a run's build asks again for two minutes and
+is then finished unmarked. A build is asked about its pods only once it is
+known to end, so not while an execution of it has no closure. A run that succeeded goes on as
 a succeeded run; it keeps the record.
 
 A run build cannot end while an execution of it has no closure. One that

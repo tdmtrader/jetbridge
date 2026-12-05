@@ -86,7 +86,8 @@ whoever admitted it and waits on it admits another Run in its place: a
     again, and a build whose row could not be told is not finished: its
     finish is what lets something be admitted in its Run's place. A write
     that fails is made again every second until it lands or the web lets
-    the build go, when it is made one last time. A web
+    the build go, when it is made one last time; a web that drains waits
+    for that last write before it exits. A web
     that runs a build again reads the column first and takes it as said,
     and tells the build's steps: what the engine keeps in memory ends with
     the web, a plan run again may find nothing of what the run before it
@@ -97,22 +98,47 @@ whoever admitted it and waits on it admits another Run in its place: a
     never written for a question nobody answered or for a cancellation that
     is still in progress. Where the engine cannot tell, it leaves the build
     unfinished and asks again.
-  - **A Run's build that was run before is asked about its pods when it
-    ends for a reason of its own** (succeeded, failed, errored on its own),
-    as a build ended by an interruption already was (ADR-0016): a step the
-    plan did not reach this time has the pod a web before made for it, and
-    a pod of an earlier run that is not known dead is such a run. A build of
-    no Run is not asked: nothing reads the word of one. The answer is
-    written; an unanswered question is not. A web that drains while it asks
-    leaves the build started for the next web. A list that fails is asked
-    again every five seconds for two minutes, and then the build is
-    finished as it would have been, saying nothing. A build aborted while
-    it is asked about is finished aborted: the question, which waits up to
-    two minutes for a pod that is ending, reads the abort flag every two
-    seconds. On the interruption's own path an unanswered question still
-    means no rerun, as in ADR-0016; an answer there is written on the row
-    when it is had, since the build may yet be finished by an abort, and a
-    Run's build the web lets go while it asks is left started too.
+  - **A Run's build that was run before is asked about its pods as it
+    ends, however it ends** (succeeded, failed, errored on its own, or by an
+    interruption alone), as a job's build ended by an interruption already
+    was (ADR-0016): a step the plan did not reach this time has the pod a
+    web before made for it, and a pod of an earlier run that is not known
+    dead is such a run. A job's build that ends for a reason of its own is
+    not asked: nothing reads the word of one.
+  - **"Nobody answered" and "a lost run may be alive" are two facts, and
+    stay two all the way down.** An answer that names a pod is the word: it
+    is written on the build's row at once (the build may yet be finished by
+    an abort) and, for a build an interruption ends, in the interruption's
+    record (`lost_run_may_be_alive`). A question that got no answer (the
+    list failed, or the web has no runtime to ask) is recorded as only that
+    (`db.InterruptedBuild.EarlierPodsUnanswered`, the record's
+    `earlier_pods_unanswered`): it is not written to the column, and a Run
+    does not read it as the word. What follows from it differs by build:
+    - *A job's build ended by an interruption* is asked once. Unanswered, it
+      is not rerun automatically, as in ADR-0016, and its log says that its
+      pods could not be asked about. Nothing else follows. A web that
+      drains while it asks ends the question unanswered the same way, as it
+      did before this decision.
+    - *A Run's build*, however it ends, asks again every five seconds for
+      two minutes. Still unanswered then, it is finished as it would have
+      been and says nothing of a lost run: an interrupted Run with such a
+      build is re-admitted like any other. A web that drains while it asks
+      leaves the build started for the next web.
+    A build aborted while it is asked about is finished aborted, whichever
+    it is: the question, which waits up to two minutes for a pod that is
+    ending, reads the abort flag every two seconds.
+  - **The pods are asked about only once the build is known to end.** A
+    Run's build does not end while an exact execution of it has no closure
+    (`db.Build.HasOpenRunExecution`, `atc.ErrRunExecutionOpen`). Such a
+    build may be left open and end later as any other build does, and the
+    open execution's own pod, which may simply be running, is the closer's
+    question, settled in the closure (below). So nothing is asked and
+    nothing written while an execution is open: the finish first lets the
+    closer close what is lost, and asks about the pods only then. Asked
+    earlier, the build named its own live execution and kept the word after
+    it ended normally; and a pod that died while the closer waited was
+    marked here and then closed as known dead, the column refusing a
+    re-admission the closure allows.
   - **A pod whose exact execution has an outcome is not asked about.** The
     exec step runtime's pause pod outlives its command, and one whose task
     a web recovered after a restart has no exit recorded on it, so it reads
@@ -167,10 +193,32 @@ whoever admitted it and waits on it admits another Run in its place: a
       `timeout:`, an abort) and asks again; when the earlier Run says the
       word the step admits nothing, fails and tells its build, which ends
       the attempts.
+    - *An attempt that is over admits nothing more.* A web that restarts
+      runs the attempts again from the top. An earlier attempt whose child
+      was lost with its node as its wait was cut short, before the step saw
+      it end, finds that child interrupted with nothing spent, and would
+      admit another in its place while the later attempt's child runs. So a
+      call also names the calls the step makes in later attempts
+      (`exec.ChildRunRequest.Before`), and once one of them has a Run the
+      service admits nothing for the earlier call that it does not already
+      have (`composition.Result.Superseded`, read in the admitting
+      transaction from the calls it recorded). The step fails without a
+      Run, and the later attempt is come to and attaches to its own. (A
+      child that was asked to stop can only end aborted, never interrupted,
+      so this is the case of a stop request that did not land in time.)
     - *The build, before it finishes.* The step leaves the child with the
       build (`exec.LostRuns.StoppedChildRuns`), and the engine waits for
       each such child to end before any finish, aborted included, for two
       minutes in all. One that ends saying the word makes the build say it.
+      One that was not seen to end by then says nothing, and the build
+      writes no word for it; but a job's build ended by an interruption is
+      then **not rerun automatically**
+      (`db.InterruptedBuild.StoppedChildRun`, the record's
+      `stopped_child_run_not_seen_to_end`). The rerun is a new build, its
+      `run_pipeline` step a new call that no earlier call stands before, and
+      it would admit a new child beside the one that never ended; a child
+      whose cancellation cannot reach a lost node is exactly the child that
+      does not end.
       A web that drains meanwhile leaves the build started; the next web's
       run of the plan attaches to the child again and reads it itself. The
       list is in the engine's memory and is rebuilt that way. This was
@@ -432,11 +480,31 @@ capture deadline passes, not two minutes after the loss.
   parent build's Run can be admitted again while it runs, as it could
   before.
 - **A stopped child that has not ended after two minutes.** The build
-  finishes as it would have and says nothing of it. If that child later
-  ends saying a lost run of it may be alive, nobody hears: the parent's Run
-  can be admitted again, and its new build's call admits a child beside
-  what the old one left. The same holds when the replayed plan does not
+  writes no word for it. A job's build ended by an interruption is not
+  rerun (above). A Run's build is finished all the same, and if it ended by
+  an interruption its Run is an interrupted Run that a gate admits again:
+  the new Run's build makes a new call, which admits a child beside the one
+  the old build left. If that child later ends saying a lost run of it may
+  be alive, nobody hears. The same holds when the replayed plan does not
   reach the step again after a web restart.
+- **Calls inside calls hold for the same two minutes at every level.** A
+  child Run whose own build is holding its finish for a grandchild does not
+  end inside its parent's two minutes, which started at about the same
+  time. The parent then takes the child as not seen to end: a job's build
+  ended by an interruption is not rerun, though the child would have ended
+  seconds later, and any other build finishes without having heard what the
+  child goes on to say. The holds are not staggered and a level does not
+  tell the one above how long it will be: a child's finish can also be held
+  by its pods' question and by its lost executions, each for minutes, so no
+  fixed margin covers it. An `attempts:` is not affected, because the next
+  attempt waits for the earlier child for as long as the attempt may run.
+- **An aborted build whose web drains while it waits for a stopped child.**
+  The next web reads the abort before the plan starts and cancels it; the
+  `run_pipeline` step, run under a cancelled context, cannot ask the port
+  for its child again, so the build has no stopped child to wait for and is
+  finished aborted at once. What the child says when it ends is not heard.
+  Nothing is admitted in place of an aborted build or its Run, so what is
+  lost is the word a later reader of the Run would have had.
 - **A Run cancelled while its build waits.** The cancellation worker
   finishes a cancelled Run's builds itself and publishes the Run
   (`ExecuteCancellationFinality`), and does not wait for the engine. What
@@ -450,8 +518,12 @@ capture deadline passes, not two minutes after the loss.
   until the web lets the build go; a web killed before any write lands
   leaves no word, and the next web learns it only if its run of the plan
   finds the same thing again.
-- **Pods that could not be asked about for two minutes.** A Run's build
-  that ends for a reason of its own is then finished without the word.
+- **Pods that could not be asked about for two minutes.** A Run's build is
+  then finished without the word, however it ended. Where an interruption
+  ended it, its Run is re-admitted without anyone having said whether a pod
+  of an earlier run of that build is still running. This is the price of
+  the word meaning an answer: a cluster whose API refuses the web's list
+  for two minutes would otherwise pause every queue with a Run on it.
 - **The word is never taken back.** `builds.lost_run_may_be_alive` is set
   once. A web that restarts and runs the build again takes it as said, even
   where the plan, run again, would have found the lost pod gone. A build
@@ -502,6 +574,19 @@ capture deadline passes, not two minutes after the loss.
   build an older web finishes during the roll says nothing in it; where an
   interruption alone ended that build, its record is read as before
   (a record that does not say).
+- **During the roll an older web can drop the word.** A Run's terminal
+  publication is one web's write. An older web that publishes a Run writes
+  no `pipeline_runs.interruption` at all, so a word a newer web wrote on
+  one of that Run's builds is not carried to the Run: its gate, settled by
+  either web, reads an errored Run and gives it the no-verdict retry. The
+  builds' rows keep the word; nothing re-reads them after publication. This
+  lasts as long as the two versions run side by side.
+- Migration 1789793174 replaces the closure's classification check with a
+  wider one and adds it `NOT VALID`: every existing row satisfied the
+  narrower check in the same transaction, and reading them all under the
+  `ALTER`'s exclusive lock would stall every Run for the length of a scan
+  of `pipeline_run_execution_closures`. Migration 1789793176 validates the
+  check in its own transaction, under a lock readers and writers pass.
 - A build's `interruption` still means one thing, that an interruption and
   nothing else ended it. A Run's does not: a Run that ended for another
   reason beside a lost run that may be alive carries `interruption` with
@@ -513,7 +598,14 @@ capture deadline passes, not two minutes after the loss.
   its pods listed once more when it ends succeeded, failed or errored on
   its own, and that finish waits up to two minutes for a pod that is
   ending, as the finish of a build ended by an interruption already did; up
-  to two minutes more when the list keeps failing.
+  to two minutes more when the list keeps failing, which now holds for a
+  Run's build ended by an interruption too.
+- A job's build ended by an interruption whose pods could not be listed is
+  still not rerun, and its log now says so in those words; it no longer
+  carries `lost_run_may_be_alive`.
+- A job's build ended by an interruption is no longer rerun when a child
+  run its `run_pipeline` step asked to stop was not seen to end within two
+  minutes. A person reruns it once the child has ended.
 - A build whose waited `run_pipeline` step was cut short now holds its
   finish until the child it asked to stop has ended, for up to two minutes.
   An abort of such a build shows as aborting for that long.
@@ -527,8 +619,9 @@ capture deadline passes, not two minutes after the loss.
 - A queue now pauses on a compose, gate or land Run that failed, errored on
   its own or was aborted beside a lost run that may be alive. Before, the
   entry was ejected, retried or landed again at once.
-- A build's API JSON gains `lost_run_may_be_alive` (always present) and
-  `repeat_off` inside `interruption`; a Run's gains
+- A build's API JSON gains `lost_run_may_be_alive` (always present),
+  `repeat_off`, `earlier_pods_unanswered` and
+  `stopped_child_run_not_seen_to_end` inside `interruption`; a Run's gains
   `interruption`; a landing gate's gains
   `interruptions`. No `fly` table and no page of the web UI shows them: an
   interrupted Run reads `errored` there, and a gate says what happened in
