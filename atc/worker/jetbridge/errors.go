@@ -9,8 +9,9 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 )
 
-// TransientError wraps an error that represents a transient K8s API failure
-// which should be retried at the step level. It implements runtime.RetryableError.
+// TransientError wraps an error that represents a transient K8s API failure.
+// It implements runtime.RetryableError, which nothing reads today: no step is
+// retried on it.
 type TransientError struct {
 	Cause error
 }
