@@ -19,6 +19,28 @@ import (
 // step and the build can drop it.
 type LostRuns struct {
 	mayBeAlive atomic.Bool
+	// within is the record this one is a part of: the build's, for the
+	// record of one attempt of a step (lostRunsOfAttempt).
+	within *LostRuns
+}
+
+// note records a lost run left possibly alive, here and in every record this
+// one is a part of.
+func (l *LostRuns) note() {
+	for ; l != nil; l = l.within {
+		l.mayBeAlive.Store(true)
+	}
+}
+
+// lostRunsOfAttempt is ctx under which the steps of one attempt of
+// `attempts:` tell the returned record, as well as the build's, of a lost run
+// left possibly alive. The word is not always in the attempt's error: a step
+// past its timeout ends with none, and a repeat that failed before it
+// reached the runtime ends with its own.
+func lostRunsOfAttempt(ctx context.Context) (context.Context, *LostRuns) {
+	within, _ := ctx.Value(lostRunsKey{}).(*LostRuns)
+	attempt := &LostRuns{within: within}
+	return context.WithValue(ctx, lostRunsKey{}, attempt), attempt
 }
 
 type lostRunsKey struct{}
@@ -41,7 +63,7 @@ func (l *LostRuns) MayBeAlive() bool {
 func noteLostRun(ctx context.Context, err error) error {
 	if err != nil && errors.Is(err, runtime.ErrEarlierRunMayBeAlive) {
 		if lostRuns, ok := ctx.Value(lostRunsKey{}).(*LostRuns); ok {
-			lostRuns.mayBeAlive.Store(true)
+			lostRuns.note()
 		}
 	}
 	return err
@@ -67,7 +89,7 @@ func noteLostRunNotShownDead(ctx context.Context, err error) {
 		}
 	}
 	if lostRuns, ok := ctx.Value(lostRunsKey{}).(*LostRuns); ok {
-		lostRuns.mayBeAlive.Store(true)
+		lostRuns.note()
 	}
 }
 
@@ -87,12 +109,12 @@ func noteUnsettledLostRuns(ctx context.Context, unsettled []error, err error) {
 		return
 	}
 	if ctx.Err() != nil {
-		lostRuns.mayBeAlive.Store(true)
+		lostRuns.note()
 		return
 	}
 	for _, lost := range unsettled {
 		if runtime.ConfirmLostRunDead(ctx, lost) != nil {
-			lostRuns.mayBeAlive.Store(true)
+			lostRuns.note()
 			return
 		}
 	}
