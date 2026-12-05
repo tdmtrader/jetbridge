@@ -21,6 +21,13 @@ import (
 // maps back to a Pod on this node.
 const handleLabelKey = "concourse.ci/handle"
 
+// stepDirectoryAnnotation is the Pod annotation the web stamps on the pod of
+// a step run again after an interruption, a repeat, with the name of the step
+// directory that run writes (atc/worker/jetbridge/interruption_repeat.go). A
+// repeat does not write steps/<handle>: it has a directory of its own, so
+// that what the interrupted run left is never read for its outputs.
+const stepDirectoryAnnotation = "concourse.ci/step-directory"
+
 // NodePods is the daemon's one view of this node's own Pods in the step pod
 // namespace: the capture seal asks it whether a producing Pod has terminated,
 // the TTL sweep which step pods are still on the node. It has get/list on Pods and
@@ -67,8 +74,9 @@ func (pods *NodePods) Terminated(ctx context.Context, uid executioncontrol.PodUI
 	return true, nil
 }
 
-// Present returns the handles of this node's step pods whose Pod object is
-// still on the node, terminal or not. A finished step's pod can be Succeeded
+// Present returns the names of the step directories of this node's step pods
+// whose Pod object is still on the node, terminal or not: each pod's handle,
+// and for a repeat's pod the directory its annotation names. A finished step's pod can be Succeeded
 // long before its build ends -- the web ends a finished Run task's pause pod
 // and keeps the object until the build does -- and later steps of that build
 // still read the outputs under steps/<handle>. So the sweep spares a directory
@@ -87,6 +95,9 @@ func (pods *NodePods) Present(ctx context.Context) (map[string]struct{}, error) 
 			continue
 		}
 		present[handle] = struct{}{}
+		if directory := pod.Annotations[stepDirectoryAnnotation]; directory != "" {
+			present[directory] = struct{}{}
+		}
 	}
 	return present, nil
 }
