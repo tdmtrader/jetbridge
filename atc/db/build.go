@@ -821,7 +821,8 @@ func (b *build) finish(ctx context.Context, status BuildStatus, cancellation *ru
 		// them here for its own rerun; a Run's build keeps them for its Run
 		// (runInterruption).
 		lost.Interruption.LostRunMayBeAlive = lost.CommandMayBeAlive || lost.EarlierPodMayBeAlive != ""
-		lost.Interruption.RepeatOff = lost.optedOut || lost.unreadable != nil
+		lost.Interruption.RepeatOff = lost.optedOut || lost.unreadable != nil || lost.jobGone
+		lost.Interruption.EndedOtherwise = lost.EndedOtherwise != ""
 		recorded, err := json.Marshal(lost.Interruption)
 		if err != nil {
 			return err

@@ -423,7 +423,10 @@ func (b *inMemoryCheckBuild) AcquireTrackingLock(logger lager.Logger, interval t
 // FinishInterrupted finishes the check errored. A check keeps no build row
 // to record the interruption on and is never rerun: it runs again on its
 // interval.
-func (b *inMemoryCheckBuild) FinishInterrupted(InterruptedBuild) (InterruptionRerun, error) {
+func (b *inMemoryCheckBuild) FinishInterrupted(ended InterruptedBuild) (InterruptionRerun, error) {
+	if ended.EndedOtherwise != "" {
+		return InterruptionRerun{}, b.Finish(ended.EndedOtherwise)
+	}
 	return InterruptionRerun{Refusal: RerunRefusedNoJob}, b.Finish(BuildStatusErrored)
 }
 
