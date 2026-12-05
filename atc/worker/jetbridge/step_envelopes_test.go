@@ -8,7 +8,10 @@ import (
 	"strings"
 	"testing"
 
+	"bytes"
 	"code.cloudfoundry.org/lager/v3/lagertest"
+	"errors"
+	"io"
 	authenticationv1 "k8s.io/api/authentication/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -16,6 +19,9 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
+	"net"
+	"os"
+	"time"
 )
 
 // tokenReviewDouble answers TokenReviews the way the API server does for a
@@ -130,5 +136,92 @@ func TestStepEnvelopeHandler(t *testing.T) {
 	_, _ = clientset.CoreV1().Pods("test-ns").Update(context.Background(), deleted, metav1.UpdateOptions{})
 	if got := post("tok-a").Code; got != http.StatusUnauthorized {
 		t.Errorf("a terminating pod: %d", got)
+	}
+}
+
+// heldOpen reports how long the web kept a connection open after request
+// was sent on it and nothing more was; it fails the test if the web was still
+// holding it long after.
+func heldOpen(t *testing.T, address, request string) time.Duration {
+	t.Helper()
+	conn, err := net.Dial("tcp", address)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	began := time.Now()
+	if _, err := io.WriteString(conn, request); err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.SetReadDeadline(began.Add(10 * time.Second))
+	if _, err := io.Copy(io.Discard, conn); errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("the web was still holding the connection %s after the request", time.Since(began))
+	}
+	return time.Since(began)
+}
+
+// The envelope route sits outside the web's auth, on a server with no
+// timeouts. A caller that promises a body and withholds it (the server waits
+// for an unread body before it answers, even a 401), or that does not read
+// the envelope it is sent, is cut off at the request's budget.
+func TestAStepEnvelopeRequestIsOverAtItsBudgetHoweverSlowItsCaller(t *testing.T) {
+	const budget = 300 * time.Millisecond
+	clientset := fake.NewSimpleClientset(stepJobPod("job-a-xyz", "job-a"))
+	tokenReviewDouble(clientset, map[string]string{"tok-a": "job-a-xyz"})
+	envelopes := NewStepEnvelopes()
+	// Larger than any socket buffer, so the write cannot finish unread.
+	envelopes.Register("job-a", StepEnvelope{Stdin: bytes.Repeat([]byte("e"), 32<<20)})
+	handler := &StepEnvelopeHandler{Logger: lagertest.NewTestLogger("envelope"), Clientset: clientset, Namespace: "test-ns",
+		Envelopes: envelopes, requestBudget: budget}
+	returned := make(chan time.Duration, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		began := time.Now()
+		handler.ServeHTTP(w, r)
+		returned <- time.Since(began)
+	}))
+	defer server.Close()
+	address := server.Listener.Addr().String()
+
+	t.Run("no token, and a body that never arrives", func(t *testing.T) {
+		request := "POST " + StepEnvelopePath + " HTTP/1.1\r\nHost: web\r\nContent-Length: 64\r\n\r\n{"
+		if held := heldOpen(t, address, request); held < budget {
+			t.Errorf("the connection closed after %s, before the %s budget: the caller was not slow enough to prove anything", held, budget)
+		}
+		<-returned
+	})
+
+	t.Run("an envelope that is never read", func(t *testing.T) {
+		conn, err := net.Dial("tcp", address)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		if _, err := io.WriteString(conn, "POST "+StepEnvelopePath+" HTTP/1.1\r\nHost: web\r\nAuthorization: Bearer tok-a\r\nContent-Length: 2\r\n\r\n{}"); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case took := <-returned:
+			if took < budget {
+				t.Errorf("the handler returned after %s, before its %s budget: the caller was not slow enough to prove anything", took, budget)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("the handler was still writing an envelope nobody read long after its %s budget", budget)
+		}
+	})
+}
+
+// The Run credential routes are bounded the same way, before they look for a
+// token: a caller with none that withholds its body is cut off too.
+func TestARunCredentialRequestWithNoTokenIsOverAtItsBudget(t *testing.T) {
+	const budget = 300 * time.Millisecond
+	c := newCredentialRoutes(t)
+	c.handler.requestBudget = budget
+	for path, serve := range map[string]http.HandlerFunc{RunCredentialPath: c.handler.ServePoll, RunCredentialReadyPath: c.handler.ServeReady} {
+		server := httptest.NewServer(serve)
+		defer server.Close()
+		request := "POST " + path + " HTTP/1.1\r\nHost: web\r\nContent-Length: 64\r\n\r\n{"
+		if held := heldOpen(t, server.Listener.Addr().String(), request); held < budget {
+			t.Errorf("%s: the connection closed after %s, before the %s budget", path, held, budget)
+		}
 	}
 }
