@@ -295,6 +295,8 @@ type Mirror struct {
 	client *http.Client
 	logger lager.Logger
 	guard  *ReadGuard
+	// metrics counts evacuations; nil counts nothing.
+	metrics *metrics
 
 	// mu guards unmirrored and evacuations.
 	mu sync.Mutex
@@ -355,6 +357,7 @@ type MirrorConfig struct {
 	Logger         lager.Logger
 	Guard          *ReadGuard // coordinates tar walks with deleters (nil-safe)
 	Root           *os.Root   // storage root; tar walks go through it
+	Metrics        *metrics   // counts evacuations and what is unmirrored (nil-safe)
 }
 
 // NewMirror constructs a Mirror with its worker pool started. Caller must
@@ -369,7 +372,7 @@ func NewMirror(cfg MirrorConfig) *Mirror {
 	if concurrency <= 0 {
 		concurrency = 4
 	}
-	return &Mirror{
+	mirror := &Mirror{
 		storagePath:    cfg.StoragePath,
 		root:           cfg.Root,
 		port:           cfg.Port,
@@ -382,6 +385,14 @@ func NewMirror(cfg MirrorConfig) *Mirror {
 		logger:         cfg.Logger,
 		guard:          cfg.Guard,
 	}
+	mirror.useMetrics(cfg.Metrics)
+	return mirror
+}
+
+// useMetrics gives the mirror the collectors its evacuations are counted on.
+func (m *Mirror) useMetrics(metrics *metrics) {
+	m.metrics = metrics
+	metrics.watchUnmirrored(m.unmirroredCount)
 }
 
 // Trigger schedules a mirror job for the given key. Returns immediately;
@@ -519,6 +530,7 @@ func (m *Mirror) Evacuate(ctx context.Context) EvacuationResult {
 		}(key)
 	}
 	sends.Wait()
+	m.metrics.recordEvacuation(result)
 	return result
 }
 

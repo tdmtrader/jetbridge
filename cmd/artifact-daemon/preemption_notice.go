@@ -367,6 +367,9 @@ type NoticeHandler struct {
 	RetryDelay time.Duration
 	// Refresh is how often what the Node should say is written again.
 	Refresh time.Duration
+	// Metrics counts the notices, what the Node was brought to say and the
+	// patches that failed; nil counts nothing.
+	Metrics *metrics
 
 	mu sync.Mutex
 	// active is the sources that give notice now, and why.
@@ -465,6 +468,11 @@ func (h *NoticeHandler) Report(source string, active bool, why string) {
 		return
 	}
 	if active {
+		// A source that begins to give notice is counted; one that goes on
+		// saying the same is the same notice.
+		if _, already := h.active[source]; !already {
+			h.Metrics.recordNotice(source)
+		}
 		h.active[source] = why
 	} else {
 		delete(h.active, source)
@@ -474,6 +482,7 @@ func (h *NoticeHandler) Report(source string, active bool, why string) {
 		return
 	}
 	h.noticed = noticed
+	h.Metrics.setUnderNotice(noticed)
 	h.generation++
 	h.changed = time.Now()
 	select {
@@ -535,6 +544,10 @@ func (h *NoticeHandler) reconcile() {
 	}
 	wait := h.retryDelay()
 	last, written, gaveUp := -1, false, false
+	// withdrawn is what the Node was last brought to say. A handler starts
+	// over a Node taken to be advertised, so the refresh of one that already
+	// says what it should is no change, and a notice's first patch is one.
+	withdrawn := false
 	for {
 		if next > 0 {
 			select {
@@ -591,11 +604,16 @@ func (h *NoticeHandler) reconcile() {
 				}
 			}
 			h.Logger.Info("patch-node-failed", lager.Data{"withdrawn": noticed, "error": err.Error(), "retry-in": wait.String()})
+			h.Metrics.recordNodePatchFailure(noticed)
 			next = wait
 			wait = min(2*wait, max(limit, h.retryDelay()))
 			continue
 		}
 		written, wait = true, h.retryDelay()
+		if withdrawn != noticed {
+			withdrawn = noticed
+			h.Metrics.recordNodeChange(withdrawn)
+		}
 		if h.settle(generation) {
 			next = h.refresh()
 		} else {
@@ -656,6 +674,8 @@ type PreemptionNoticeConfig struct {
 	RetryDelay    time.Duration
 	// DetectDelay is the pause between tries to detect the metadata server.
 	DetectDelay time.Duration
+	// Metrics is the daemon's collectors; nil counts nothing.
+	Metrics *metrics
 }
 
 // PreemptionNotice is the daemon's running notice handling.
@@ -689,7 +709,7 @@ func StartPreemptionNotice(ctx context.Context, config PreemptionNoticeConfig) (
 	}
 	logger := config.Logger.Session("preemption-notice")
 	notice := &PreemptionNotice{config: config, handler: &NoticeHandler{
-		Logger: logger, Window: config.Window, RetryDelay: config.RetryDelay,
+		Logger: logger, Window: config.Window, RetryDelay: config.RetryDelay, Metrics: config.Metrics,
 	}}
 	if config.Labeler != nil {
 		notice.handler.Labeler = config.Labeler
