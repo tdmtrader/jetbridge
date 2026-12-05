@@ -143,7 +143,7 @@ var _ = Describe("Running an interrupted step again on the exec runtime", func()
 	It("makes a new pause pod, off the lost node, and returns the second run's result", func() {
 		interruptFirstRun()
 
-		result, err := run(&runtime.Repeat{Number: 1, LostNodes: []string{"node-1"}})
+		result, err := run(&runtime.Repeat{Number: 1, ID: "r1", LostNodes: []string{"node-1"}})
 		Expect(err).ToNot(HaveOccurred())
 		Expect(result.ExitStatus).To(Equal(0))
 
@@ -154,6 +154,7 @@ var _ = Describe("Running an interrupted step again on the exec runtime", func()
 		Expect(err).ToNot(HaveOccurred())
 		Expect(string(pod.UID)).To(Equal("pod-uid-second"), "the lost run's pod is gone and the step's pod is the new one")
 		Expect(pod.Labels).To(HaveKeyWithValue("concourse.ci/interruption-repeat", "1"))
+		Expect(pod.Labels).To(HaveKeyWithValue("concourse.ci/interruption-repeat-id", "r1"))
 
 		terms := pod.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms
 		Expect(terms).ToNot(BeEmpty())

@@ -1110,6 +1110,9 @@ func (c *Container) buildPodLabels() map[string]string {
 	addLabel(handleLabelKey, c.handle)
 	if repeat := c.containerSpec.Repeat; repeat != nil {
 		addLabel(repeatLabelKey, strconv.Itoa(repeat.Number))
+		if repeat.ID != "" {
+			addLabel(repeatIDLabelKey, repeat.ID)
+		}
 	}
 
 	return labels

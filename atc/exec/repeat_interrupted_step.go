@@ -2,9 +2,13 @@ package exec
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
+	"time"
 
 	"code.cloudfoundry.org/lager/v3"
 	"code.cloudfoundry.org/lager/v3/lagerctx"
@@ -46,8 +50,32 @@ func RepeatInterrupted(step Step, kind string, delegateFactory BuildStepDelegate
 }
 
 func (step RepeatInterruptedStep) Run(ctx context.Context, state RunState) (bool, error) {
+	return repeatInterruptedRuns(ctx, step.kind,
+		func(logger lager.Logger, interruption runtime.Interruption, repeat int) {
+			step.delegateFactory.BuildStepDelegate(state).RepeatingInterrupted(logger, interruption, repeat, InterruptionRepeats)
+		},
+		func(ctx context.Context) (bool, error) { return step.Step.Run(ctx, state) },
+	)
+}
+
+// repeatInterruptedRuns calls run, and calls it again each time it ends with
+// an interruption, up to InterruptionRepeats times. announce is told of each
+// repeat before it runs. It is the whole of RepeatInterruptedStep, and what a
+// check step uses around its own command (CheckStep.run).
+//
+// The repeat a run is given (runtime.RepeatFrom) is this step's own. One that
+// ctx already carries belongs to a step this one runs inside, and is dropped:
+// a task's repeat is not its image check's. Each repeat has an ID of its own,
+// by which the runtime knows what that run made.
+func repeatInterruptedRuns(
+	ctx context.Context,
+	kind string,
+	announce func(logger lager.Logger, interruption runtime.Interruption, repeat int),
+	run func(context.Context) (bool, error),
+) (bool, error) {
+	ctx = runtime.WithoutRepeat(ctx)
 	if interruptionRepeatsOff(ctx) {
-		return step.Step.Run(ctx, state)
+		return run(ctx)
 	}
 	logger := lagerctx.FromContext(ctx)
 
@@ -57,9 +85,9 @@ func (step RepeatInterruptedStep) Run(ctx context.Context, state RunState) (bool
 	for repeat := 0; ; repeat++ {
 		runCtx := ctx
 		if repeat > 0 {
-			runCtx = runtime.WithRepeat(ctx, runtime.Repeat{Number: repeat, LostNodes: knownNodes(lost)})
+			runCtx = runtime.WithRepeat(ctx, runtime.Repeat{Number: repeat, ID: newRepeatID(), LostNodes: knownNodes(lost)})
 		}
-		ok, err := step.Step.Run(runCtx, state)
+		ok, err := run(runCtx)
 		if err == nil {
 			return ok, nil
 		}
@@ -99,12 +127,20 @@ func (step RepeatInterruptedStep) Run(ctx context.Context, state RunState) (bool
 		}
 
 		logger.Info("repeating-interrupted-step", lager.Data{
-			"kind": step.kind, "repeat": repeat + 1, "interruption": interruption.Interruption(),
+			"kind": kind, "repeat": repeat + 1, "interruption": interruption.Interruption(),
 		})
-		metric.RecordStepInterruptionRepeat(ctx, string(interruption.InterruptionReason()), step.kind)
-		step.delegateFactory.BuildStepDelegate(state).RepeatingInterrupted(
-			logger, interruption.Interruption(), repeat+1, InterruptionRepeats)
+		metric.RecordStepInterruptionRepeat(ctx, string(interruption.InterruptionReason()), kind)
+		announce(logger, interruption.Interruption(), repeat+1)
 	}
+}
+
+// newRepeatID is an ID no other run of any step has.
+func newRepeatID() string {
+	var id [8]byte
+	if _, err := rand.Read(id[:]); err != nil {
+		return strconv.FormatInt(time.Now().UnixNano(), 36)
+	}
+	return hex.EncodeToString(id[:])
 }
 
 // WithoutInterruptionRepeatsStep runs a step so that an interruption ends it:
@@ -122,7 +158,13 @@ func WithoutInterruptionRepeats(step Step) Step {
 }
 
 func (step WithoutInterruptionRepeatsStep) Run(ctx context.Context, state RunState) (bool, error) {
-	return step.Step.Run(context.WithValue(ctx, interruptionRepeatsOffKey{}, true), state)
+	return step.Step.Run(ContextWithoutInterruptionRepeats(ctx), state)
+}
+
+// ContextWithoutInterruptionRepeats is ctx under which no step is run again
+// after an interruption.
+func ContextWithoutInterruptionRepeats(ctx context.Context) context.Context {
+	return context.WithValue(ctx, interruptionRepeatsOffKey{}, true)
 }
 
 type interruptionRepeatsOffKey struct{}

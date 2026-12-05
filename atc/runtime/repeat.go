@@ -12,6 +12,11 @@ import (
 type Repeat struct {
 	// Number is 1 for the first repeat of the step.
 	Number int
+	// ID is unique to this one run of the step, in this process. A runtime
+	// marks what it makes for the repeat with it, and so knows its own Job
+	// or pod from one an earlier repeat left, whatever that one's number: a
+	// web that restarted counts its repeats from 1 again.
+	ID string
 	// LostNodes are the nodes that took the pods of the step's earlier runs,
 	// each once, in the order they were lost. A run whose node the runtime
 	// never learned adds none.
@@ -25,9 +30,18 @@ func WithRepeat(ctx context.Context, repeat Repeat) context.Context {
 	return context.WithValue(ctx, repeatKey{}, &repeat)
 }
 
+// WithoutRepeat is ctx with no repeat: what a step that runs inside another
+// is given, so that the outer step's repeat is not taken for its own.
+func WithoutRepeat(ctx context.Context) context.Context {
+	if RepeatFrom(ctx) == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, repeatKey{}, (*Repeat)(nil))
+}
+
 // RepeatFrom is the repeat ctx runs a step under, or nil for a step's first
-// run. Steps a step runs inside itself (the get of a task's image) see the
-// same repeat.
+// run. A step that runs inside another (the get of a task's image) drops the
+// outer step's repeat before it reads its own (WithoutRepeat).
 func RepeatFrom(ctx context.Context) *Repeat {
 	repeat, _ := ctx.Value(repeatKey{}).(*Repeat)
 	return repeat
