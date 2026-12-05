@@ -15,7 +15,6 @@ import (
 	"github.com/concourse/concourse/atc/event"
 	"github.com/concourse/concourse/atc/exec"
 	"github.com/concourse/concourse/atc/metric"
-	"github.com/concourse/concourse/atc/runtime"
 	"github.com/concourse/concourse/atc/util"
 	"github.com/concourse/concourse/tracing"
 )
@@ -332,10 +331,9 @@ func (b *engineBuild) finish(logger lager.Logger, err error, succeeded bool, fro
 		// like any other: nothing is run again here.
 		message := err.Error()
 		var lost *event.Interruption
-		var interruption runtime.InterruptionError
-		if errors.As(err, &interruption) {
-			message = interruption.Error()
-			lost = interruptionEvent(interruption.Interruption())
+		if interruption, said, ok := exec.InterruptionMessage(err); ok {
+			message = said
+			lost = interruptionEvent(interruption)
 		}
 		if !fromRunningStep || b.build.Name() == db.CheckBuildName {
 			b.saveErrorEvent(logger, message, lost)

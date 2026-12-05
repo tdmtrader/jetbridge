@@ -280,6 +280,16 @@ func (delegate *buildStepDelegate) Interrupted(logger lager.Logger, interruption
 	delegate.saveErrorEvent(logger, message, interruptionEvent(interruption))
 }
 
+// RepeatingInterrupted writes one line to the step's log: what was lost, and
+// that the step is being run again in place.
+func (delegate *buildStepDelegate) RepeatingInterrupted(logger lager.Logger, interruption runtime.Interruption, repeat, budget int) {
+	_, err := fmt.Fprintf(delegate.Stderr(), "%s; running the step again on another node (repeat %d of %d)\n",
+		interruption.String(), repeat, budget)
+	if err != nil {
+		logger.Error("failed-to-log-interruption-repeat", err)
+	}
+}
+
 // interruptionEvent is an interruption as an error event records it.
 func interruptionEvent(interruption runtime.Interruption) *event.Interruption {
 	return &event.Interruption{

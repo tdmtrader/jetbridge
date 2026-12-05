@@ -212,6 +212,7 @@ func (cmd *RunCommand) Runner(positionalArguments []string) (ifrit.Runner, error
 	metric.InitOTelMetrics()
 	metric.InitOTelBuildLifecycle()
 	metric.InitOTelStepWaiting()
+	metric.InitOTelStepInterruption()
 	metric.InitOTelScheduling()
 	metric.InitOTelGC()
 	metric.InitOTelDBChecks()
