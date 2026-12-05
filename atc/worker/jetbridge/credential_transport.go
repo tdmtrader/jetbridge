@@ -12,6 +12,7 @@ import (
 
 	"code.cloudfoundry.org/lager/v3"
 	"github.com/concourse/concourse/hangar/executioncontrol"
+	"github.com/concourse/concourse/hangar/output"
 )
 
 // CredentialTransport delivers a Run's credential by the transport the
@@ -32,25 +33,49 @@ type CredentialTransport struct {
 	Pull   *PullCredentialTransport
 }
 
+// PreflightCredential is the start's transport looking at its target before
+// the Run's one-use claim is spent: see runs.CredentialTransport.
+func (t CredentialTransport) PreflightCredential(ctx context.Context, node string, start executioncontrol.Acknowledgement, runID int, lifetime time.Duration) error {
+	side, transport, err := t.side(start)
+	if err == nil {
+		err = side.PreflightCredential(ctx, node, start, runID, lifetime)
+	}
+	if err != nil && t.Logger != nil {
+		t.Logger.Error("run-credential-not-ready", err, lager.Data{"run": runID, "node": node, "transport": transport})
+	}
+	return err
+}
+
 func (t CredentialTransport) DeliverCredential(ctx context.Context, node string, start executioncontrol.Acknowledgement, runID int, lifetime time.Duration, credential []byte) error {
-	var err error
-	transport := "exec"
-	if _, pulls := stepJobOfIdentity(start.ProcessIdentity); pulls {
-		transport = "pull"
-		if t.Pull == nil {
-			err = errors.New("the Run's producer is a step Job's pod, which pulls its credential, and this web serves no Run credential pull: it does not run the job step runtime")
-		} else {
-			err = t.Pull.DeliverCredential(ctx, node, start, runID, lifetime, credential)
-		}
-	} else if t.Exec == nil {
-		err = errors.New("the Run's producer is a pause pod, which is handed its credential by exec, and this web has no exec credential transport")
-	} else {
-		err = t.Exec.DeliverCredential(ctx, node, start, runID, lifetime, credential)
+	side, transport, err := t.side(start)
+	if err == nil {
+		err = side.DeliverCredential(ctx, node, start, runID, lifetime, credential)
 	}
 	if err != nil && t.Logger != nil {
 		t.Logger.Error("run-credential-not-delivered", err, lager.Data{"run": runID, "node": node, "transport": transport})
 	}
 	return err
+}
+
+// credentialSide is one transport of the two.
+type credentialSide interface {
+	PreflightCredential(ctx context.Context, node string, start executioncontrol.Acknowledgement, runID int, lifetime time.Duration) error
+	DeliverCredential(ctx context.Context, node string, start executioncontrol.Acknowledgement, runID int, lifetime time.Duration, credential []byte) error
+}
+
+// side is the transport the start's pod is reached by, and its name. A web
+// that does not have it is refused here, before and after the claim alike.
+func (t CredentialTransport) side(start executioncontrol.Acknowledgement) (credentialSide, string, error) {
+	if _, pulls := stepJobOfIdentity(start.ProcessIdentity); pulls {
+		if t.Pull == nil {
+			return nil, "pull", errors.New("the Run's producer is a step Job's pod, which pulls its credential, and this web serves no Run credential pull: it does not run the job step runtime")
+		}
+		return t.Pull, "pull", nil
+	}
+	if t.Exec == nil {
+		return nil, "exec", errors.New("the Run's producer is a pause pod, which is handed its credential by exec, and this web has no exec credential transport")
+	}
+	return t.Exec, "exec", nil
 }
 
 // ExecCredentialTransport delivers a Run's credential into a pause pod: it
@@ -74,6 +99,17 @@ func NewExecCredentialTransport(source *OutputSource, helper, socket string) (*E
 		return nil, errors.New("the credential handoff helper and socket must be absolute paths")
 	}
 	return &ExecCredentialTransport{source: source, helper: helper, socket: socket}, nil
+}
+
+// PreflightCredential reads what a delivery would refuse before it execs
+// anything, and writes nothing: ExecBoundSession's own refusals, by
+// InspectBoundSession. A helper the pod's image does not have is not among
+// them; only the exec finds that.
+func (t *ExecCredentialTransport) PreflightCredential(ctx context.Context, node string, start executioncontrol.Acknowledgement, runID int, lifetime time.Duration) error {
+	if runID < 1 {
+		return output.ErrIncomplete
+	}
+	return t.source.InspectBoundSession(ctx, node, start, lifetime)
 }
 
 // DeliverCredential returns nil only when the helper printed the ready line

@@ -184,6 +184,19 @@ var _ = Describe("a Run credential pulled by its producer", func() {
 		return err
 	}
 
+	// preflight is the look a Run takes before it spends its claim.
+	preflight := func(start executioncontrol.Acknowledgement) error {
+		return transport.PreflightCredential(ctx, "node-1", start, runID, lifetime)
+	}
+	// untouched is a pod nothing was written to and nothing offered: asking
+	// now, it is told to ask again.
+	untouched := func() {
+		GinkgoHelper()
+		Expect(patches.Load()).To(BeZero(), "a pod was patched")
+		_, err := store.take(ctx, "uid-"+producerPod, runID, 0)
+		Expect(err).To(MatchError(errNoCredentialOffer), "a credential was offered, or an offer's tombstone left")
+	}
+
 	BeforeEach(func() {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(context.Background(), 30*time.Second)
@@ -205,24 +218,12 @@ var _ = Describe("a Run credential pulled by its producer", func() {
 			return false, nil, nil
 		})
 
-		endpoint, err := url.Parse(harness.Endpoint)
-		Expect(err).ToNot(HaveOccurred())
-		port, err := strconv.Atoi(endpoint.Port())
-		Expect(err).ToNot(HaveOccurred())
-		config := NewConfig("test-ns", "")
-		config.OutputPlaneEnabled = true
-		config.ArtifactDaemonPort = port
-		config.ArtifactDaemonTLSEnabled = true
-		config.ArtifactDaemonTLSCert = harness.PKI.clientCert
-		config.ArtifactDaemonTLSKey = harness.PKI.clientKey
-		config.ArtifactDaemonTLSCACert = harness.PKI.caCert
-
 		store = NewRunCredentials()
 		DeferCleanup(store.Close)
 		logger = lagertest.NewTestLogger("pull")
 		routes = &RunCredentialHandler{Logger: logger, Clientset: clientset, Namespace: "test-ns", Credentials: store,
 			pollHold: 10 * time.Millisecond, verdictWait: 50 * time.Millisecond}
-		pull, err = NewPullCredentialTransport(NewOutputSource(clientset, config, harness.Signer), store)
+		pull, err = NewPullCredentialTransport(harnessOutputSource(harness, clientset), store)
 		Expect(err).ToNot(HaveOccurred())
 		pull.pollGrace = 300 * time.Millisecond
 		pull.acknowledgementWait = 5 * time.Second
@@ -255,6 +256,34 @@ var _ = Describe("a Run credential pulled by its producer", func() {
 		Expect(logger.Buffer().Contents()).ToNot(ContainSubstring("run-credential-not-delivered"))
 	})
 
+	It("is looked at before the claim is spent, by a preflight that writes and offers nothing", func() {
+		start := jobStart()
+		done := produce(runID, nil)
+
+		Expect(preflight(start)).To(Succeed())
+		Expect(patches.Load()).To(BeZero(), "the preflight patched the pod")
+		Expect(currentPod().Spec.ActiveDeadlineSeconds).To(BeNil())
+		Consistently(done, 100*time.Millisecond).ShouldNot(Receive(), "the preflight answered the pod's poll")
+		Expect(heldBytes()).To(BeZero())
+		Expect(logger.Buffer().Contents()).ToNot(ContainSubstring("run-credential-not-ready"))
+
+		By("the delivery that follows still succeeding")
+		Expect(deliver(start)).To(Succeed())
+		Eventually(done, 5*time.Second).Should(Receive(HaveField("Ready", http.StatusOK)))
+	})
+
+	It("is refused by the delivery as it ever was when the pod changes after the preflight passed", func() {
+		start := jobStart()
+		done := produce(runID, nil)
+		Expect(preflight(start)).To(Succeed())
+
+		writePod(func(pod *corev1.Pod) { pod.DeletionTimestamp = &metav1.Time{Time: time.Now()} })
+
+		Expect(deliver(start)).To(MatchError(output.ErrUnresolved))
+		Expect(patches.Load()).To(BeZero())
+		Consistently(done, 100*time.Millisecond).ShouldNot(Receive(HaveField("Credential", Not(BeEmpty()))))
+	})
+
 	It("keeps a deadline the pod already has that is tighter", func() {
 		start := jobStart()
 		writePod(func(pod *corev1.Pod) {
@@ -272,12 +301,17 @@ var _ = Describe("a Run credential pulled by its producer", func() {
 		Expect(patches.Load()).To(BeZero())
 	})
 
-	DescribeTable("gives nothing to anything but the start's live pod, and patches nothing",
+	DescribeTable("gives nothing to anything but the start's live pod, and patches nothing, before the claim or after",
 		func(process executioncontrol.ProcessIdentity, prepare func(start *executioncontrol.Acknowledgement), want error) {
 			start := started(process)
 			prepare(&start)
 			done := produce(runID, nil)
 
+			By("the preflight refusing it, with the claim unspent")
+			Expect(preflight(start)).To(MatchError(want))
+			Expect(logger.Buffer().Contents()).To(ContainSubstring("run-credential-not-ready"), "the preflight's reason was not logged")
+
+			By("the delivery refusing it all the same")
 			err := deliver(start)
 			Expect(err).To(MatchError(want))
 
@@ -327,10 +361,24 @@ var _ = Describe("a Run credential pulled by its producer", func() {
 		Expect(deliver(start)).To(MatchError(ContainSubstring("handed its credential by exec, and this web has no exec credential transport")))
 		Consistently(done, 100*time.Millisecond).ShouldNot(Receive())
 
+		Expect(preflight(start)).To(MatchError(ContainSubstring("handed its credential by exec, and this web has no exec credential transport")))
+
 		By("the pull transport refusing it itself")
 		err := pull.DeliverCredential(ctx, "node-1", start, runID, lifetime, bytes.Clone(canaryCredential))
 		Expect(err).To(MatchError(output.ErrInvalidIdentity))
+		Expect(pull.PreflightCredential(ctx, "node-1", start, runID, lifetime)).To(MatchError(output.ErrInvalidIdentity))
 		Expect(patches.Load()).To(BeZero())
+	})
+
+	It("fails its preflight within the grace, naming why, when the pod never asks", func() {
+		start := jobStart()
+		began := time.Now()
+		err := preflight(start)
+		Expect(err).To(MatchError(output.ErrUnresolved))
+		Expect(err).To(MatchError(ContainSubstring("pod producer did not ask this web for its Run credential within 300ms")))
+		Expect(time.Since(began)).To(BeNumerically(">=", 300*time.Millisecond))
+		Expect(time.Since(began)).To(BeNumerically("<", 5*time.Second))
+		untouched()
 	})
 
 	It("fails within its grace, having patched and offered nothing, when the pod never asks", func() {
@@ -348,13 +396,13 @@ var _ = Describe("a Run credential pulled by its producer", func() {
 	})
 
 	DescribeTable("judges the execution and the pod again once the pod has asked, and patches and offers nothing if either changed while it waited",
-		func(change func(), want error) {
+		func(attempt func(executioncontrol.Acknowledgement) error, change func(), want error) {
 			start := jobStart()
 			pull.pollGrace = time.Minute
 			failed := make(chan error, 1)
 			go func() {
 				defer GinkgoRecover()
-				failed <- deliver(start)
+				failed <- attempt(start)
 			}()
 			// The delivery has judged the target and is waiting for it to ask.
 			Eventually(func() bool {
@@ -372,33 +420,54 @@ var _ = Describe("a Run credential pulled by its producer", func() {
 			Expect(err).To(MatchError(errNoCredentialOffer))
 
 			Eventually(failed, 5*time.Second).Should(Receive(MatchError(want)))
-			Expect(patches.Load()).To(BeZero(), "the delivery patched a pod it had stopped being able to vouch for")
-			_, err = store.take(ctx, "uid-"+producerPod, runID, 0)
-			Expect(err).To(MatchError(errNoCredentialOffer), "the delivery offered or tombstoned a credential")
+			untouched()
 		},
-		Entry("the execution finished", func() {
+		Entry("a delivery: the execution finished", deliver, func() {
 			_, err := harness.Client.RecordOutcome(ctx, identity, executioncontrol.AcknowledgementFinish, executioncontrol.ExitOutcome{ExitCode: 0})
 			Expect(err).ToNot(HaveOccurred())
 		}, output.ErrConflict),
-		Entry("the execution was stopped", func() {
+		Entry("a delivery: the execution was stopped", deliver, func() {
 			_, err := harness.Client.RequestStop(ctx, identity)
 			Expect(err).ToNot(HaveOccurred())
 			_, err = harness.Client.RecordOutcome(ctx, identity, executioncontrol.AcknowledgementStop, executioncontrol.ExitOutcome{ExitCode: 143})
 			Expect(err).ToNot(HaveOccurred())
 		}, output.ErrConflict),
-		Entry("the pod's container was restarted", func() {
+		Entry("a delivery: the pod's container was restarted", deliver, func() {
 			writePod(func(pod *corev1.Pod) {
 				pod.Status.ContainerStatuses[0].RestartCount = 1
 				pod.Status.ContainerStatuses[0].ContainerID = "containerd://second"
 			})
 		}, output.ErrUnresolved),
-		Entry("the pod's container was replaced", func() {
+		Entry("a delivery: the pod's container was replaced", deliver, func() {
 			writePod(func(pod *corev1.Pod) { pod.Status.ContainerStatuses[0].ContainerID = "containerd://second" })
 		}, output.ErrConflict),
-		Entry("the pod began terminating", func() {
+		Entry("a delivery: the pod began terminating", deliver, func() {
 			writePod(func(pod *corev1.Pod) { pod.DeletionTimestamp = &metav1.Time{Time: time.Now()} })
 		}, output.ErrUnresolved),
-		Entry("the pod was replaced", replacePod, output.ErrUnresolved),
+		Entry("a delivery: the pod was replaced", deliver, replacePod, output.ErrUnresolved),
+		Entry("a preflight: the execution finished", preflight, func() {
+			_, err := harness.Client.RecordOutcome(ctx, identity, executioncontrol.AcknowledgementFinish, executioncontrol.ExitOutcome{ExitCode: 0})
+			Expect(err).ToNot(HaveOccurred())
+		}, output.ErrConflict),
+		Entry("a preflight: the execution was stopped", preflight, func() {
+			_, err := harness.Client.RequestStop(ctx, identity)
+			Expect(err).ToNot(HaveOccurred())
+			_, err = harness.Client.RecordOutcome(ctx, identity, executioncontrol.AcknowledgementStop, executioncontrol.ExitOutcome{ExitCode: 143})
+			Expect(err).ToNot(HaveOccurred())
+		}, output.ErrConflict),
+		Entry("a preflight: the pod's container was restarted", preflight, func() {
+			writePod(func(pod *corev1.Pod) {
+				pod.Status.ContainerStatuses[0].RestartCount = 1
+				pod.Status.ContainerStatuses[0].ContainerID = "containerd://second"
+			})
+		}, output.ErrUnresolved),
+		Entry("a preflight: the pod's container was replaced", preflight, func() {
+			writePod(func(pod *corev1.Pod) { pod.Status.ContainerStatuses[0].ContainerID = "containerd://second" })
+		}, output.ErrConflict),
+		Entry("a preflight: the pod began terminating", preflight, func() {
+			writePod(func(pod *corev1.Pod) { pod.DeletionTimestamp = &metav1.Time{Time: time.Now()} })
+		}, output.ErrUnresolved),
+		Entry("a preflight: the pod was replaced", preflight, replacePod, output.ErrUnresolved),
 	)
 
 	It("counts a pod that asked a moment before the delivery began", func() {
@@ -541,3 +610,20 @@ var _ = Describe("a Run credential pulled by its producer", func() {
 		Eventually(done, 5*time.Second).Should(Receive())
 	})
 })
+
+// harnessOutputSource is an output source over clientset whose one node,
+// node-1, is the harness's daemon.
+func harnessOutputSource(harness *outputDaemonHarness, clientset *fake.Clientset) *OutputSource {
+	endpoint, err := url.Parse(harness.Endpoint)
+	Expect(err).ToNot(HaveOccurred())
+	port, err := strconv.Atoi(endpoint.Port())
+	Expect(err).ToNot(HaveOccurred())
+	config := NewConfig("test-ns", "")
+	config.OutputPlaneEnabled = true
+	config.ArtifactDaemonPort = port
+	config.ArtifactDaemonTLSEnabled = true
+	config.ArtifactDaemonTLSCert = harness.PKI.clientCert
+	config.ArtifactDaemonTLSKey = harness.PKI.clientKey
+	config.ArtifactDaemonTLSCACert = harness.PKI.caCert
+	return NewOutputSource(clientset, config, harness.Signer)
+}
