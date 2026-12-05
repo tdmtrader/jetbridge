@@ -46,7 +46,9 @@ type Worker struct {
 //
 // Every field may be nil, and each nil has one meaning:
 //
-//   - Executor: no exec-mode I/O; a container bakes its command into the Pod.
+//   - Executor: this web holds no exec transport. That is every web on the
+//     job step runtime, whose steps are step Jobs. On the exec step runtime
+//     only a test has none, and its container bakes the command into the Pod.
 //   - VolumeRepo: LookupVolume finds no cache-backed volumes.
 //   - ArtifactLocator: with no ArtifactDaemonHostPath either, the worker has
 //     no storage backend. With a host path, a private locator is made.

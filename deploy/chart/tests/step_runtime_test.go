@@ -16,9 +16,9 @@ import (
 // binary's default, and a flag an older web does not know would refuse to
 // start it (the chart tracks core; the image lags it by one pipeline run).
 // job adds the launcher image and the envelope URL the step pod fetches its
-// request from, and the grants that runtime needs. pods/exec stays in both
-// modes: fly intercept is an exec, and so is closing an execution the exec
-// runtime started.
+// request from, and the grants that runtime needs. pods/exec is still granted
+// under both: a web on job from this release uses it for nothing, but a web
+// image from before it does, so the grant is removed in a later change.
 //
 // batch/jobs list and delete are granted in both modes: a web switched from
 // job back to exec still has step Jobs to collect, and nothing else removes
@@ -94,7 +94,7 @@ func TestTheJobStepRuntimeRendersItsFlagsAndGrants(t *testing.T) {
 		}
 	}
 	if !rulesGrant(role.Rules, "", "pods/exec", "create") {
-		t.Errorf("the job runtime dropped pods/exec create, which a Run-owned exact execution still needs: %+v", role.Rules)
+		t.Errorf("the job runtime dropped pods/exec create, which a web image from before this release still needs: %+v", role.Rules)
 	}
 	if !grants(webClusterRole(t, out), "authentication.k8s.io", "tokenreviews", "create") {
 		t.Error("the job runtime does not grant tokenreviews create on the web ClusterRole")

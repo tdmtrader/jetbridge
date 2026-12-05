@@ -37,16 +37,19 @@ production emits `/artifacts/steps/{key}`.
 ## Kubernetes runtime
 
 **Under the exec step runtime every production step runs through `execProcess`;
-`Process`/`newProcess` is a test-only fallback.** `atc/atccmd/wiring_jetbridge.go` sets
-`factory.K8sExecutor` whenever the K8s runtime is configured and `atc/worker/factory.go`
-hands it to every worker it builds, so the fallback (taken only when a container has no
-executor) never fires — which makes `Process.Wait`'s delete-pod-on-cancel branch dead
-code. Under `--kubernetes-step-runtime=job` every step the web runs is a batch/v1 Job
-instead (`step_job.go`, `Container.jobRuntime`), with no exec at all, a Run's exact
-executions included (`exact_job_process.go`, `exact_job_wait.go`; ADR-0018). What still
-execs under `job` is listed, site by site, in `execSitesUnderJobRuntime`
-(`exact_control_inventory_test.go`): `fly intercept`, the Run credential handoff, and
-the leftovers of a step the exec runtime started. A step in flight across a change of
+`Process`/`newProcess` is a test-only fallback.** One place decides whether the web holds
+an exec transport (`newExecTransport` in `atc/atccmd/wiring_jetbridge.go`): a web on
+`exec` always does, `atc/worker/factory.go` hands it to every worker it builds, and so
+the fallback (taken only when a container on the exec step runtime has no executor)
+never fires — which makes `Process.Wait`'s delete-pod-on-cancel branch dead code. A web
+on `--kubernetes-step-runtime=job` holds no exec transport at all, and does not reach
+the fallback either: every step it runs is a batch/v1 Job (`step_job.go`,
+`Container.jobRuntime`), a Run's exact executions included (`exact_job_process.go`,
+`exact_job_wait.go`; ADR-0018), and `Container.Run` returns before it. What used to exec
+under `job` is listed, site by site, with what now stops it, in
+`execSitesUnderJobRuntime` (`exact_control_inventory_test.go`): `fly intercept` is
+refused, a Run's credential is pulled, and the leftovers of a step the exec runtime
+started are left to a web on `exec`. A step in flight across a change of
 step runtime is refused, never run beside the other runtime's pod (`runtime_switch.go`).
 Read `execProcess` (`exec_process.go`, `exec_readiness.go`) or `step_job.go` when
 reasoning about pod lifecycle; `Process` lives apart in `direct_process.go`.
