@@ -109,10 +109,40 @@ stands.
   reported as an interruption. The ledger is asked, and the outcome stays
   unresolved; nothing runs the command again.
 
-An interruption ends the build errored, like any other step error. The
-build's `error` event states it in one sentence and carries an `interruption`
-object (`reason`, `pod`, `node`, `command_started`). Nothing retries the step
-or reruns the build.
+An interrupted task, get, put or check is run again in place, on another
+node, up to two times (ADR-0015). The build stays started and the step's log
+says so once per repeat: which pod, which node, why, and `repeat n of 2`. The
+engine decides it, around the step and inside each attempt of `attempts:`, so
+a repeat spends no attempt; the runtime only does what the repeat needs:
+
+- **The earlier run is disposed of first.** The lost run's Job (job step
+  runtime) or pause pod (exec step runtime) is deleted by UID and its pod is
+  waited for, then force-deleted, before the new one is made. The repeat has
+  the same handle, Job and pod name and step directory. Its Job or pod is
+  labelled `concourse.ci/interruption-repeat=<n>`, which is how a second pass
+  over the same repeat knows its own. The lost run's step directory is deleted
+  from a lost node that still answers.
+- **The repeat keeps off the lost nodes.** Its pod carries a required node
+  affinity term, `metadata.name NotIn` each node that took an earlier run. The
+  term is left out only when every ready artifact daemon is on a lost node.
+- **Its inputs come from where they still are.** The repeat's fetch init
+  container resolves each input through the daemons as any step does. If one
+  was only on the lost node the repeat is not repeated again: the step ends
+  errored, says the input was lost with the node, and keeps the interruption
+  as its cause. A resource step's answer is read from the node the repeat ran
+  on.
+- **An exact execution is refused.** A repeat of a container under execution
+  control is an error before anything is deleted. No step of a Run's build is
+  repeated in place.
+
+Not repeated: a step of a job that sets `repeat_on_node_loss: false`, a step
+of a build being aborted or past its `timeout:`, and anything that is not an
+interruption. A step that is not repeated, or whose two repeats are spent,
+ends the build errored. The build's `error` event states it in one sentence
+(naming the node of every run when the repeats were spent) and carries an
+`interruption` object (`reason`, `pod`, `node`, `command_started`). Nothing
+reruns the build. Repeats are counted by
+`concourse.steps.interruption_repeats` (`interruption.reason`, `step.type`).
 
 Not detected: a node that stops answering while its pod still reads Running.
 Nothing watches nodes. On the job step runtime the step waits until
