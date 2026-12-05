@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -208,6 +209,35 @@ var _ = Describe("0.4.6 step runtime and privilege mode, through the chart", Ord
 		output = string(session.Out.Contents()) + string(session.Err.Contents())
 		Expect(session.ExitCode()).ToNot(Equal(0))
 		Expect(output).To(ContainSubstring("Owner main/" + pipelineName + "/resource-type/" + ungrantedType + " has no step pod grant"))
+	})
+
+	It("serves step pods on a step channel of its own beside the web's port", func() {
+		ensureDeployed(deployedJobGranted)
+
+		By("the web says where its step channel listens and under which trust anchor")
+		line := webLogLine("step-channel-listening")
+		stepChannelAnchorLogged(line)
+		Expect(line).To(ContainSubstring(`"step_envelope_url_scheme":"http"`), "the chart still sends step pods to the web's own port")
+
+		By("the step channel has a ClusterIP Service of its own, and the web's Service does not carry its port")
+		service := stepChannelService()
+		Expect(service.Spec.Type).To(Equal(corev1.ServiceTypeClusterIP))
+		Expect(service.Spec.Ports).To(HaveLen(1))
+		Expect(fmt.Sprint(service.Spec.Ports[0].Port)).To(Equal(stepChannelPort))
+		web, err := kubeClient.CoreV1().Services(config.Namespace).Get(context.Background(), strings.TrimSuffix(service.Name, "-step"), metav1.GetOptions{})
+		Expect(err).ToNot(HaveOccurred())
+		for _, port := range web.Spec.Ports {
+			Expect(fmt.Sprint(port.Port)).ToNot(Equal(stepChannelPort))
+		}
+
+		By("the listener speaks TLS and serves the step pod routes, and nothing else of the web")
+		expectStepPodRoutes("https", stepChannelPort, http.StatusUnauthorized)
+		for _, path := range []string{"/", "/api/v1/info", "/sky/login"} {
+			Expect(webStatus("https", stepChannelPort, http.MethodGet, path)).To(Equal(http.StatusNotFound), "GET %s on the step channel", path)
+		}
+
+		By("the web's own port still serves the step pod routes, to the step pods sent there")
+		expectStepPodRoutes("http", webHTTPPort, http.StatusUnauthorized)
 	})
 
 	It("collects under exec the step Jobs a job deployment left, and reports a Role without batch/jobs once", func() {
