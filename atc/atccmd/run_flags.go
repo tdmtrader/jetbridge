@@ -68,6 +68,16 @@ type RunCommand struct {
 	// stepEnvelopeHTTPHandler serves StepEnvelopePath; nil when the job step
 	// runtime is off.
 	stepEnvelopeHTTPHandler http.Handler
+	// k8sRunCredentials is where a Run's credential meets the step Job pod
+	// that pulls it: shared between the credential transport every pool's
+	// admitter delivers through and the handler serving the pod's requests.
+	// Only runCredentials() reads or creates it; nil until the job step
+	// runtime needs one.
+	k8sRunCredentials *jetbridge.RunCredentials
+	// runCredentialHTTPHandler serves RunCredentialPath and
+	// RunCredentialReadyPath; nil when this web delivers no credential by
+	// pull.
+	runCredentialHTTPHandler *jetbridge.RunCredentialHandler
 	// k8sRuntime is the runtime configuration and clientset every JetBridge
 	// consumer shares. Only jetbridgeConfig() reads or assembles it.
 	k8sRuntimeOnce sync.Once

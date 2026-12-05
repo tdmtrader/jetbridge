@@ -9,6 +9,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"os"
 	"time"
 
 	"github.com/concourse/concourse/artifactcap"
@@ -25,6 +26,7 @@ import (
 	"github.com/concourse/concourse/atc/runs"
 	"github.com/concourse/concourse/atc/worker"
 	"github.com/concourse/concourse/atc/worker/jetbridge"
+	"github.com/tedsuo/ifrit"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 )
@@ -257,6 +259,52 @@ func (cmd *RunCommand) stepEnvelopeHandler(logger lager.Logger) (http.Handler, e
 	}, nil
 }
 
+// runCredentials is the one Run credential rendezvous of this web: the pull
+// transport offers into it and the handler serves from it.
+func (cmd *RunCommand) runCredentials() *jetbridge.RunCredentials {
+	if cmd.k8sRunCredentials == nil {
+		cmd.k8sRunCredentials = jetbridge.NewRunCredentials()
+	}
+	return cmd.k8sRunCredentials
+}
+
+// runCredentialHandler serves a Run's credential to the step Job pod that
+// pulls it, or nil when this web delivers none that way: the job step runtime
+// is off, or it admits no Run credential at all.
+func (cmd *RunCommand) runCredentialHandler(logger lager.Logger) (*jetbridge.RunCredentialHandler, error) {
+	if cmd.Kubernetes.Namespace == "" || cmd.Kubernetes.StepRuntime != jetbridge.StepRuntimeJob || cmd.runAdmitter == nil {
+		return nil, nil
+	}
+	rt, err := cmd.jetbridgeConfig()
+	if err != nil {
+		return nil, err
+	}
+	return &jetbridge.RunCredentialHandler{
+		Logger:      logger.Session("run-credential"),
+		Clientset:   rt.clientset,
+		Namespace:   rt.config.Namespace,
+		Credentials: cmd.runCredentials(),
+	}, nil
+}
+
+// runCredentialShutdown closes the rendezvous when the web is told to stop,
+// so every poll, acknowledgement and delivery waiting in it is answered at
+// once (and the credentials it holds are zeroed) rather than holding the
+// HTTP server's drain to its limit. The rendezvous is forgotten with it: a
+// later boot of the same command makes its own.
+func (cmd *RunCommand) runCredentialShutdown() ifrit.Runner {
+	credentials := cmd.k8sRunCredentials
+	return ifrit.RunFunc(func(signals <-chan os.Signal, ready chan<- struct{}) error {
+		close(ready)
+		<-signals
+		credentials.Close()
+		if cmd.k8sRunCredentials == credentials {
+			cmd.k8sRunCredentials = nil
+		}
+		return nil
+	})
+}
+
 // artifactLocator is the one artifact locator of this web: every pool's worker
 // factory records into it and the Reaper drops from it. It is the only place a
 // locator is created. Without one, workers skip recording output locations.
@@ -336,7 +384,7 @@ func (cmd *RunCommand) workerFactory(logger lager.Logger, dbConn db.DbConn, lock
 			if err := cmd.configureOutputReads(dbConn, source); err != nil {
 				return worker.DefaultFactory{}, worker.DB{}, err
 			}
-			if err := cmd.configureRunInputUploads(dbConn, runFactory, dbTeamFactory, source); err != nil {
+			if err := cmd.configureRunInputUploads(logger, dbConn, runFactory, dbTeamFactory, source); err != nil {
 				return worker.DefaultFactory{}, worker.DB{}, err
 			}
 			executionStarter.Source = source

@@ -188,6 +188,9 @@ func (cmd *RunCommand) constructAPIMembers(
 		return nil, err
 	}
 	cmd.stepEnvelopeHTTPHandler = stepEnvelopeHandler
+	if cmd.runCredentialHTTPHandler, err = cmd.runCredentialHandler(logger); err != nil {
+		return nil, err
+	}
 
 	var httpHandler, httpsHandler http.Handler
 	if cmd.isTLSEnabled() {
@@ -266,6 +269,9 @@ func (cmd *RunCommand) constructAPIMembers(
 
 	if cmd.mcpCleanup != nil {
 		members = append(members, grouper.Member{Name: "mcp-auth-cleanup", Runner: cmd.mcpCleanup})
+	}
+	if cmd.k8sRunCredentials != nil {
+		members = append(members, grouper.Member{Name: "run-credentials", Runner: cmd.runCredentialShutdown()})
 	}
 	return members, nil
 }
@@ -425,12 +431,7 @@ func (cmd *RunCommand) constructHTTPHandler(
 		}
 	}
 
-	// A step pod's launcher authenticates with its pod-bound projected
-	// ServiceAccount token, not a Concourse session: the handler verifies
-	// it with the cluster and sits outside the web auth wrapper.
-	if cmd.stepEnvelopeHTTPHandler != nil {
-		routes.Handle(jetbridge.StepEnvelopePath, cmd.stepEnvelopeHTTPHandler)
-	}
+	cmd.handleStepPodRoutes(routes)
 
 	return wrappa.LoggerHandler{
 		Logger: logger,
@@ -730,4 +731,21 @@ func (cmd *RunCommand) isTLSEnabled() bool {
 
 func (cmd *RunCommand) isMTLSEnabled() bool {
 	return string(cmd.TLSCaCert) != ""
+}
+
+// handleStepPodRoutes registers the routes a step pod calls for itself under
+// the job step runtime. Their caller authenticates with its pod-bound
+// projected ServiceAccount token, not a Concourse session: each handler
+// verifies it with the cluster and sits outside the web auth wrapper.
+func (cmd *RunCommand) handleStepPodRoutes(routes *http.ServeMux) {
+	// A step pod's launcher fetching its step envelope.
+	if cmd.stepEnvelopeHTTPHandler != nil {
+		routes.Handle(jetbridge.StepEnvelopePath, cmd.stepEnvelopeHTTPHandler)
+	}
+	// An exact task's command asking for its Run's credential, and
+	// acknowledging it.
+	if handler := cmd.runCredentialHTTPHandler; handler != nil {
+		routes.HandleFunc(jetbridge.RunCredentialPath, handler.ServePoll)
+		routes.HandleFunc(jetbridge.RunCredentialReadyPath, handler.ServeReady)
+	}
 }

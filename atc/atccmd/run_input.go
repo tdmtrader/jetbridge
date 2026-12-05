@@ -9,6 +9,7 @@ import (
 	"os"
 	"time"
 
+	"code.cloudfoundry.org/lager/v3"
 	"github.com/concourse/concourse/atc/api/pipelinerunserver"
 	"github.com/concourse/concourse/atc/db"
 	"github.com/concourse/concourse/atc/runinput"
@@ -59,7 +60,7 @@ func (cmd *RunCommand) validateRunInputSigningKey() error {
 	return err
 }
 
-func (cmd *RunCommand) configureRunInputUploads(conn db.DbConn, factory db.PipelineRunFactory, teams db.TeamFactory, source *jetbridge.OutputSource) error {
+func (cmd *RunCommand) configureRunInputUploads(logger lager.Logger, conn db.DbConn, factory db.PipelineRunFactory, teams db.TeamFactory, source *jetbridge.OutputSource) error {
 	cmd.runAdmitter = nil
 	if cmd.runInputAuthority == nil {
 		return nil
@@ -68,7 +69,7 @@ func (cmd *RunCommand) configureRunInputUploads(conn db.DbConn, factory db.Pipel
 	if err != nil {
 		return err
 	}
-	transport, err := execCredentialTransport(source)
+	transport, err := cmd.credentialTransport(logger, source)
 	if err != nil {
 		return err
 	}
@@ -96,6 +97,27 @@ func (cmd *RunCommand) validateRunCredentialWorkerImages() error {
 // image carries, at the socket every workload's template names (ADR-0007).
 func execCredentialTransport(source *jetbridge.OutputSource) (*jetbridge.ExecCredentialTransport, error) {
 	return jetbridge.NewExecCredentialTransport(source, "/usr/local/bin/jb-review-worker", "/dev/shm/jb-review/auth.sock")
+}
+
+// credentialTransport delivers a Run's credential by the transport its
+// producer's pod has. The exec side is always there: a pause pod started
+// under the exec step runtime outlives a switch to job, and its start still
+// names it. The pull side exists only under the job step runtime, which is
+// also when the web serves the routes a step Job's pod pulls from; without
+// it a step Job's start is refused by name.
+func (cmd *RunCommand) credentialTransport(logger lager.Logger, source *jetbridge.OutputSource) (jetbridge.CredentialTransport, error) {
+	exec, err := execCredentialTransport(source)
+	if err != nil {
+		return jetbridge.CredentialTransport{}, err
+	}
+	transport := jetbridge.CredentialTransport{Logger: logger.Session("run-credential-delivery"), Exec: exec}
+	if cmd.Kubernetes.StepRuntime == jetbridge.StepRuntimeJob {
+		transport.Pull, err = jetbridge.NewPullCredentialTransport(source, cmd.runCredentials())
+		if err != nil {
+			return jetbridge.CredentialTransport{}, err
+		}
+	}
+	return transport, nil
 }
 
 // credentialHandoffConfig delivers only into the operator's pinned worker
