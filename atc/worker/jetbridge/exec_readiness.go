@@ -164,7 +164,7 @@ func (p *execProcess) waitForRunning(ctx context.Context) error {
 				if !unschedulableFirstSeen.IsZero() && lastPod != nil {
 					msg, _ := isPodUnschedulable(lastPod)
 					writePodDiagnostics(lastPod, p.processIO.Stderr)
-					return fmt.Errorf("pod scheduling timeout: Unschedulable for %s: %s", schedTimeout, msg)
+					return p.container.repeatUnschedulable(fmt.Errorf("pod scheduling timeout: Unschedulable for %s: %s", schedTimeout, msg))
 				}
 				if lastPod != nil {
 					writePodDiagnostics(lastPod, p.processIO.Stderr)
@@ -259,7 +259,7 @@ func (p *execProcess) waitForRunning(ctx context.Context) error {
 			}
 			if time.Since(unschedulableFirstSeen) > schedTimeout {
 				writePodDiagnostics(pod, p.processIO.Stderr)
-				return fmt.Errorf("pod scheduling timeout: Unschedulable for %s: %s", schedTimeout, message)
+				return p.container.repeatUnschedulable(fmt.Errorf("pod scheduling timeout: Unschedulable for %s: %s", schedTimeout, message))
 			}
 		} else {
 			unschedulableFirstSeen = time.Time{}
