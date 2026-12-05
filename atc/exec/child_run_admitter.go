@@ -78,6 +78,14 @@ type ChildRunRequest struct {
 	// as Earlier, and nothing was admitted. A request the port already
 	// holds a run for re-attaches to it whatever the earlier ones say.
 	After []atc.PlanID
+
+	// Before is the plans of the calls the same step makes in the attempts
+	// of an `attempts:` after this one. Once one of them has a run, this
+	// call's attempt is over: the port admits no run for it that it does
+	// not already hold, and answers with a ChildRun that says Superseded.
+	// A build's plan run again from the top makes the earlier attempt's
+	// calls again, and the later attempt's run may be running.
+	Before []atc.PlanID
 }
 
 // ChildRun is the admitted run, in the terms the step reports it in.
@@ -93,12 +101,16 @@ type ChildRunRequest struct {
 // Earlier answers a request with After for which nothing was admitted: the
 // run of an earlier call of the step that has not ended, or that ended
 // saying a lost run of it may be alive.
+//
+// Superseded answers a request with Before for which nothing was admitted: a
+// later call of the step already has a run.
 type ChildRun struct {
-	RunID    int
-	Number   int
-	Replayed bool
-	Absent   bool
-	Earlier  *ChildRunStatus
+	RunID      int
+	Number     int
+	Replayed   bool
+	Absent     bool
+	Earlier    *ChildRunStatus
+	Superseded bool
 }
 
 // ChildRunObservation is a step asking after the child run it admitted, as

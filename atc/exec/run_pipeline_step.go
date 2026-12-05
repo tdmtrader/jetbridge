@@ -177,7 +177,18 @@ func (step *RunPipelineStep) run(ctx context.Context, state RunState, delegate R
 			Readmission:  readmission,
 			ReattachOnly: spentAll != nil,
 			After:        shared.earlier(step.planID),
+			Before:       shared.later(step.planID),
 		})
+		if err == nil && admitted.Superseded {
+			// A later attempt of the step already has its run: this attempt
+			// is over, and is being run again by a web that restarted.
+			// Nothing is admitted for it beside that run. The step fails,
+			// so the later attempt is come to and attaches to its own.
+			fmt.Fprintf(stderr, "a later attempt of this step already has its run; no run is admitted for this attempt\n")
+			delegate.Finished(logger, false)
+
+			return false, nil
+		}
 		if err == nil && admitted.Earlier != nil {
 			// The step made this call before, in an earlier attempt, and
 			// that call's run stands in the way: nothing was admitted.

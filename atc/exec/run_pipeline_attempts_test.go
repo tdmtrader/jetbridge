@@ -26,11 +26,18 @@ type attemptsPort struct {
 	// ends is how the run of each readmission of each attempt ends.
 	ends map[atc.PlanID][]exec.ChildRunStatus
 
+	// superseded is the attempts a later attempt already has a run for: the
+	// port admits nothing for them.
+	superseded map[atc.PlanID]bool
+
 	admitted []string
 	runs     []exec.ChildRunStatus
 }
 
 func (p *attemptsPort) AdmitChildRun(_ context.Context, request exec.ChildRunRequest) (exec.ChildRun, error) {
+	if p.superseded[request.PlanID] && len(request.Before) > 0 {
+		return exec.ChildRun{Superseded: true}, nil
+	}
 	if request.ReattachOnly {
 		return exec.ChildRun{Absent: true}, nil
 	}
@@ -108,6 +115,25 @@ var _ = Describe("attempts over a waited run_pipeline step", func() {
 		state := exec.NewRunState(noopStepper, vars.StaticVariables{})
 		stepOk, stepErr = exec.RetryUnder([][]atc.PlanID{{"first"}, {"second"}, {"third"}},
 			attempt("first"), attempt("second"), attempt("third")).Run(ctx, state)
+	})
+
+	// A web that restarted runs the plan again from the top. An attempt a
+	// later one has followed is over: the port gives it no run it did not
+	// have, and the step fails without one, so the later attempt is reached
+	// and attaches to its own.
+	Context("when the port says a later attempt of the step already has a run", func() {
+		BeforeEach(func() {
+			port.superseded = map[atc.PlanID]bool{"first": true}
+			port.ends["first"] = []exec.ChildRunStatus{succeeded}
+			port.ends["second"] = []exec.ChildRunStatus{succeeded}
+		})
+
+		It("admits nothing for the earlier attempt and goes on to the later one", func() {
+			Expect(stepErr).NotTo(HaveOccurred())
+			Expect(stepOk).To(BeTrue())
+			Expect(port.admitted).To(Equal([]string{"second"}))
+			Expect(lostRuns.MayBeAlive()).To(BeFalse())
+		})
 	})
 
 	Context("when the first attempt's child Run was interrupted and left a lost run that may be alive", func() {
@@ -196,8 +222,10 @@ type siblingsPort struct {
 	admitted   []string
 	reattached []string
 	runs       []exec.ChildRunStatus
-	// named is the earlier calls each call named when it first asked.
-	named map[atc.PlanID][]atc.PlanID
+	// named is the earlier calls each call named when it first asked, and
+	// follows the later ones.
+	named   map[atc.PlanID][]atc.PlanID
+	follows map[atc.PlanID][]atc.PlanID
 }
 
 func (p *siblingsPort) AdmitChildRun(_ context.Context, request exec.ChildRunRequest) (exec.ChildRun, error) {
@@ -209,8 +237,12 @@ func (p *siblingsPort) AdmitChildRun(_ context.Context, request exec.ChildRunReq
 	if p.named == nil {
 		p.named = map[atc.PlanID][]atc.PlanID{}
 	}
+	if p.follows == nil {
+		p.follows = map[atc.PlanID][]atc.PlanID{}
+	}
 	if _, asked := p.named[request.PlanID]; !asked {
 		p.named[request.PlanID] = request.After
+		p.follows[request.PlanID] = request.Before
 	}
 	ends := p.ends[request.PlanID]
 	found := request.Readmission < p.held[request.PlanID]
@@ -430,6 +462,13 @@ var _ = Describe("two waited run_pipeline steps of one template under one `attem
 			Expect(port.named["y1"]).To(Equal([]atc.PlanID{"x1", "x2"}))
 			Expect(port.named["y2"]).To(Equal([]atc.PlanID{"x1", "x2", "y1"}))
 		})
+
+		It("names, with each call, every call the step makes after it, in either `attempts:`", func() {
+			Expect(port.follows["x1"]).To(Equal([]atc.PlanID{"x2", "y1", "y2"}))
+			Expect(port.follows["x2"]).To(Equal([]atc.PlanID{"y1", "y2"}))
+			Expect(port.follows["y1"]).To(Equal([]atc.PlanID{"y2"}))
+			Expect(port.follows["y2"]).To(BeEmpty())
+		})
 	})
 
 	// A step made while the build runs -- one an across makes -- has the id
@@ -454,6 +493,12 @@ var _ = Describe("two waited run_pipeline steps of one template under one `attem
 			Expect(port.named["across-1/0"]).To(BeEmpty())
 			Expect(port.named["across-2/0"]).To(Equal([]atc.PlanID{"across-1/0"}))
 			Expect(port.named["across-2/1"]).To(Equal([]atc.PlanID{"across-1/1"}))
+		})
+
+		It("names, with each call, the call of the step made in the same place after it", func() {
+			Expect(port.follows["across-1/0"]).To(Equal([]atc.PlanID{"across-2/0"}))
+			Expect(port.follows["across-1/1"]).To(Equal([]atc.PlanID{"across-2/1"}))
+			Expect(port.follows["across-2/0"]).To(BeEmpty())
 		})
 
 		It("counts each across the attempts, on its own", func() {

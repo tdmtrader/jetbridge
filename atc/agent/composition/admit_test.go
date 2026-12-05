@@ -136,6 +136,78 @@ var _ = Describe("admitting a child run", func() {
 		})
 	})
 
+	// An attempt that a later attempt of the same step has followed is over.
+	// A web that restarted runs it again from the top: it re-attaches to
+	// what it had, and admits nothing more, because the later attempt's Run
+	// may be running.
+	Describe("a call that a later call of the same step has followed", func() {
+		var earlier, later composition.Request
+
+		BeforeEach(func() {
+			earlier = req
+			earlier.Before = []atc.PlanID{"1/3", "1/never-called"}
+			later = req
+			later.PlanID = atc.PlanID("1/3")
+		})
+
+		It("is given no Run in place of its interrupted one once the later call has a Run", func() {
+			first, err := service.Admit(ctx, earlier)
+			Expect(err).NotTo(HaveOccurred())
+			second, err := service.Admit(ctx, later)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(second.RunID).NotTo(Equal(first.RunID))
+
+			again := earlier
+			again.Readmission = 1
+			refused, err := service.Admit(ctx, again)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(refused.Superseded).To(BeTrue())
+			Expect(refused.RunID).To(BeZero())
+			Expect(countOf("SELECT count(*) FROM pipeline_runs")).To(Equal(2))
+			Expect(countOf("SELECT count(*) FROM composition_iterations")).To(Equal(2))
+		})
+
+		It("is given no first Run either, when it never had one", func() {
+			_, err := service.Admit(ctx, later)
+			Expect(err).NotTo(HaveOccurred())
+
+			refused, err := service.Admit(ctx, earlier)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(refused.Superseded).To(BeTrue())
+			Expect(countOf("SELECT count(*) FROM pipeline_runs")).To(Equal(1))
+		})
+
+		It("re-attaches to the Runs it already has", func() {
+			first, err := service.Admit(ctx, earlier)
+			Expect(err).NotTo(HaveOccurred())
+			again := earlier
+			again.Readmission = 1
+			second, err := service.Admit(ctx, again)
+			Expect(err).NotTo(HaveOccurred())
+			_, err = service.Admit(ctx, later)
+			Expect(err).NotTo(HaveOccurred())
+
+			replayed, err := service.Admit(ctx, earlier)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(replayed.Superseded).To(BeFalse())
+			Expect(replayed.Replayed).To(BeTrue())
+			Expect(replayed.RunID).To(Equal(first.RunID))
+
+			replayed, err = service.Admit(ctx, again)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(replayed.Replayed).To(BeTrue())
+			Expect(replayed.RunID).To(Equal(second.RunID))
+			Expect(countOf("SELECT count(*) FROM pipeline_runs")).To(Equal(3))
+		})
+
+		It("is admitted as ever while no later call has a Run", func() {
+			admitted, err := service.Admit(ctx, earlier)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(admitted.Superseded).To(BeFalse())
+			Expect(admitted.RunID).NotTo(BeZero())
+		})
+	})
+
 	// A run admitted in place of an interrupted one is the same call's next
 	// iteration: a Run of its own, under a key of its own, and idempotent
 	// under (build_id, plan_id, readmission).

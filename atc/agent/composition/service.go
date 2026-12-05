@@ -48,6 +48,15 @@ type Request struct {
 	// A call that already has its Run re-attaches to it whatever the
 	// earlier ones say.
 	After []atc.PlanID
+
+	// Before is the plans of the calls the same step of the same build
+	// makes after this one: the later attempts of an `attempts:`. Once one
+	// of them has a Run, this call's attempt is over, and no Run is
+	// admitted for it that it does not already have; the Result then says
+	// Superseded. A build's plan that is run again from the top asks for
+	// the earlier attempt's calls again, and the later attempt's Run may be
+	// running.
+	Before []atc.PlanID
 }
 
 // Result is what the caller gets back: the child run, and whether this call
@@ -71,6 +80,11 @@ type Result struct {
 	// the Run of an earlier call that has not ended, or that ended saying
 	// a lost run of it may be alive. Nothing else of the Result is set.
 	Earlier *runs.RunStatus
+
+	// Superseded answers a request with Before for which nothing was
+	// admitted: a later call of the same step already has a Run. Nothing
+	// else of the Result is set.
+	Superseded bool
 }
 
 // Service admits child runs through the port.
@@ -122,6 +136,37 @@ func (s *Service) Admit(ctx context.Context, req Request) (Result, error) {
 		return Result{}, err
 	}
 	defer tx.Rollback()
+
+	// An attempt a later attempt of the same step has followed is over: it
+	// keeps the Runs it has and is given no other. The later call's Run may
+	// be running, and one child of a step runs at a time. This is read from
+	// the calls this package recorded, in the transaction that would admit,
+	// so it holds for a plan run again by a web that knows nothing of what
+	// the one before it counted.
+	if len(req.Before) > 0 {
+		plans := make([]string, len(req.Before))
+		for i, plan := range req.Before {
+			plans[i] = string(plan)
+		}
+		var own, followed bool
+		err := tx.QueryRowContext(ctx, `
+			SELECT EXISTS (
+				SELECT 1 FROM composition_iterations i
+				JOIN composition_calls c ON c.id = i.call_id
+				WHERE c.build_id = $1 AND c.plan_id = $2 AND i.ordinal = $3
+			), EXISTS (
+				SELECT 1 FROM composition_iterations i
+				JOIN composition_calls c ON c.id = i.call_id
+				WHERE c.build_id = $1 AND c.plan_id = ANY($4)
+			)
+		`, req.BuildID, string(req.PlanID), req.Readmission+1, pq.Array(plans)).Scan(&own, &followed)
+		if err != nil {
+			return Result{}, err
+		}
+		if followed && !own {
+			return Result{Superseded: true}, nil
+		}
+	}
 
 	// A Run admitted in place of an interrupted one is the call's next
 	// iteration, and there is none without the one before it. The caller

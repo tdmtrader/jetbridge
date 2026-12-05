@@ -77,6 +77,14 @@ type childRunAdmitter struct {
 	service *composition.Service
 }
 
+// NewChildRunAdmitter is the adapter over a composition service: the port the
+// run_pipeline step admits through, as the web wires it. It is exported for
+// the one suite that joins the engine's plans, the step and the real service
+// through it (atc/agent/composition), and decides nothing.
+func NewChildRunAdmitter(service *composition.Service) exec.ChildRunAdmitter {
+	return childRunAdmitter{service: service}
+}
+
 func (a childRunAdmitter) AdmitChildRun(ctx context.Context, req exec.ChildRunRequest) (exec.ChildRun, error) {
 	result, err := a.service.Admit(ctx, composition.Request{
 		BuildID: req.BuildID,
@@ -92,6 +100,7 @@ func (a childRunAdmitter) AdmitChildRun(ctx context.Context, req exec.ChildRunRe
 		Readmission:  req.Readmission,
 		ExistingOnly: req.ReattachOnly,
 		After:        req.After,
+		Before:       req.Before,
 	})
 	if err != nil {
 		return exec.ChildRun{}, err
@@ -107,10 +116,11 @@ func (a childRunAdmitter) AdmitChildRun(ctx context.Context, req exec.ChildRunRe
 	}
 
 	return exec.ChildRun{
-		RunID:    result.RunID,
-		Number:   result.Number,
-		Replayed: result.Replayed,
-		Absent:   result.Absent,
+		RunID:      result.RunID,
+		Number:     result.Number,
+		Replayed:   result.Replayed,
+		Absent:     result.Absent,
+		Superseded: result.Superseded,
 	}, nil
 }
 
