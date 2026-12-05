@@ -126,10 +126,19 @@ original had, made exactly as a rerun a person asks for.
   way to the runtime — waits on no pod, and is recorded as one whose run may
   be alive: it was never shown dead. `attempts:` makes no further attempt
   after one that ended beside such a run, which would be the command run
-  beside it. The same record is told of a step that may have a pod from
-  before a web restart and ended before its runtime looked for it
-  (ADR-0015): the build is not rerun, its log says that this is why, and
-  `attempts:` makes no further attempt after it either.
+  beside it.
+- **A build that was run before is asked about its pods.** What the steps
+  tell the record is what they did, and a plan run again from the top by a
+  web that restarted does not reach every step it reached before
+  (ADR-0015). So when a build that already had a container when its tracking
+  began ends by an interruption, the runtime is asked whether any step pod
+  or step Job that carries the build's id is not known dead, before the
+  rerun is decided. One that is not, or a list that fails, and the build is
+  not rerun; its log names the pod, or says the pods could not be asked
+  about. The question is asked only of a build that an interruption ended,
+  so an aborted build is untouched, and it is asked after the record: a
+  build already refused is not asked. `attempts:` asks the same of the pods
+  of the attempt that just ended before it makes the next.
 - **A timeout that drops an interruption tells the build first.** A step
   past its timeout ends as a timeout, with no error, whatever its error was
   (a check, a get and a put say so themselves; `timeout:` drops the error of

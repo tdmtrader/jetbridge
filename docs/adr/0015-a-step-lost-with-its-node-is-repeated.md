@@ -100,26 +100,59 @@ interrupted.
   interruption names no node: the pod was not lost with its node, and the
   repeat is not kept off it. If the delete fails the step ends with that
   error and no interruption.
-- **A step that never asked keeps its build from being rerun.** The look
-  above is the only thing that finds a pod a web before this one made, and a
-  step can end before it: cancelled by a failed sibling of a fail-fast
-  `in_parallel` while it fetches its image, or in the middle of the list.
-  Its error is the cancellation, which the `in_parallel` drops, and the build
-  would end by the sibling's interruption and be rerun (ADR-0016) beside a
-  pod nobody looked for. So the engine notes, when it starts a build's plan,
-  whether the build already has a container for a step: such a build was run
-  before, by a web before this one or by this one on an earlier tracking.
-  Each task, get, put and check of that build is run under a context on
-  which its runtime says when it has answered (it made a pod with nothing in
-  its way, it follows an earlier run, or it ended with an earlier pod's
-  interruption). A step that ends in an error without that answer tells the
-  build's record (`exec.LostRuns`), and the build is not rerun. The step's
-  error is left as it is, so an aborted build still ends aborted. A step
-  that succeeds is not asked about. A build with no container yet is not
-  watched: its steps have no pod from before. `attempts:` makes no further
-  attempt after one in which a step ended this way: the next attempt has a
-  container of its own, and would run the command beside a pod nobody
-  looked for.
+- **Before anything is run beside a build that was run before, its pods
+  are asked about.** The look above is the only thing by which a step finds
+  a pod a web before this one made, and a plan that is run again from the
+  top does not bring every step to it. A sibling of a fail-fast
+  `in_parallel` is cancelled while it fetches its image; with a limit, the
+  `in_parallel` stops scheduling and never runs the step at all; a sequence
+  ends at an earlier step; a hook is not due this time; an `across` stops; a
+  `timeout:` expires above a step not yet started; an attempt of `attempts:`
+  is replayed and ends before it reaches the step. In each the step says
+  nothing, because it did nothing, and its pod from before is still there.
+  Nothing inferred from what the steps did can cover every such path, so the
+  web does not infer. Every step pod and step Job carries its build's id
+  (`concourse.ci/build-id`) and its container's handle, on both step
+  runtimes, and the engine notes, when it starts a build's plan, whether the
+  build already has a container for a step: such a build was run before, by
+  a web before this one or by this one on an earlier tracking. Of such a
+  build the runtime is asked (`jetbridge.BuildPods`) whether any pod that
+  carries the build's id is not known dead, at the two places where
+  something is about to be run beside the build's pods: the automatic rerun
+  of the build (ADR-0016), and the next attempt of `attempts:`.
+
+  Known dead is the rule above: terminal, or gone from the API. A pod that
+  is being deleted is not dead. A step Job that is unsuspended, unfinished
+  and not being deleted counts with the pods, since its controller may still
+  make one. The question waits up to two minutes for what it finds to end,
+  so a sibling that was just cancelled, whose pod is ending, costs nothing.
+  A list that fails (the API, or a Role that does not grant it) is no
+  answer, and nothing is run on it: no rerun, no further attempt. It changes
+  nothing else about how the build ends, and a build that is aborted while
+  the question waits ends by its cancellation. A build with no container
+  when its tracking began is asked nothing and lists nothing.
+
+  On the `exec` step runtime a pause pod outlives its command until the
+  build ends. One with the command's exit recorded on it is taken as ended;
+  one without is counted as running its command, whether or not a command
+  was ever exec'd into it, because the pod does not say. This is
+  conservative, and its cost is below.
+- **`attempts:` asks about the attempt's pods only.** The next attempt runs
+  in containers of its own, so what it must not run beside is a pod of the
+  attempt that just ended. A pod carries no plan, but it carries its
+  container's handle, and the container's row says which plan it was made
+  for. Every attempt is planned with ids of its own, and a plan made while
+  the build runs (a step's image check and get, the steps an `across` makes)
+  has the id of the plan it was made under, then a `/`. So the pods of an
+  attempt are those whose handle belongs to a container of the build made
+  for a plan inside the attempt, or for a plan whose id begins with one of
+  those and a `/`. A sibling step that is still running beside the attempts,
+  and a later attempt's own pod from before the restart, are not asked
+  about. A pod whose handle has no container row is counted as the
+  attempt's: the row is written before the pod is made, so such a pod is of
+  nothing the build knows. An attempt that failed and whose pods are all
+  known dead is followed by the next attempt, as before; a replayed attempt
+  is not judged by its result.
 - **A lost run is asked about by its number.** The error of a lost run
   carries the way to show that run dead, and it asks by the step's name and
   handle, where a repeat's Job and pod also stand. The step does not ask
@@ -230,21 +263,25 @@ outcome is asked of the ledger, not inferred.
   with two repeats, in a step directory of its own. A check is not counted
   from a pod it finds on either step runtime, by its name or by its handle:
   that pod's label is the number of the check it was made for.
-- The rule that a step which never asked keeps its build from being rerun
-  costs some builds a rerun they could have had. It applies only to a build
-  that already had a container when this tracking of it began, so never to
-  a build that one web runs from start to end. In such a build, a rerun is
-  lost when the build ends by an interruption alone and some task, get, put
-  or check ended in an error before its runtime answered: a sibling of a
-  fail-fast `in_parallel` cancelled before it reached its pod (fetching its
-  image, waiting on a lock, or listing its pods), or a step that ended by
-  the interruption of a step inside it (its image's get) before its own pod
-  was looked for. The rule does not ask whether that one step had a
-  container before, only whether the build had any; a step this web would
-  have started for the first time loses the rerun too. A person can still
-  rerun the build. In the same builds, `attempts:` stops after an attempt
-  that errored before its step reached its runtime (an image that could not
-  be fetched), where it used to go on to the next.
+- Asking about a build's pods costs a build that was run before two lists
+  (its step Jobs and its step pods, by the build's label) when it ends by an
+  interruption, and the same, with a read of its container rows, after each
+  attempt of `attempts:` that is to be followed by another. A build that one
+  web runs from start to end pays nothing. Where a pod is not known dead the
+  question waits up to two minutes before it answers, and the rerun or the
+  next attempt is then not made; a person can still rerun the build. On the
+  `job` step runtime that is a pod that really may be running. On the `exec`
+  step runtime it is also every pause pod of the build, or of the attempt,
+  with no exit recorded: a step that failed before its command was exec'd
+  (an image that could not be pulled), a step that was cancelled, a step past
+  its timeout. So on `exec`, in a build a web picked up after a restart, an
+  attempt that ended in one of those ways is the last, and a build lost
+  beside such a pod is not rerun. A web that is draining does not wait for
+  the answer: a build that ends by an interruption during the drain, while a
+  pod of it is still ending, is finished without its rerun.
+- The question trusts the `concourse.ci/build-id` label. A pod of the build
+  without it is not found. Every step pod and Job of a build gets it where
+  it is made; a check that no build runs has none and is never asked about.
 - Deleting a running pod that cannot be followed stops a command that may
   have been healthy. That is what changing the step runtime under a running
   build costs: the step is repeated under the new runtime, or, for a job
