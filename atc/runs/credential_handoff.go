@@ -15,6 +15,11 @@ import (
 var (
 	ErrCredentialInput    = errors.New("invalid session credential input")
 	ErrCredentialDelivery = errors.New("credential delivery was not acknowledged; inspect the existing Run")
+	// ErrCredentialNotReady is a handoff refused before its claim: the Run's
+	// producer was not in a state to be handed a credential. Nothing was
+	// claimed and no credential was read, so the same handoff may be made
+	// again. Why is in the web's log, not here.
+	ErrCredentialNotReady = errors.New("the Run's producer is not ready for its credential; nothing was claimed, and the handoff may be made again")
 )
 
 func (a *admitter) SetCredentialHandoffConfig(config CredentialHandoffConfig) {
@@ -70,6 +75,15 @@ func (a *admitter) InspectCredentialHandoff(ctx context.Context, ref TemplateRef
 // HandoffCredentials owns and closes input. No database transaction remains
 // open while reading or forwarding it. The second authorization and the claim
 // commit together, after reading, so a revoked owner cannot use an open upload.
+//
+// Between the first authorization and the read, the transport looks at the
+// producer (PreflightCredential). The claim is one-use and a failed delivery
+// is never retried, so a producer that is plainly not there to receive is
+// found while the handoff can still be made again. The look runs only for a
+// caller already authorized as the Run's owner for an available session, so
+// it tells nobody anything about a Run that is not theirs; and it decides
+// nothing afterwards -- the claim, the second authorization and the
+// delivery's own checks are what they were.
 func (a *admitter) HandoffCredentials(ctx context.Context, ref TemplateRef, principal Principal, number int, result string, input io.ReadCloser) (atc.RunCredentialSession, error) {
 	if input == nil {
 		return atc.RunCredentialSession{}, ErrCredentialInput
@@ -86,6 +100,9 @@ func (a *admitter) HandoffCredentials(ctx context.Context, ref TemplateRef, prin
 	config := a.credentialHandoff
 	if config.Transport == nil || config.Lifetime <= 0 || config.Lifetime > MaxCredentialSessionLifetime {
 		return target.RunCredentialSession, ErrCredentialDelivery
+	}
+	if err := config.Transport.PreflightCredential(ctx, target.NodeName, *target.Start, target.RunID, config.Lifetime); err != nil {
+		return target.RunCredentialSession, ErrCredentialNotReady
 	}
 	data, err := io.ReadAll(io.LimitReader(input, 65537))
 	defer clear(data)

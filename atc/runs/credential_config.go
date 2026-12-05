@@ -9,15 +9,28 @@ import (
 	"github.com/concourse/concourse/hangar/executioncontrol"
 )
 
-// CredentialTransport delivers an already-claimed credential to the Pod and
-// process the retained start names, on the node of that name. It creates no
-// worker, and is called only after the Run has committed its one-use claim.
+// CredentialTransport reaches the Pod and process a Run's retained start
+// names, on the node of that name. It creates no worker.
 //
-// nil means the worker acknowledged readiness for runID and the Pod was still
-// that Pod afterwards. The Pod is given at most lifetime from its start. The
-// credential is the caller's: a transport keeps no reference to it once it
-// returns, and puts it in no error, log line or Kubernetes object.
+// PreflightCredential is asked before the Run's one-use claim is committed
+// and before a byte of the credential is read. It only reads -- it writes to
+// no Pod, no node and no store, and it is given no credential -- and reports
+// whether a delivery to this start would be refused as things are: the
+// execution is not running, the Pod is gone or was replaced, the Pod is not
+// where the transport would meet it. It may wait, within ctx, for the Pod to
+// get there. nil grants nothing: DeliverCredential makes every one of these
+// checks again itself, after the claim, and a Run never treats a passed
+// preflight as a fact about the Pod.
+//
+// DeliverCredential delivers an already-claimed credential, and is called
+// only after the Run has committed its claim. nil means the worker
+// acknowledged readiness for runID and the Pod was still that Pod afterwards.
+// The Pod is given at most lifetime from its start. The credential is the
+// caller's: a transport keeps no reference to it once it returns, and puts it
+// in no error, log line or Kubernetes object.
 type CredentialTransport interface {
+	PreflightCredential(ctx context.Context, node string, start executioncontrol.Acknowledgement,
+		runID int, lifetime time.Duration) error
 	DeliverCredential(ctx context.Context, node string, start executioncontrol.Acknowledgement,
 		runID int, lifetime time.Duration, credential []byte) error
 }
