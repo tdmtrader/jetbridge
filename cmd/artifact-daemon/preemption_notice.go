@@ -1,7 +1,7 @@
 package main
 
 // Notice that this daemon's node is being taken, and what the daemon does in
-// the time the notice gives (ADR-0017).
+// the time the notice gives (ADR-0018).
 //
 // Two sources, both about this node only:
 //
