@@ -304,8 +304,13 @@ var _ = Describe("Running an interrupted step again on the exec runtime", func()
 			aborted, abort := context.WithCancel(ctx)
 			abort()
 
+			// It comes back at once, as a run that was not shown dead, and
+			// without the cancellation in its chain: what drops a cancelled
+			// step's error must keep this one.
 			err := runtime.ConfirmLostRunDead(aborted, lost)
-			Expect(errors.Is(err, context.Canceled)).To(BeTrue(), "got %v", err)
+			Expect(errors.Is(err, runtime.ErrEarlierRunMayBeAlive)).To(BeTrue(), "got %v", err)
+			Expect(errors.Is(err, context.Canceled)).To(BeFalse(), "got %v", err)
+			Expect(err.Error()).To(ContainSubstring("context canceled"))
 		})
 	})
 
