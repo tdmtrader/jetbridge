@@ -67,6 +67,9 @@ func (cmd *WebCommand) populateSharedFlags() error {
 		}
 
 		cmd.RunCommand.Auth.AuthFlags.SigningKey = &flag.PrivateKey{PrivateKey: signingKey}
+		// A key of this process's own: what is derived from it (the step
+		// channel's trust anchor) is shared with no other web.
+		cmd.RunCommand.SessionSigningKeyGenerated = true
 	} else {
 		signingKey = cmd.RunCommand.Auth.AuthFlags.SigningKey.PrivateKey
 	}
