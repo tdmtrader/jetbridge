@@ -200,6 +200,30 @@ var _ = Describe("admitting a child run", func() {
 			Expect(countOf("SELECT count(*) FROM pipeline_runs")).To(Equal(3))
 		})
 
+		// Whatever else the request asks: an attempt that is over is told
+		// so, and is not held for an earlier attempt's Run or told its Run
+		// is merely absent.
+		It("is told so when it asks only for a Run it already has, and when it names earlier calls too", func() {
+			_, err := service.Admit(ctx, later)
+			Expect(err).NotTo(HaveOccurred())
+
+			only := earlier
+			only.ExistingOnly = true
+			refused, err := service.Admit(ctx, only)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(refused.Superseded).To(BeTrue())
+			Expect(refused.Absent).To(BeFalse())
+
+			between := earlier
+			between.PlanID = atc.PlanID("1/2b")
+			between.After = []atc.PlanID{"1/never-called"}
+			refused, err = service.Admit(ctx, between)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(refused.Superseded).To(BeTrue())
+			Expect(refused.Earlier).To(BeNil())
+			Expect(countOf("SELECT count(*) FROM pipeline_runs")).To(Equal(1))
+		})
+
 		It("is admitted as ever while no later call has a Run", func() {
 			admitted, err := service.Admit(ctx, earlier)
 			Expect(err).NotTo(HaveOccurred())
