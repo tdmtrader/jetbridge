@@ -502,6 +502,11 @@ func fetchEnvelopeOnce(ctx context.Context, client *http.Client, url, token stri
 
 func newHTTPClient(caFile string) (*http.Client, error) {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
+	// Never the environment's proxy. The launcher runs in the step's own
+	// container, whose environment the step's author sets, and the pod's
+	// token and the step's envelope go to the web and to nothing a variable
+	// there names.
+	transport.Proxy = nil
 	// One connection per attempt. The web that answers 503 is one replica
 	// that does not have this pod's envelope yet; a kept connection would
 	// take every retry back to it, however many others do.
