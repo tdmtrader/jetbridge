@@ -368,3 +368,129 @@ func TestAStepJobIsStartedAndReplacedByItsUID(t *testing.T) {
 		t.Errorf("the Job deletes carry the UID preconditions %q, want the one of the finished Job (%s)", deleted, first.UID)
 	}
 }
+
+// The error of a lost run carries the way to show that run dead, and it asks
+// by the step's name and handle. Once a repeat of the step has been made, its
+// Job and pod stand under both. An old error asked then must take nothing of
+// the repeat's: with the repeat's pod would go its exit, and a web that
+// restarted would run a finished command again.
+func TestALostRunAskedAboutAfterItsRepeatTakesNothingOfTheRepeats(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("the job step runtime", func(t *testing.T) {
+		clientset := fake.NewSimpleClientset()
+		jobControllerDouble(clientset, func(job *batchv1.Job) *corev1.Pod {
+			if job.UID == types.UID("uid-"+job.Name) {
+				pod := terminatedJobPod(job.Name+"-first", 143)
+				pod.Status.Reason = "Shutdown"
+				return pod
+			}
+			return terminatedJobPod(job.Name+"-again", 0)
+		})
+		first := jobRuntimeContainer(t, clientset, db.ContainerTypeTask, runtime.ContainerSpec{Dir: "/tmp/build/task"})
+		process, err := first.Run(ctx, taskCommand, quietIO())
+		if err != nil {
+			t.Fatalf("the first run: %v", err)
+		}
+		_, lost := process.Wait(ctx)
+		if _, interrupted := runtime.InterruptionOf(lost); !interrupted {
+			t.Fatalf("the first run = %v, want an interruption", lost)
+		}
+
+		again := jobRuntimeContainer(t, clientset, db.ContainerTypeTask, runtime.ContainerSpec{
+			Dir: "/tmp/build/task", Repeat: repeatOf(1, "node-1"),
+		})
+		if err := again.prepareRepeat(ctx); err != nil {
+			t.Fatalf("prepareRepeat: %v", err)
+		}
+		process, err = again.Run(ctx, taskCommand, quietIO())
+		if err != nil {
+			t.Fatalf("the repeat: %v", err)
+		}
+		if result, err := process.Wait(ctx); err != nil || result.ExitStatus != 0 {
+			t.Fatalf("the repeat = (exit %d, %v), want exit 0", result.ExitStatus, err)
+		}
+		repeatsJob := stepJobs(t, clientset)[0]
+
+		if alive := runtime.ConfirmLostRunDead(ctx, lost); alive != nil {
+			t.Errorf("the lost run, asked about after its repeat = %v, want it known dead: the repeat's setup disposed of it", alive)
+		}
+		jobs := stepJobs(t, clientset)
+		if len(jobs) != 1 || jobs[0].UID != repeatsJob.UID {
+			t.Fatalf("the Jobs left = %d, want the repeat's Job %s untouched", len(jobs), repeatsJob.UID)
+		}
+		pod, err := clientset.CoreV1().Pods("test-ns").Get(ctx, again.podName+"-again", metav1.GetOptions{})
+		if err != nil {
+			t.Fatalf("the repeat's pod, which holds its exit: %v", err)
+		}
+		if exit, done := podExitCode(pod); !done || exit != 0 {
+			t.Errorf("the repeat's pod says (exit %d, done %v), want its exit 0 still there", exit, done)
+		}
+		// A web that restarted now finds the finished repeat, and runs
+		// nothing.
+		after := resumedJobContainer(t, clientset, db.ContainerTypeTask, runtime.ContainerSpec{Dir: "/tmp/build/task"})
+		resumed, err := runtime.AttachOrRun(ctx, after, taskCommand, quietIO())
+		if err != nil {
+			t.Fatalf("the web that restarted: %v", err)
+		}
+		if result, err := resumed.Wait(ctx); err != nil || result.ExitStatus != 0 {
+			t.Errorf("the web that restarted = (exit %d, %v), want the repeat's exit 0", result.ExitStatus, err)
+		}
+		if jobs := stepJobs(t, clientset); len(jobs) != 1 || jobs[0].UID != repeatsJob.UID {
+			t.Errorf("the web that restarted made a Job of its own: the finished command was run again")
+		}
+	})
+
+	t.Run("the exec step runtime", func(t *testing.T) {
+		clientset := fake.NewSimpleClientset()
+		first := resumedExecContainer(clientset, &destroyingExecutor{}, db.ContainerTypeTask)
+		first.reused = false
+		lost := first.lostRun(runtime.NewInterruptionError(runtime.Interruption{
+			Reason: runtime.InterruptionNodeLost, Pod: first.podName, Node: "node-1", CommandStarted: true,
+		}, nil))
+
+		// The repeat's pause pod, under the step's name, with its exit.
+		repeats := livePausePod(first)
+		repeats.Namespace = "test-ns"
+		repeats.Labels[repeatLabelKey] = "1"
+		repeats.Labels[repeatIDLabelKey] = "run-1"
+		repeats.Annotations = map[string]string{exitStatusAnnotationKey: "0"}
+		if err := clientset.Tracker().Add(repeats); err != nil {
+			t.Fatal(err)
+		}
+
+		if alive := runtime.ConfirmLostRunDead(ctx, lost); alive != nil {
+			t.Errorf("the lost run, asked about after its repeat = %v, want it known dead", alive)
+		}
+		pod, err := clientset.CoreV1().Pods("test-ns").Get(ctx, first.podName, metav1.GetOptions{})
+		if err != nil || pod.Annotations[exitStatusAnnotationKey] != "0" {
+			t.Fatalf("the repeat's pause pod and its exit = (%v, %v), want them untouched", pod, err)
+		}
+		if changes := podChanges(clientset); len(changes) != 0 {
+			t.Errorf("pods were changed (%v), want nothing of the repeat's touched", changes)
+		}
+	})
+
+	// The binding spares only a later run. What the lost run itself left is
+	// still disposed of.
+	t.Run("a lost run with no repeat is still disposed of", func(t *testing.T) {
+		clientset := fake.NewSimpleClientset()
+		jobControllerDouble(clientset, func(job *batchv1.Job) *corev1.Pod {
+			pod := terminatedJobPod(job.Name+"-first", 143)
+			pod.Status.Reason = "Shutdown"
+			return pod
+		})
+		first := jobRuntimeContainer(t, clientset, db.ContainerTypeTask, runtime.ContainerSpec{Dir: "/tmp/build/task"})
+		process, err := first.Run(ctx, taskCommand, quietIO())
+		if err != nil {
+			t.Fatalf("the first run: %v", err)
+		}
+		_, lost := process.Wait(ctx)
+		if alive := runtime.ConfirmLostRunDead(ctx, lost); alive != nil {
+			t.Fatalf("ConfirmLostRunDead = %v", alive)
+		}
+		if jobs := stepJobs(t, clientset); len(jobs) != 0 {
+			t.Errorf("Job %q is left, want the lost run's Job gone", jobs[0].Name)
+		}
+	})
+}

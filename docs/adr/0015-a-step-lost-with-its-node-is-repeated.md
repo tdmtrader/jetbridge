@@ -116,7 +116,20 @@ interrupted.
   build's record (`exec.LostRuns`), and the build is not rerun. The step's
   error is left as it is, so an aborted build still ends aborted. A step
   that succeeds is not asked about. A build with no container yet is not
-  watched: its steps have no pod from before.
+  watched: its steps have no pod from before. `attempts:` makes no further
+  attempt after one in which a step ended this way: the next attempt has a
+  container of its own, and would run the command beside a pod nobody
+  looked for.
+- **A lost run is asked about by its number.** The error of a lost run
+  carries the way to show that run dead, and it asks by the step's name and
+  handle, where a repeat's Job and pod also stand. The step does not ask
+  once a repeat's setup has disposed of the earlier runs (ADR-0016), and the
+  runtime does not rely on that: a Job or pod that carries a repeat number
+  greater than that of the run asked about is a later run's, nothing of it
+  is deleted, and finding one is taken as proof the run asked about is dead,
+  since a repeat makes nothing before its setup has disposed of every run
+  before it. A check is not bound this way: the number on a pod it finds is
+  that of a check before it.
 - **The count survives a restart where the lost run's Job or pod does.** The
   repeat number is a label on the Job and pod of each repeat. The
   interruption a web reports for a Job or pod it found says that number, and
@@ -229,7 +242,9 @@ outcome is asked of the ledger, not inferred.
   was looked for. The rule does not ask whether that one step had a
   container before, only whether the build had any; a step this web would
   have started for the first time loses the rerun too. A person can still
-  rerun the build.
+  rerun the build. In the same builds, `attempts:` stops after an attempt
+  that errored before its step reached its runtime (an image that could not
+  be fetched), where it used to go on to the next.
 - Deleting a running pod that cannot be followed stops a command that may
   have been healthy. That is what changing the step runtime under a running
   build costs: the step is repeated under the new runtime, or, for a job
