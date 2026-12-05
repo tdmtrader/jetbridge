@@ -1,6 +1,7 @@
 package migration_test
 
 import (
+	"context"
 	"database/sql"
 
 	"github.com/concourse/concourse/atc/db/migration"
@@ -35,15 +36,20 @@ var _ = Describe("1789793175 lets any build say a lost run of it may be alive", 
 	// A web that predates the column inserts builds without naming it, and
 	// its builds say nothing; and no build can be left saying neither.
 	It("gives a build made without the column the default, and refuses one that says neither", func() {
-		_, err := database.Exec(`SET session_replication_role = replica`)
+		// One connection: the setting is the session's, and a pool may hand
+		// the next statement another.
+		conn, err := database.Conn(context.Background())
 		Expect(err).NotTo(HaveOccurred())
-		_, err = database.Exec(`INSERT INTO builds (id, name, status, team_id) VALUES (2, '2', 'started', 1)`)
+		defer conn.Close()
+		_, err = conn.ExecContext(context.Background(), `SET session_replication_role = replica`)
+		Expect(err).NotTo(HaveOccurred())
+		_, err = conn.ExecContext(context.Background(), `INSERT INTO builds (id, name, status, team_id) VALUES (2, '2', 'started', 1)`)
 		Expect(err).NotTo(HaveOccurred())
 		var alive bool
-		Expect(database.QueryRow(`SELECT lost_run_may_be_alive FROM builds WHERE id = 2`).Scan(&alive)).To(Succeed())
+		Expect(conn.QueryRowContext(context.Background(), `SELECT lost_run_may_be_alive FROM builds WHERE id = 2`).Scan(&alive)).To(Succeed())
 		Expect(alive).To(BeFalse())
 
-		_, err = database.Exec(`UPDATE builds SET lost_run_may_be_alive = NULL WHERE id = 2`)
+		_, err = conn.ExecContext(context.Background(), `UPDATE builds SET lost_run_may_be_alive = NULL WHERE id = 2`)
 		Expect(err).To(MatchError(ContainSubstring("lost_run_may_be_alive")))
 	})
 })

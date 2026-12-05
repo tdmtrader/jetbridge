@@ -1,6 +1,7 @@
 package migration_test
 
 import (
+	"context"
 	"database/sql"
 
 	"github.com/concourse/concourse/atc/db/migration"
@@ -38,12 +39,17 @@ var _ = Describe("1789793174 lets a Run execution be closed as lost", func() {
 	})
 
 	It("still refuses a closure of a classification it does not know", func() {
-		_, err := database.Exec(`SET session_replication_role = replica`)
+		// One connection: the setting is the session's, and a pool may hand
+		// the next statement another.
+		conn, err := database.Conn(context.Background())
 		Expect(err).NotTo(HaveOccurred())
-		_, err = database.Exec(`INSERT INTO pipeline_run_execution_closures (execution_id, execution_fence, classification, observation)
+		defer conn.Close()
+		_, err = conn.ExecContext(context.Background(), `SET session_replication_role = replica`)
+		Expect(err).NotTo(HaveOccurred())
+		_, err = conn.ExecContext(context.Background(), `INSERT INTO pipeline_run_execution_closures (execution_id, execution_fence, classification, observation)
 			VALUES ('7b0e0c7e-0000-4000-8000-000000000002', 1, 'unresolved', '{}')`)
 		Expect(err).To(MatchError(ContainSubstring("pipeline_run_execution_closures_classification_check")))
-		_, err = database.Exec(`INSERT INTO pipeline_run_execution_closures (execution_id, execution_fence, classification, observation)
+		_, err = conn.ExecContext(context.Background(), `INSERT INTO pipeline_run_execution_closures (execution_id, execution_fence, classification, observation)
 			VALUES ('7b0e0c7e-0000-4000-8000-000000000003', 1, 'lost', '{}')`)
 		Expect(err).NotTo(HaveOccurred())
 	})
