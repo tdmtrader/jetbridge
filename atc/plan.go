@@ -113,7 +113,9 @@ func (plan *Plan) Each(f func(*Plan)) {
 }
 
 // WithoutRepeatOnNodeLoss marks every task, get and put of the plan as one
-// that is not run again in place when an interruption takes its pod. It is
+// that is not run again in place when an interruption takes its pod, and
+// every run_pipeline as one that admits no run in place of a child run that
+// was interrupted. It is
 // how a job's `repeat_on_node_loss: false` reaches the steps of its build
 // (JobConfig.RepeatsOnNodeLoss). The steps an across makes are marked in its
 // template.
@@ -127,6 +129,8 @@ func (plan *Plan) WithoutRepeatOnNodeLoss() error {
 			p.Get.NoRepeatOnNodeLoss = true
 		case p.Put != nil:
 			p.Put.NoRepeatOnNodeLoss = true
+		case p.RunPipeline != nil:
+			p.RunPipeline.NoRepeatOnNodeLoss = true
 		case p.Across != nil:
 			var substep Plan
 			if err := json.Unmarshal([]byte(p.Across.SubStepTemplate), &substep); err != nil {
@@ -455,6 +459,10 @@ type RunPipelinePlan struct {
 	Params RunParams                       `json:"params,omitempty"`
 	Wait   bool                            `json:"wait,omitempty"`
 	Inputs map[string]RunPipelineInputPlan `json:"inputs,omitempty"`
+	// NoRepeatOnNodeLoss is set for a step of a job that says
+	// `repeat_on_node_loss: false`: a waited step then admits no run in
+	// place of a child run that was interrupted.
+	NoRepeatOnNodeLoss bool `json:"no_repeat_on_node_loss,omitempty"`
 }
 
 // RunPipelineInputPlan binds the result named Result of the child Run started

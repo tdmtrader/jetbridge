@@ -92,6 +92,25 @@ var _ = Describe("observing and cancelling an admitted run", func() {
 			Expect(observed.Terminal()).To(BeTrue())
 		})
 
+		It("reports what an interrupted run was lost with, and nothing for a run that only errored", func() {
+			lost := admit(templateRef, buildPrincipal, "observe-test.lost")
+			finish(lost.ID, atc.RunStatusErrored)
+			_, err := dbConn.Exec(`UPDATE pipeline_runs SET interruption = '{"reason":"preempted","node":"spot-1","job":"unit"}' WHERE id = $1`, lost.ID)
+			Expect(err).NotTo(HaveOccurred())
+			broken := admit(templateRef, buildPrincipal, "observe-test.broken")
+			finish(broken.ID, atc.RunStatusErrored)
+
+			observed, err := admitter.ObserveRun(ctx, lost.ID, buildPrincipal)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(observed.Status).To(Equal(atc.RunStatusErrored))
+			Expect(observed.Interruption).To(Equal(&atc.RunInterruption{Reason: "preempted", Node: "spot-1", Job: "unit"}))
+
+			observed, err = admitter.ObserveRun(ctx, broken.ID, buildPrincipal)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(observed.Status).To(Equal(atc.RunStatusErrored))
+			Expect(observed.Interruption).To(BeNil())
+		})
+
 		It("answers a viewer of the template's team", func() {
 			admitted := admit(templateRef, memberPrincipal, "observe-test.viewer")
 
