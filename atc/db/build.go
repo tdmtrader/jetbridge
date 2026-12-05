@@ -107,7 +107,9 @@ var buildsQuery = psql.Select(`
 		rb.name,
 		b.rerun_number,
 		b.span_context,
-		COALESCE(bc.comment, '')
+		COALESCE(bc.comment, ''),
+		b.interruption,
+		b.interrupted_build_id
 	`).
 	From("builds b").
 	JoinClause("LEFT OUTER JOIN jobs j ON b.job_id = j.id").
@@ -165,6 +167,12 @@ type Build interface {
 	RerunOf() int
 	RerunOfName() string
 	RerunNumber() int
+	// Interruption is what ended the build, when it ended errored because a
+	// step's pod was lost with its node; nil for every other build.
+	Interruption() *atc.BuildInterruption
+	// InterruptedBuildID is the build whose interruption this rerun was
+	// created for automatically; 0 for a build a person or the scheduler made.
+	InterruptedBuildID() int
 	CreatedBy() *string
 	RunJobName() string
 	RunJobKey() string
@@ -184,6 +192,10 @@ type Build interface {
 
 	Start(atc.Plan) (bool, error)
 	Finish(BuildStatus) error
+	// FinishInterrupted finishes the build errored, records the interruption
+	// that ended it and, in the same transaction, creates its automatic rerun
+	// when it is due one (see InterruptionRerun).
+	FinishInterrupted(atc.BuildInterruption) (InterruptionRerun, error)
 
 	Variables(lager.Logger, creds.Secrets, creds.VarSourcePool) (vars.Variables, error)
 
@@ -263,6 +275,9 @@ type build struct {
 	rerunOf     int
 	rerunOfName string
 	rerunNumber int
+
+	interruption       *atc.BuildInterruption
+	interruptedBuildID int
 
 	schema      string
 	privatePlan atc.Plan
@@ -346,39 +361,41 @@ func (b *build) TracingAttrs() tracing.Attrs {
 	return data
 }
 
-func (b *build) ID() int                          { return b.id }
-func (b *build) Name() string                     { return b.name }
-func (b *build) RunStateID() string               { return fmt.Sprintf("build:%v", b.id) }
-func (b *build) JobID() int                       { return b.jobID }
-func (b *build) JobName() string                  { return b.jobName }
-func (b *build) ResourceID() int                  { return b.resourceID }
-func (b *build) ResourceName() string             { return b.resourceName }
-func (b *build) ResourceTypeID() int              { return b.resourceTypeID }
-func (b *build) TeamID() int                      { return b.teamID }
-func (b *build) TeamName() string                 { return b.teamName }
-func (b *build) AllAssociatedTeamNames() []string { return []string{b.teamName} }
-func (b *build) IsManuallyTriggered() bool        { return b.isManuallyTriggered }
-func (b *build) Schema() string                   { return b.schema }
-func (b *build) PrivatePlan() atc.Plan            { return b.privatePlan }
-func (b *build) PublicPlan() *json.RawMessage     { return b.publicPlan }
-func (b *build) HasPlan() bool                    { return string(*b.publicPlan) != "{}" }
-func (b *build) CreateTime() time.Time            { return b.createTime }
-func (b *build) StartTime() time.Time             { return b.startTime }
-func (b *build) EndTime() time.Time               { return b.endTime }
-func (b *build) ReapTime() time.Time              { return b.reapTime }
-func (b *build) Comment() string                  { return b.comment }
-func (b *build) Status() BuildStatus              { return b.status }
-func (b *build) IsScheduled() bool                { return b.scheduled }
-func (b *build) IsRunning() bool                  { return !b.completed }
-func (b *build) IsAborted() bool                  { return b.aborted }
-func (b *build) IsCompleted() bool                { return b.completed }
-func (b *build) InputsReady() bool                { return b.inputsReady }
-func (b *build) RerunOf() int                     { return b.rerunOf }
-func (b *build) RerunOfName() string              { return b.rerunOfName }
-func (b *build) RerunNumber() int                 { return b.rerunNumber }
-func (b *build) CreatedBy() *string               { return b.createdBy }
-func (b *build) RunJobName() string               { return b.runJobName }
-func (b *build) RunJobKey() string                { return b.runJobKey }
+func (b *build) ID() int                              { return b.id }
+func (b *build) Name() string                         { return b.name }
+func (b *build) RunStateID() string                   { return fmt.Sprintf("build:%v", b.id) }
+func (b *build) JobID() int                           { return b.jobID }
+func (b *build) JobName() string                      { return b.jobName }
+func (b *build) ResourceID() int                      { return b.resourceID }
+func (b *build) ResourceName() string                 { return b.resourceName }
+func (b *build) ResourceTypeID() int                  { return b.resourceTypeID }
+func (b *build) TeamID() int                          { return b.teamID }
+func (b *build) TeamName() string                     { return b.teamName }
+func (b *build) AllAssociatedTeamNames() []string     { return []string{b.teamName} }
+func (b *build) IsManuallyTriggered() bool            { return b.isManuallyTriggered }
+func (b *build) Schema() string                       { return b.schema }
+func (b *build) PrivatePlan() atc.Plan                { return b.privatePlan }
+func (b *build) PublicPlan() *json.RawMessage         { return b.publicPlan }
+func (b *build) HasPlan() bool                        { return string(*b.publicPlan) != "{}" }
+func (b *build) CreateTime() time.Time                { return b.createTime }
+func (b *build) StartTime() time.Time                 { return b.startTime }
+func (b *build) EndTime() time.Time                   { return b.endTime }
+func (b *build) ReapTime() time.Time                  { return b.reapTime }
+func (b *build) Comment() string                      { return b.comment }
+func (b *build) Status() BuildStatus                  { return b.status }
+func (b *build) IsScheduled() bool                    { return b.scheduled }
+func (b *build) IsRunning() bool                      { return !b.completed }
+func (b *build) IsAborted() bool                      { return b.aborted }
+func (b *build) IsCompleted() bool                    { return b.completed }
+func (b *build) InputsReady() bool                    { return b.inputsReady }
+func (b *build) RerunOf() int                         { return b.rerunOf }
+func (b *build) RerunOfName() string                  { return b.rerunOfName }
+func (b *build) RerunNumber() int                     { return b.rerunNumber }
+func (b *build) Interruption() *atc.BuildInterruption { return b.interruption }
+func (b *build) InterruptedBuildID() int              { return b.interruptedBuildID }
+func (b *build) CreatedBy() *string                   { return b.createdBy }
+func (b *build) RunJobName() string                   { return b.runJobName }
+func (b *build) RunJobKey() string                    { return b.runJobKey }
 
 // TaskCacheIdentity reports the scope a task cache created by this build is
 // keyed on, and whether it has one at all.
@@ -645,10 +662,10 @@ func (b *build) start(tx Tx, plan atc.Plan) (bool, error) {
 }
 
 func (b *build) Finish(status BuildStatus) error {
-	return b.finish(context.Background(), status, nil)
+	return b.finish(context.Background(), status, nil, nil)
 }
 
-func (b *build) finish(ctx context.Context, status BuildStatus, cancellation *runCancellationCommit) error {
+func (b *build) finish(ctx context.Context, status BuildStatus, cancellation *runCancellationCommit, lost *interruptedFinish) error {
 	tx, err := b.conn.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -747,6 +764,20 @@ func (b *build) finish(ctx context.Context, status BuildStatus, cancellation *ru
 		}
 	}
 
+	// A build is finished by an interruption once. A finish that finds it
+	// already completed (a second web, a repeated call) records nothing and
+	// reruns nothing: the row lock makes the two take turns, and the second
+	// reads what the first committed.
+	if lost != nil {
+		var completed bool
+		if err = tx.QueryRow(`SELECT completed FROM builds WHERE id = $1 FOR UPDATE`, b.id).Scan(&completed); err != nil {
+			return err
+		}
+		if completed {
+			lost = nil
+		}
+	}
+
 	var endTime time.Time
 
 	updateBuilder := psql.Update("builds").
@@ -767,11 +798,27 @@ func (b *build) finish(ctx context.Context, status BuildStatus, cancellation *ru
 		updateBuilder = updateBuilder.Set("interceptible", false)
 	}
 
+	if lost != nil {
+		recorded, err := json.Marshal(lost.interruption)
+		if err != nil {
+			return err
+		}
+		updateBuilder = updateBuilder.Set("interruption", recorded)
+	}
+
 	err = updateBuilder.RunWith(tx).
 		QueryRow().
 		Scan(&endTime)
 	if err != nil {
 		return err
+	}
+
+	// The rerun, or why there is none, is said before the status event: the
+	// status event is the last a reader of the build's events waits for.
+	if lost != nil {
+		if err = b.rerunInterrupted(tx, lost); err != nil {
+			return err
+		}
 	}
 
 	err = b.saveEvent(tx, event.Status{
@@ -2087,6 +2134,8 @@ func scanBuild(b *build, row scannable, encryptionStrategy encryption.Strategy) 
 		pipelineInstanceVars, comment, templatePipelineName, runJobName, runJobKey        sql.NullString
 		templateCacheScope                                                                sql.NullString
 		templatePipelineID, buildPipelineRunID, payloadPipelineRunID                      sql.NullInt64
+		interruption                                                                      sql.NullString
+		interruptedBuildID                                                                sql.NullInt64
 	)
 
 	err := row.Scan(
@@ -2129,10 +2178,21 @@ func scanBuild(b *build, row scannable, encryptionStrategy encryption.Strategy) 
 		&rerunNumber,
 		&spanContext,
 		&comment,
+		&interruption,
+		&interruptedBuildID,
 	)
 	if err != nil {
 		return err
 	}
+
+	b.interruption = nil
+	if interruption.Valid {
+		b.interruption = new(atc.BuildInterruption)
+		if err = json.Unmarshal([]byte(interruption.String), b.interruption); err != nil {
+			return err
+		}
+	}
+	b.interruptedBuildID = int(interruptedBuildID.Int64)
 
 	b.status = BuildStatus(status)
 	b.jobID = int(jobID.Int64)

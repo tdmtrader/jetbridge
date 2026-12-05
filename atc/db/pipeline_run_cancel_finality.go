@@ -60,7 +60,7 @@ func (c *runCancellationCommit) perform(ctx context.Context) (bool, error) {
 			}
 			return false, err
 		}
-		return true, build.finish(ctx, BuildStatusAborted, c)
+		return true, build.finish(ctx, BuildStatusAborted, c, nil)
 	}
 	tx, err := f.conn.BeginTx(ctx, nil)
 	if err != nil {

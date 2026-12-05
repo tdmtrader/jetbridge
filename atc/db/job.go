@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math"
 	"sort"
 	"strconv"
@@ -958,44 +959,63 @@ func (j *job) tryRerunBuild(buildToRerun Build, createdBy string) (Build, error)
 		buildToRerunID = buildToRerun.RerunOf()
 	}
 
-	admission, err := lockJobBuildAdmission(tx, j.id, j.pipelineRunID)
-	if err != nil {
-		return nil, err
-	}
-
-	rerunBuildName, rerunNumber, err := j.getNewRerunBuildName(tx, buildToRerunID)
-	if err != nil {
-		return nil, err
-	}
-
-	rerunBuild := newEmptyBuild(j.conn, j.lockFactory)
-	_, err = createAdmittedJobBuild(tx, rerunBuild, admission, jobBuildArgs{Values: map[string]any{
-		"name":         rerunBuildName,
-		"status":       BuildStatusPending,
-		"rerun_of":     buildToRerunID,
-		"rerun_number": rerunNumber,
-		"created_by":   createdBy,
-	}})
-	if err != nil {
-		return nil, err
-	}
-
-	latestNonRerunID, err := latestCompletedNonRerunBuild(tx, j.id)
-	if err != nil {
-		return nil, err
-	}
-
-	err = updateNextBuildForJob(tx, j.id, latestNonRerunID)
-	if err != nil {
-		return nil, err
-	}
-
-	err = requestSchedule(tx, j.id)
+	rerunBuild, err := createRerunBuild(tx, j.conn, j.lockFactory, j.id, j.pipelineRunID, buildToRerunID, map[string]any{
+		"created_by": createdBy,
+	})
 	if err != nil {
 		return nil, err
 	}
 
 	err = tx.Commit()
+	if err != nil {
+		return nil, err
+	}
+
+	return rerunBuild, nil
+}
+
+// createRerunBuild creates, in tx, a pending rerun of the original build
+// originalID of the job, and asks for the job to be scheduled. It is how
+// every rerun is made: one a person asks for (RerunBuild) and one made for a
+// build lost with its node (FinishInterrupted). The rerun takes the
+// original's inputs when it is scheduled (AdoptRerunInputsAndPipes) and
+// waits its turn like any pending build of the job.
+func createRerunBuild(tx Tx, conn DbConn, lockFactory lock.LockFactory, jobID, pipelineRunID, originalID int, values map[string]any) (*build, error) {
+	admission, err := lockJobBuildAdmission(tx, jobID, pipelineRunID)
+	if err != nil {
+		return nil, err
+	}
+
+	rerunBuildName, rerunNumber, err := newRerunBuildName(tx, originalID)
+	if err != nil {
+		return nil, err
+	}
+
+	buildValues := map[string]any{
+		"name":         rerunBuildName,
+		"status":       BuildStatusPending,
+		"rerun_of":     originalID,
+		"rerun_number": rerunNumber,
+	}
+	maps.Copy(buildValues, values)
+
+	rerunBuild := newEmptyBuild(conn, lockFactory)
+	_, err = createAdmittedJobBuild(tx, rerunBuild, admission, jobBuildArgs{Values: buildValues})
+	if err != nil {
+		return nil, err
+	}
+
+	latestNonRerunID, err := latestCompletedNonRerunBuild(tx, jobID)
+	if err != nil {
+		return nil, err
+	}
+
+	err = updateNextBuildForJob(tx, jobID, latestNonRerunID)
+	if err != nil {
+		return nil, err
+	}
+
+	err = requestSchedule(tx, jobID)
 	if err != nil {
 		return nil, err
 	}
@@ -1372,7 +1392,7 @@ func (j *job) finishedBuild(tx Tx) (Build, error) {
 	return finished, nil
 }
 
-func (j *job) getNewRerunBuildName(tx Tx, buildID int) (string, int, error) {
+func newRerunBuildName(tx Tx, buildID int) (string, int, error) {
 	var rerunNum int
 	var buildName string
 	var rerunSubquery string
