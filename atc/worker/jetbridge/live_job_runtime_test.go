@@ -219,9 +219,9 @@ func TestLiveJobRuntimeResourceCommand(t *testing.T) {
 	}
 }
 
-// exactTaskPreparer admits every container as one exact execution, the way a
+// exactExecutionPreparer admits every container as one exact execution, the way a
 // Run's ExecutionStarter does, and keeps the Run witnesses it is handed.
-type exactTaskPreparer struct {
+type exactExecutionPreparer struct {
 	control   *runtime.ExecutionControl
 	mu        sync.Mutex
 	witnesses []executioncontrol.Acknowledgement
@@ -231,22 +231,22 @@ type exactTaskPreparer struct {
 	refuseStart func() bool
 }
 
-func (p *exactTaskPreparer) PrepareInputs(_ context.Context, _ db.ContainerOwner, _ string, _ []string, spec runtime.ContainerSpec) (runtime.ContainerSpec, error) {
+func (p *exactExecutionPreparer) PrepareInputs(_ context.Context, _ db.ContainerOwner, _ string, _ []string, spec runtime.ContainerSpec) (runtime.ContainerSpec, error) {
 	return spec, nil
 }
 
-func (p *exactTaskPreparer) PrepareContainer(_ context.Context, _ db.ContainerOwner, _ db.ContainerMetadata, spec runtime.ContainerSpec) (runtime.ContainerSpec, error) {
+func (p *exactExecutionPreparer) PrepareContainer(_ context.Context, _ db.ContainerOwner, _ db.ContainerMetadata, spec runtime.ContainerSpec) (runtime.ContainerSpec, error) {
 	spec.ExecutionControl = p.control
 	return spec, p.control.Validate(spec)
 }
 
-func (p *exactTaskPreparer) CheckStart(context.Context, db.ContainerOwner, runtime.ContainerSpec) error {
+func (p *exactExecutionPreparer) CheckStart(context.Context, db.ContainerOwner, runtime.ContainerSpec) error {
 	return nil
 }
 
-func (p *exactTaskPreparer) CheckIntercept(context.Context, string) error { return nil }
+func (p *exactExecutionPreparer) CheckIntercept(context.Context, string) error { return nil }
 
-func (p *exactTaskPreparer) RecordWitness(_ context.Context, _ db.ContainerOwner, witness executioncontrol.Acknowledgement) error {
+func (p *exactExecutionPreparer) RecordWitness(_ context.Context, _ db.ContainerOwner, witness executioncontrol.Acknowledgement) error {
 	if witness.Kind == executioncontrol.AcknowledgementStart && p.refuseStart != nil && p.refuseStart() {
 		return errors.New("the Run's database is unreachable")
 	}
@@ -256,11 +256,11 @@ func (p *exactTaskPreparer) RecordWitness(_ context.Context, _ db.ContainerOwner
 	return nil
 }
 
-func (p *exactTaskPreparer) RelocateContainer(context.Context, db.ContainerOwner, runtime.ContainerSpec, []string) (runtime.ContainerSpec, error) {
+func (p *exactExecutionPreparer) RelocateContainer(context.Context, db.ContainerOwner, runtime.ContainerSpec, []string) (runtime.ContainerSpec, error) {
 	return runtime.ContainerSpec{}, errors.New("not relocated in this test")
 }
 
-func (p *exactTaskPreparer) recorded() []executioncontrol.Acknowledgement {
+func (p *exactExecutionPreparer) recorded() []executioncontrol.Acknowledgement {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return append([]executioncontrol.Acknowledgement(nil), p.witnesses...)
@@ -300,7 +300,7 @@ func TestLiveJobRuntimeExactTask(t *testing.T) {
 		ExecutionID: executioncontrol.ExecutionID(fmt.Sprintf("%08x-cccc-4ccc-8ccc-%012x", os.Getpid(), time.Now().UnixNano()&0xffffffffffff)),
 		Fence:       1,
 	}
-	preparer := &exactTaskPreparer{control: &runtime.ExecutionControl{
+	preparer := &exactExecutionPreparer{control: &runtime.ExecutionControl{
 		Version:    runtime.ExecutionControlVersion,
 		Phase:      runtime.ControlPhaseAdmitted,
 		Identity:   identity,
@@ -420,7 +420,7 @@ func TestLiveJobRuntimeExactTaskStop(t *testing.T) {
 		ExecutionID: executioncontrol.ExecutionID(fmt.Sprintf("%08x-dddd-4ddd-8ddd-%012x", os.Getpid(), time.Now().UnixNano()&0xffffffffffff)),
 		Fence:       1,
 	}
-	preparer := &exactTaskPreparer{control: &runtime.ExecutionControl{
+	preparer := &exactExecutionPreparer{control: &runtime.ExecutionControl{
 		Version: runtime.ExecutionControlVersion, Phase: runtime.ControlPhaseAdmitted,
 		Identity: identity, Endpoint: controls.Endpoint(), Capability: "base-capability",
 	}}
@@ -528,7 +528,7 @@ func TestLiveJobRuntimeExactTaskStop(t *testing.T) {
 	}
 }
 
-// liveExactJobFixture is what an exact task on the job runtime needs on a
+// liveExactJobFixture is what an exact execution on the job runtime needs on a
 // live cluster: this process's node ledgers, an envelope server a step pod
 // can reach, and an execution control admitting one fresh identity.
 type liveExactJobFixture struct {
@@ -561,10 +561,10 @@ func newLiveExactJobFixture(t *testing.T, ctx context.Context, marker string) *l
 }
 
 // web is one web: its own envelope store and envelope server, and a worker
-// routing exact tasks to the job runtime through preparer. A Job keeps the
+// routing exact executions to the job runtime through preparer. A Job keeps the
 // envelope URL of the web that made it; a web that resumes one serves no
 // envelope to it, the command having been served already.
-func (f *liveExactJobFixture) web(t *testing.T, preparer *exactTaskPreparer) *jetbridge.Worker {
+func (f *liveExactJobFixture) web(t *testing.T, preparer *exactExecutionPreparer) *jetbridge.Worker {
 	t.Helper()
 	envelopes := jetbridge.NewStepEnvelopes()
 	listener, err := net.Listen("tcp", net.JoinHostPort(f.ip, "0"))
@@ -589,8 +589,8 @@ func (f *liveExactJobFixture) web(t *testing.T, preparer *exactTaskPreparer) *je
 	return worker
 }
 
-func (f *liveExactJobFixture) preparer() *exactTaskPreparer {
-	return &exactTaskPreparer{control: &runtime.ExecutionControl{
+func (f *liveExactJobFixture) preparer() *exactExecutionPreparer {
+	return &exactExecutionPreparer{control: &runtime.ExecutionControl{
 		Version: runtime.ExecutionControlVersion, Phase: runtime.ControlPhaseAdmitted,
 		Identity: f.identity, Endpoint: f.controls.Endpoint(), Capability: "base-capability",
 	}}
@@ -821,6 +821,202 @@ func TestLiveJobRuntimeExactTaskReattach(t *testing.T) {
 	}
 	if started.PodUID != executioncontrol.PodUID(pod.UID) || started.ProcessIdentity != executioncontrol.ProcessIdentity("job-v1:"+string(job.UID)) {
 		t.Errorf("the start names %s/%s, not the Job's pod %s and job-v1:%s", started.PodUID, started.ProcessIdentity, pod.UID, job.UID)
+	}
+}
+
+// TestLiveJobRuntimeExactGet runs a Run-owned exact get as a step Job on a
+// real kubelet, routed there by the test gate. What no unit tier can say: the
+// launcher in the deployed image writes the command's stdout to the answer
+// directory, the node's deployed artifact daemon serves it to this process
+// after the outcome is recorded, and the kubelet's log of main, the command's
+// stderr, reaches the step's stderr. A second web then runs the same
+// execution on the same container: it is answered from the ledger and the
+// answer directory, under the same Job.
+//
+//	K8S_TEST_NAMESPACE=<throwaway> go test -tags live \
+//	  -run '^TestLiveJobRuntimeExactGet$' -v -count=1 -timeout 10m ./atc/worker/jetbridge/
+//
+// from a pod in the cluster (the step pod must reach this process).
+func TestLiveJobRuntimeExactGet(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	f := newLiveExactJobFixture(t, ctx, "aaaa")
+	first := f.preparer()
+	handle := "live-job-exact-get-" + time.Now().Format("150405")
+	metadata := db.ContainerMetadata{Type: db.ContainerTypeGet, StepName: "job-exact-get"}
+	owner := db.NewFixedHandleContainerOwner(handle)
+	spec := runtime.ContainerSpec{TeamID: 1, Type: db.ContainerTypeGet, ImageSpec: runtime.ImageSpec{ImageURL: "docker:///busybox"}}
+	// The command answers with what it read, the envelope's stdin, and counts
+	// its runs in its own filesystem: a second run would answer "run 2".
+	request := `{"source":{"uri":"https://example.invalid/secret-in-request"},"version":{"ref":"abc"}}`
+	command := runtime.ProcessSpec{Path: "/bin/sh", Args: []string{"-c",
+		`echo fetching >&2; echo x >> /tmp/runs; printf '{"version":{"ref":"abc"},"metadata":[{"name":"request","value":"run %s"}],"request":%s}' "$(wc -l < /tmp/runs | tr -d ' ')" "$(cat)"`}}
+	want := `{"version":{"ref":"abc"},"metadata":[{"name":"request","value":"run 1"}],"request":` + request + `}`
+
+	container, _, err := f.web(t, first).FindOrCreateContainer(ctx, owner, metadata, spec, nil)
+	if err != nil {
+		t.Fatalf("FindOrCreateContainer: %v", err)
+	}
+	jobName := jetbridge.GeneratePodName(metadata, handle)
+	t.Cleanup(func() { cleanupStepJob(t, f.clientset, f.namespace, jobName) })
+
+	stdout, stderr := &bytes.Buffer{}, &bytes.Buffer{}
+	process, err := container.Run(ctx, command, runtime.ProcessIO{Stdin: strings.NewReader(request), Stdout: stdout, Stderr: stderr})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	result, err := process.Wait(ctx)
+	if err != nil {
+		t.Fatalf("Wait: %v (stderr: %s)", err, stderr.String())
+	}
+	if result.ExitStatus != 0 {
+		t.Fatalf("exit = %d (stderr: %s)", result.ExitStatus, stderr.String())
+	}
+	if stdout.String() != want {
+		t.Errorf("answer = %q, want %q", stdout.String(), want)
+	}
+	if !strings.Contains(stderr.String(), "fetching") {
+		t.Errorf("stderr = %q: the command's log did not reach the step's stderr", stderr.String())
+	}
+
+	job, err := f.clientset.BatchV1().Jobs(f.namespace).Get(ctx, jobName, metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("the step's Job is not there: %v", err)
+	}
+	if text := jobSpecText(job); strings.Contains(text, "secret-in-request") {
+		t.Error("the request reached the Job's pod spec")
+	}
+	closed, pod := f.classifyOnPodNode(t, ctx, jobName)
+	if !closed.Classification.Authoritative() || closed.Acknowledgement == nil || closed.Acknowledgement.Outcome == nil || closed.Acknowledgement.Outcome.ExitCode != 0 {
+		t.Errorf("the node classifies the execution %s (%+v), want it closed with exit 0", closed.Classification, closed.Acknowledgement)
+	}
+	witnesses := first.recorded()
+	if len(witnesses) != 2 || witnesses[0].Kind != executioncontrol.AcknowledgementStart || witnesses[1].Kind != executioncontrol.AcknowledgementFinish {
+		t.Fatalf("Run witnesses = %+v, want a start and a finish", witnesses)
+	}
+	started := witnesses[0]
+	if started.PodUID != executioncontrol.PodUID(pod.UID) || started.ProcessIdentity != executioncontrol.ProcessIdentity("job-v1:"+string(job.UID)) {
+		t.Errorf("the start names %s/%s, not the Job's pod %s and job-v1:%s", started.PodUID, started.ProcessIdentity, pod.UID, job.UID)
+	}
+
+	// Another web, the same execution on the same container: nothing runs
+	// again, and the answer comes with the ledger's outcome.
+	second := f.preparer()
+	resumed, _, err := f.web(t, second).FindOrCreateContainer(ctx, owner, metadata, spec, nil)
+	if err != nil {
+		t.Fatalf("the second web's FindOrCreateContainer: %v", err)
+	}
+	if _, err := resumed.Attach(ctx, handle, runtime.ProcessIO{}); err == nil {
+		t.Error("the second web's Attach answered a finished get from its exit status, with no answer")
+	}
+	again := &bytes.Buffer{}
+	process, err = resumed.Run(ctx, command, runtime.ProcessIO{Stdin: strings.NewReader(request), Stdout: again, Stderr: io.Discard})
+	if err != nil {
+		t.Fatalf("the second web's Run: %v", err)
+	}
+	result, err = process.Wait(ctx)
+	if err != nil {
+		t.Fatalf("the second web's Wait: %v", err)
+	}
+	if result.ExitStatus != 0 {
+		t.Errorf("the second web's exit = %d, want 0 from the ledger", result.ExitStatus)
+	}
+	if again.String() != want {
+		t.Errorf("the second web's answer = %q, want %q: the one run's answer", again.String(), want)
+	}
+	after, err := f.clientset.BatchV1().Jobs(f.namespace).Get(ctx, jobName, metav1.GetOptions{})
+	if err != nil || after.UID != job.UID {
+		t.Fatalf("the step's Job was replaced rather than resumed: %v", err)
+	}
+	if retained := second.recorded(); len(retained) == 0 || retained[0] != started {
+		t.Errorf("the second web's Run witnesses = %+v, want the first web's start %+v retained again", retained, started)
+	}
+}
+
+// TestLiveJobRuntimeExactGetStop aborts a started exact get on a real
+// kubelet. The stop is the task's (TestLiveJobRuntimeExactTaskStop): the
+// pod's deadline is cut, the kubelet SIGTERMs the launcher, and the outcome
+// is read from the launcher's record on the kept pod. What a get does
+// differently is what its step is told: its own cancellation and no exit, as
+// on the exec runtime, while the node holds how the command ended.
+//
+//	K8S_TEST_NAMESPACE=<throwaway> go test -tags live \
+//	  -run '^TestLiveJobRuntimeExactGetStop$' -v -count=1 -timeout 10m ./atc/worker/jetbridge/
+//
+// from a pod in the cluster (the step pod must reach this process).
+func TestLiveJobRuntimeExactGetStop(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	f := newLiveExactJobFixture(t, ctx, "bbbb")
+	preparer := f.preparer()
+	handle := "live-job-exact-get-stop-" + time.Now().Format("150405")
+	metadata := db.ContainerMetadata{Type: db.ContainerTypeGet, StepName: "job-exact-get-stop"}
+	container, _, err := f.web(t, preparer).FindOrCreateContainer(ctx, db.NewFixedHandleContainerOwner(handle), metadata,
+		runtime.ContainerSpec{TeamID: 1, Type: db.ContainerTypeGet, ImageSpec: runtime.ImageSpec{ImageURL: "docker:///busybox"}}, nil)
+	if err != nil {
+		t.Fatalf("FindOrCreateContainer: %v", err)
+	}
+	jobName := jetbridge.GeneratePodName(metadata, handle)
+	t.Cleanup(func() { cleanupStepJob(t, f.clientset, f.namespace, jobName) })
+
+	stepCtx, abort := context.WithCancel(ctx)
+	defer abort()
+	stdout, stderr := &bytes.Buffer{}, &bytes.Buffer{}
+	process, err := container.Run(stepCtx, runtime.ProcessSpec{
+		Path: "/bin/sh", Args: []string{"-c", "echo fetching >&2; exec sleep 600"},
+	}, runtime.ProcessIO{Stdin: strings.NewReader(`{"version":{"ref":"abc"}}`), Stdout: stdout, Stderr: stderr})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	type waited struct {
+		result runtime.ProcessResult
+		err    error
+	}
+	done := make(chan waited, 1)
+	go func() {
+		result, err := process.Wait(stepCtx)
+		done <- waited{result, err}
+	}()
+
+	// Abort once the start is recorded: the command is running.
+	deadline := time.Now().Add(3 * time.Minute)
+	for len(preparer.recorded()) == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("the start was never recorded")
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+	abort()
+	var finished waited
+	select {
+	case finished = <-done:
+	case <-time.After(2 * time.Minute):
+		t.Fatal("Wait did not return after the abort")
+	}
+	if !errors.Is(finished.err, context.Canceled) {
+		t.Errorf("Wait: %v, want the step's cancellation", finished.err)
+	}
+	if errors.Is(finished.err, jetbridge.ErrExactOutcomeUnresolved) {
+		t.Errorf("Wait: %v: the stopped get's outcome is unresolved", finished.err)
+	}
+	if finished.result != (runtime.ProcessResult{}) {
+		t.Errorf("result = %+v: a cancelled get reported an exit", finished.result)
+	}
+	if stdout.Len() != 0 {
+		t.Errorf("stdout = %q: a stopped get was given an answer", stdout.String())
+	}
+
+	closed, pod := f.classifyOnPodNode(t, ctx, jobName)
+	if !closed.Classification.Authoritative() || closed.Acknowledgement == nil || closed.Acknowledgement.Outcome == nil || closed.Acknowledgement.Outcome.ExitCode != 143 {
+		t.Errorf("the node classifies the execution %s (%+v), want it closed with exit 143 from the command SIGTERM ended",
+			closed.Classification, closed.Acknowledgement)
+	}
+	if pod.DeletionTimestamp != nil {
+		t.Error("the stop deleted the pod that witnesses the outcome")
+	}
+	witnesses := preparer.recorded()
+	if last := witnesses[len(witnesses)-1]; last.Outcome == nil || last.Outcome.ExitCode != 143 {
+		t.Errorf("the Run's last witness = %+v, want the stop's outcome, exit 143", last)
 	}
 }
 
