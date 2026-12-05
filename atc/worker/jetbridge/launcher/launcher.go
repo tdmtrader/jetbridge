@@ -53,6 +53,12 @@ type terminationMessage struct {
 	// exited without one, so the command never ran. Exit is then the
 	// launcher's own code: 125, or 128 plus the signal that ended the fetch.
 	EnvelopeNeverReceived bool `json:"envelope_never_received,omitempty"`
+	// StoppedBy is the first termination signal the launcher forwarded to
+	// the command before it collected the command's exit: the command was
+	// told to stop, whatever exit it then chose. Absent when none was
+	// forwarded, so the command ended of its own accord. Exit is the
+	// command's own either way.
+	StoppedBy int `json:"stopped_by,omitempty"`
 }
 
 // run is main without the process: it parses args, fetches the envelope,
@@ -198,10 +204,12 @@ func Run(args []string, _ io.Reader, stdout, stderr io.Writer) int {
 	pgid := cmd.Process.Pid // Setpgid makes the child the leader of its own group
 
 	done := make(chan struct{})
-	go forwardSignals(sigs, done, pgid, *killGrace)
+	forwarded := make(chan syscall.Signal, 1)
+	go func() { forwarded <- forwardSignals(sigs, done, pgid, *killGrace) }()
 
 	status := reapUntil(cmd.Process.Pid)
 	close(done)
+	stoppedBy := <-forwarded
 	finishedAt := time.Now()
 	code := statusExitCode(status)
 
@@ -216,22 +224,33 @@ func Run(args []string, _ io.Reader, stdout, stderr io.Writer) int {
 		StartedAt:   startedAt,
 		FinishedAt:  finishedAt,
 		StdoutBytes: stdoutBytes,
+		StoppedBy:   int(stoppedBy),
 	})
 	return code
 }
 
 // forwardSignals relays SIGTERM/SIGINT to the child's process group and
 // SIGKILLs the group if it is still around after grace. It returns when done
-// is closed (the child has exited).
-func forwardSignals(sigs <-chan os.Signal, done <-chan struct{}, pgid int, grace time.Duration) {
+// is closed (the child's exit has been collected), with the first signal it
+// delivered to the group before that, or 0 when it delivered none.
+//
+// That signal is the record's stopped_by, and it errs towards "stopped": a
+// signal delivered to a command that had already finished its work and not
+// yet been reaped counts, since the launcher cannot tell that command from one
+// the signal ended. A signal that arrives once the exit is collected is never
+// delivered and never counts.
+func forwardSignals(sigs <-chan os.Signal, done <-chan struct{}, pgid int, grace time.Duration) syscall.Signal {
 	var escalate <-chan time.Time
+	var first syscall.Signal
 	for {
 		select {
 		case <-done:
-			return
+			return first
 		case sig := <-sigs:
 			if s, ok := sig.(syscall.Signal); ok {
-				_ = syscall.Kill(-pgid, s)
+				if err := syscall.Kill(-pgid, s); err == nil && first == 0 {
+					first = s
+				}
 			}
 			if escalate == nil {
 				escalate = time.After(grace)

@@ -378,7 +378,51 @@ type launcherExitRecord struct {
 	// EnvelopeNeverReceived is a launcher that exited without its envelope,
 	// so without running the command.
 	EnvelopeNeverReceived bool `json:"envelope_never_received"`
+	// StoppedBy is the first termination signal the launcher forwarded to
+	// the command before it collected the command's exit, or 0: none was
+	// forwarded, or the launcher predates the field.
+	StoppedBy int `json:"stopped_by"`
 }
+
+// stoppedCommandExit is the exit recorded for a command the launcher told to
+// stop: never 0.
+//
+// A stop on the job runtime is the pod's termination signal, which the
+// launcher forwards and the command may trap. One that then exits 0 has an
+// exit no different from a command that finished, and its outcome would be a
+// successful finish: the capture coordinator would seal the outputs of a step
+// that was stopped. Whether the stop or the finish came first is known only
+// inside the pod, so the launcher says it (stopped_by: it delivered the
+// signal before it collected the exit), in the record that outlives the web
+// and that both recorders of an outcome read -- the step's Wait and a Run's
+// recovery -- so they record the same thing. Such a command's exit is recorded
+// as 128 plus that signal, the exit of a command the signal ended. A non-zero
+// exit is the command's own and is kept. The rule is fail-closed: a command
+// that finished in the instant before the signal reached it, and was not yet
+// reaped, is recorded as stopped; it was being stopped, and its outputs are
+// discarded rather than published.
+//
+// It applies to any termination signal the pod was sent, a stop this web
+// asked for or not (an eviction, a node drain): the command was told to end
+// early either way.
+//
+// The exec runtime needs no such evidence for a resource command, which its
+// stop ends with SIGKILL (137). Its task supervisor sends SIGTERM, then
+// SIGKILL two seconds later, and journals the command's own status, so a task
+// that traps SIGTERM and exits 0 inside those two seconds is recorded there
+// as a success; that is not copied here.
+//
+// A launcher that predates the field never says a command was stopped, and
+// its exit 0 is recorded as before.
+func stoppedCommandExit(exit, stoppedBy int) int {
+	if stoppedBy != 0 && exit == 0 {
+		return 128 + stoppedBy
+	}
+	return exit
+}
+
+// maxSignal bounds the signal a launcher's record may name.
+const maxSignal = 64
 
 // undeliveredStartNote is what the step's stderr is told when its start was
 // closed as stopped because its launcher never received the step envelope, so
@@ -417,6 +461,9 @@ var errNoLauncherRecord = errors.New("the step job's pod has no launcher record 
 // that record (the launcher killed, out of memory, the node lost) or with a
 // record that disagrees proves nothing, and the outcome stays unresolved.
 //
+// The exit is main's and the record's, except for a command the launcher had
+// told to stop, which is never recorded as a success (stoppedCommandExit).
+//
 // A record saying the envelope was never received is an undelivered start:
 // the node may hold the start, and the command never ran, because the
 // launcher runs nothing without its envelope and has exited. It is closed as
@@ -450,8 +497,12 @@ func jobPodExit(pod *corev1.Pod) (exit int, undelivered bool, err error) {
 		return 0, false, fmt.Errorf("%w: pod %s terminated with exit %d and its launcher recorded exit %d",
 			ErrExactOutcomeUnresolved, pod.Name, terminated.ExitCode, *record.Exit)
 	}
+	if record.StoppedBy < 0 || record.StoppedBy > maxSignal {
+		return 0, false, fmt.Errorf("%w: pod %s's launcher record names signal %d as the one that stopped its command",
+			ErrExactOutcomeUnresolved, pod.Name, record.StoppedBy)
+	}
 	if record.EnvelopeNeverReceived {
 		return exactStoppedExit(stepJobPodAnswers(pod)), true, nil
 	}
-	return *record.Exit, false, nil
+	return stoppedCommandExit(*record.Exit, record.StoppedBy), false, nil
 }
