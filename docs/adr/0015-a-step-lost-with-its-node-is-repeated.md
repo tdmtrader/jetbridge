@@ -68,12 +68,34 @@ interrupted.
 - **Whose Job it is.** The repeat has the same handle and the same Job and
   pod name as the run it replaces. Each run of a repeat has an ID of its
   own, carried on its Job or pod, and a repeat replaces any Job or pod that
-  does not carry its ID, whatever repeat number that one has: a web that
-  restarted counts from 1 again. A step that runs inside another (a task's
-  image check) has repeats of its own and never the outer step's.
+  does not carry its ID, whatever repeat number that one has. A step that
+  runs inside another (a task's image check) has repeats of its own and never
+  the outer step's.
+- **What an earlier run left is found by the step's handle.** Every pod of a
+  step carries the step's handle as a label, on either step runtime, whether
+  or not a Job still owns it. A repeat's setup disposes of every such pod,
+  not only of the Job or pause pod under the step's name. A step that is
+  about to make a Job or a pod with no repeat (a web that restarted runs the
+  step from the top; a check reuses its container) asks the same list first.
+  If a pod of an earlier run is there and is not terminal, or is terminal
+  because an interruption took it and has no exit recorded, the step makes
+  nothing and ends with that pod's interruption. It is then repeated like any
+  interrupted step, by the rule above: the pod is deleted without force, the
+  repeat waits until it is known dead and is refused when it is not. Nothing
+  waits where the earlier run is found, so an aborted build and a step past
+  its `timeout:` end at once.
+- **The count survives a restart where the lost run's Job or pod does.** The
+  repeat number is a label on the Job and pod of each repeat. The
+  interruption a web reports for a Job or pod it found says that number, and
+  the step counts its repeats on from it.
 - **A step directory of its own.** A first run writes `steps/<handle>` on
   its node, as before. Each repeat writes `steps/<handle>.repeat-<id>`, and
-  its pod says so in the annotation `concourse.ci/step-directory`. Only a
+  its pod says so in the annotation `concourse.ci/step-directory`. So does
+  every other run that may not be the step's first: a Job or pod made for a
+  container that a web before this one already had, and the one replacement
+  of a pause pod that died before its command started. A check is the
+  exception: no later step reads a check's directory, and every check of a
+  resource reuses the one container. Only a
   run that finished files its outputs, under the directory it wrote, so a
   later step is told to resolve the finished run's directory and no other.
   What an interrupted run left is under a name nothing asks for. It is
@@ -150,8 +172,28 @@ outcome is asked of the ledger, not inferred.
   the `job` step runtime's reattach still report an interruption and replace
   nothing), and the engine does not leave a build `started` for a tracker: the
   repeat happens inside the step, in the web process that is running it.
-- The repeat count is held in memory by the running step. A web that restarts
-  mid-step resumes the step with a new budget.
+- The repeat count is held in memory by the running step, and a web that
+  restarts mid-step reads it back from the lost run's Job or pod. Where that
+  run left neither (its pod had already left the API when the web came
+  back), the web cannot know a run was lost: the step runs as a first run,
+  with two repeats, in a step directory of its own. A check found in a
+  reused pause pod on the `exec` step runtime is not counted either: that
+  pod's label is the number of the check it was made for.
+- An interrupted `Wait` on the `job` step runtime still deletes its Job on
+  the way out. Keeping the Job as the record of the lost run was weighed and
+  rejected: a Job left alive is one whose controller may answer a deleted pod
+  with another, deleting it is how an aborted step's command is stopped, and
+  a Job can go for other reasons (the Reaper, an operator), so the pods would
+  have to be asked about in any case. The pods are asked about instead, and
+  that covers the `exec` step runtime and a web switched from one step
+  runtime to the other as well.
+- A step whose container was found already made lists the step's pods by
+  label once before it makes a Job or a pause pod. A first run does not: its
+  handle is new, so no pod can carry it.
+- A web switched between step runtimes with a step in flight finds that
+  step's pod under the other runtime's name. It ends the step with an
+  interruption (`pod_deleted`) and the repeat deletes that pod: the command
+  running in it is stopped and run again.
 - A node that stops answering without being removed leaves its pod neither
   terminal nor gone. The step waits two minutes and ends errored. On clouds
   that remove a preempted node, the Node object goes and the pod garbage
@@ -172,9 +214,14 @@ outcome is asked of the ledger, not inferred.
   the directory of a repeat that has run longer than the sweep TTL, so the
   daemons are upgraded with the web.
 - A web that restarts mid-step runs the step with no repeat. If it finds a
-  repeat's Job or pod it takes that pod's step directory. If it finds none
-  and makes a pod, that pod writes `steps/<handle>`, as a restarted step
-  always has.
+  Job or pod to follow it takes that pod's step directory. If it finds none
+  and makes one, that pod writes a directory of its own, so a partial
+  `steps/<handle>` that a run before it left on another node is read by no
+  later step.
+- A terminal pause pod with no exit recorded that an interruption did not
+  take (its pause process was killed for memory, or ran out its day) is
+  still replaced without a repeat, as before; the replacement writes a
+  directory of its own.
 - A node that stops answering while its pod still reads Running is not an
   interruption until Kubernetes deletes or fails the pod (phase 1's limit),
   so nothing is repeated until then.
