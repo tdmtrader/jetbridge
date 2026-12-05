@@ -140,9 +140,13 @@ A lost run that may be alive holds whatever ended the run. A gate, the
 queue's compose and land, a waited `run_pipeline` step and `attempts:` over
 one all read it before they admit anything in the run's place, and admit
 nothing: the queue pauses, and the step fails and tells its build. A waited
-step whose wait is cut short asks its child to stop and looks at it until it
-ends, for ten seconds: a child not seen to end is told to the build the same
-way. A run that succeeded goes on as a succeeded run; it keeps the record.
+step whose wait is cut short asks its child to stop and leaves it with the
+build. A run that is stopping is not a lost run and nothing is said of it;
+the build waits for it before it finishes, two minutes at most, and says a
+lost run may be alive only if the child ends saying so. The word is written
+on an answer and never for a question nobody answered: a build that cannot
+ask is left started and asked about again. A run that succeeded goes on as
+a succeeded run; it keeps the record.
 
 A run build cannot end while an execution of it has no closure. One that
 ended errored over such an execution asks, at its finish, whether the
