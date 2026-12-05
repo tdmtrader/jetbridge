@@ -45,7 +45,9 @@ interrupted.
   off every node that took an earlier run, when another node can take it. A
   node can take it when it exists, is Ready and schedulable, carries the
   required step node label if one is configured, and has a ready artifact
-  daemon. When only a lost node can (one node, back and ready) the repeat is
+  daemon, and is not being terminated (ADR-0017): a node that carries a
+  preemption notice or a taint of a node Kubernetes has lost is kept off as
+  well. When only a lost node can (one node, back and ready) the repeat is
   let back onto it. When no node can, the repeat is not started and the step
   ends at once. Taints and capacity are not judged: a repeat's pod that is
   never scheduled waits out the scheduling timeout and ends the same way.
@@ -340,5 +342,6 @@ outcome is asked of the ledger, not inferred.
   same `repeat_on_node_loss` field (ADR-0016). Phase 4 recovers a Run at the
   Run level: an interrupted Run is re-admitted by its gate or by a waiting
   `run_pipeline`, and no exact execution is run again. Phase 5 uses the
-  preemption notice to start the repeat before the node is gone and to mirror
-  outputs off it first.
+  preemption notice to keep steps and repeats off a node that is going, to
+  mirror outputs off it first and to name the loss a preemption; it starts
+  no repeat sooner than the rule above allows (ADR-0017).
