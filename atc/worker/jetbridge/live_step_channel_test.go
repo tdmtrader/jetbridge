@@ -19,7 +19,8 @@ import (
 // The deployed web's step channel (docs/adr/0019): under the job step
 // runtime it listens on a port of its own, for step pods only, over TLS 1.3,
 // under a certificate for the host of its step envelope URL, and serves the
-// step pod routes there and nothing else.
+// step pod routes there and nothing else. Its plain HTTP port serves none of
+// them.
 //
 // This test holds no trust anchor: the anchor is derived from the web's
 // session signing key and reaches only the step Jobs the web builds. So it
@@ -107,6 +108,27 @@ func TestLiveDeployedWebServesTheStepChannel(t *testing.T) {
 	for _, path := range []string{"/", "/api/v1/info", "/sky/login"} {
 		if code := status(http.MethodGet, "https://"+address+path); code != http.StatusNotFound {
 			t.Errorf("GET %s on the step channel answered %d, want 404", path, code)
+		}
+	}
+
+	// The web's plain port serves no step pod route: each is a 404 there,
+	// before any token is read. This test runs in a step pod, which a
+	// deployment's NetworkPolicy may keep from that port altogether; then
+	// the port does not answer, and there is nothing of it to hold.
+	plainPort, err := deployed.webPort("http")
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain := net.JoinHostPort(deployed.webPod.Status.PodIP, plainPort)
+	probe, err := dialer.DialContext(ctx, "tcp", plain)
+	if err != nil {
+		t.Logf("the web's plain port %s is not reachable from this pod (%v): what it serves was not checked", plain, err)
+		return
+	}
+	probe.Close()
+	for _, path := range []string{jetbridge.StepEnvelopePath, jetbridge.RunCredentialPath, jetbridge.RunCredentialReadyPath} {
+		if code := status(http.MethodPost, "http://"+plain+path); code != http.StatusNotFound {
+			t.Errorf("POST %s on the web's plain port answered %d, want 404: the step pod routes are the step channel's alone", path, code)
 		}
 	}
 }
