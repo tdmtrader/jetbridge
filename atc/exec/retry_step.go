@@ -36,6 +36,10 @@ func (step *RetryStep) Run(ctx context.Context, state RunState) (bool, error) {
 	var attemptOk bool
 	var attemptErr error
 
+	// The Runs a waited run_pipeline step admits in place of interrupted
+	// ones are counted across the attempts.
+	ctx = withChildReadmissions(ctx)
+
 	for i, attempt := range step.Attempts {
 		step.LastAttempt = attempt
 
