@@ -96,8 +96,18 @@ var liveFeatures = map[string]func(d *liveDeployment) string{
 		}
 		return "off"
 	},
-	"web.tracing":             func(d *liveDeployment) string { return onOff(d.webFlag("tracing-otlp-address")) },
-	"web.tls":                 func(d *liveDeployment) string { return onOff(d.webFlag("tls-bind-port")) },
+	"web.tracing": func(d *liveDeployment) string { return onOff(d.webFlag("tracing-otlp-address")) },
+	"web.tls":     func(d *liveDeployment) string { return onOff(d.webFlag("tls-bind-port")) },
+	// The step runtime decides what every other live test of a step proves:
+	// under job the deployed web runs each step, a Run's exact executions
+	// included, as a step Job; under exec, on a pause pod. The flag's default
+	// is exec.
+	"web.stepRuntime": func(d *liveDeployment) string {
+		if runtime, ok := d.webFlag("kubernetes-step-runtime"); ok && runtime != "" {
+			return runtime
+		}
+		return "exec"
+	},
 	"web.hangarOutput":        func(d *liveDeployment) string { return onOff(d.webFlag("kubernetes-hangar-output-enabled")) },
 	"web.hangarOutputCapture": func(d *liveDeployment) string { return onOff(d.webFlag("kubernetes-hangar-output-capture-enabled")) },
 
