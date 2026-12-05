@@ -639,7 +639,7 @@ func (c *Container) awaitJobPod(ctx context.Context) (*corev1.Pod, error) {
 // the exec runtime that is the pod the container named; under the job
 // runtime it is the Job's pod, found once and remembered. A looked-up
 // container (fly intercept) on a job-runtime worker may name either: a
-// Job's pod when one exists, else the pause pod of an exact execution.
+// Job's pod when one exists, else a pause pod the exec runtime left.
 func (c *Container) resolvePodName(ctx context.Context) (string, error) {
 	c.mu.RLock()
 	name := c.jobPodName

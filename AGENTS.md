@@ -41,8 +41,13 @@ production emits `/artifacts/steps/{key}`.
 `factory.K8sExecutor` whenever the K8s runtime is configured and `atc/worker/factory.go`
 hands it to every worker it builds, so the fallback (taken only when a container has no
 executor) never fires — which makes `Process.Wait`'s delete-pod-on-cancel branch dead
-code. Under `--kubernetes-step-runtime=job` a step that is not an exact execution runs
-as a batch/v1 Job instead (`step_job.go`, `Container.jobRuntime`), with no exec at all.
+code. Under `--kubernetes-step-runtime=job` every step the web runs is a batch/v1 Job
+instead (`step_job.go`, `Container.jobRuntime`), with no exec at all, a Run's exact
+executions included (`exact_job_process.go`, `exact_job_wait.go`; ADR-0018). What still
+execs under `job` is listed, site by site, in `execSitesUnderJobRuntime`
+(`exact_control_inventory_test.go`): `fly intercept`, the Run credential handoff, and
+the leftovers of a step the exec runtime started. A step in flight across a change of
+step runtime is refused, never run beside the other runtime's pod (`runtime_switch.go`).
 Read `execProcess` (`exec_process.go`, `exec_readiness.go`) or `step_job.go` when
 reasoning about pod lifecycle; `Process` lives apart in `direct_process.go`.
 

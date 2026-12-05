@@ -144,9 +144,25 @@ its token-less state; only a grant's own ServiceAccount carries a token.
 The operator's choice of how a step's command reaches its pod:
 `exec`, a pause pod the web execs into, or `job`, a step Job whose pod runs
 the command from its own spec under the launcher. One value per web
-(`--kubernetes-step-runtime`); a Run-owned exact execution runs on `exec`
-in either.
+(`--kubernetes-step-runtime`), for every step it runs, a Run's exact
+executions included: under `job` an exact execution is a step Job
+([ADR-0018](../../../docs/adr/0018-under-the-job-step-runtime-an-exact-execution-is-a-step-job.md)).
+A step belongs to the step runtime that started it (see **Runtime switch**).
 _Avoid_: exec mode, job mode (as nouns), runtime flag
+
+**Runtime switch**:
+A deployment changing its step runtime while steps are in flight. A step
+that has a pause pod (under a `job` web) or a step Job (under an `exec` web)
+made by the other step runtime is not this web's: it makes nothing for it,
+execs into nothing, deletes nothing, and ends the step with an error naming
+the step runtime it belongs to. An exact execution among them keeps what the
+ledger says: a closed outcome is retained in the Run, a never-started one
+stays unstarted until its build is aborted, and one whose command had started
+is an unresolved outcome that only a web on the step runtime that started it
+can read. So builds are drained before the switch, or their steps error and a
+Run with a started execution stays open until the deployment is switched
+back.
+_Avoid_: runtime migration, mixed mode
 
 **Step Job**:
 Under the `job` step runtime, the suspended `batch/v1` Job that is one step
@@ -155,7 +171,24 @@ it; unsuspending it starts the step; its pod's terminated status is the
 exit. Its controller never retries (`backoffLimit: 0`, a disrupted pod fails
 the Job), the web deletes it on every path on which the command's exit was
 not read, and a step pod it owns is only ever deleted through it.
+An exact execution's step Job is the witness of its command and is treated
+as one: made with a plain create, resumed by a later web and never replaced
+once a start may exist, stopped by cutting its pod's deadline and never by
+deleting it, and kept on every path on which a start exists and no outcome
+is recorded. It is deleted only on the proof its command never ran: the
+**Start gate** shut with no start in it and the ledger's never-started.
 _Avoid_: task Job, step pod job
+
+**Start gate**:
+Under the `job` step runtime, what stands between an exact execution's step
+Job and its command: the step envelope. The launcher runs nothing without
+it, and the web serves it to one pod only after the start naming that pod and
+the process identity `job-v1:<Job UID>` is recorded at the node and retained
+in the Run; a launcher's retry is served the ledger's replay of that same
+start, never a second one. The web is the only writer of the execution's
+start and outcome in the ledger: the pod records neither. Shut with no start in
+it, the gate is the proof the command never ran.
+_Avoid_: envelope lock, start latch
 
 **Launcher**:
 The static binary a step Job's pod runs as its main container's entrypoint:
@@ -163,8 +196,10 @@ it fetches the step envelope, runs the command in its own process group,
 forwards the pod's termination signal to that group, writes a resource
 command's answer to the answer directory and exits with the command's code.
 Its record in the container's termination message says whether it forwarded
-that signal before the command exited: an exact execution's command that was
-told to stop is never recorded as a success, whatever it exited with.
+that signal before the command exited (`stopped_by`): an exact execution's
+command that was told to stop is never recorded as a success, whatever it
+exited with, and one stopped because its pod was taken is recorded and
+reported as an **Interruption**.
 The launcher init copies it from the jetbridge image into an emptyDir.
 _Avoid_: entrypoint, emissary, wrapper, supervisor (that is the exec
 runtime's in-pod script)
@@ -201,7 +236,8 @@ errors the step and leaves the outcome as recorded.
 _Avoid_: result file, stdout file
 
 **Pause pod**:
-The `exec` step runtime's step pod: started with a trap-and-sleep command so
+The `exec` step runtime's step pod, for every step under that runtime and for
+none under `job`: started with a trap-and-sleep command so
 the web can exec the real command into it, and `fly intercept` can exec a
 shell later. A capture-selected
 task's pause pod is deleted gracefully once the node acknowledges its outcome,
@@ -212,7 +248,9 @@ outcome is acknowledged and its exit status is on the pod, so a finished step
 reserves nothing; the pod object stays until the build ends, and the reaper
 retries an end a dead web owed
 ([ADR-0014](../../../docs/adr/0014-a-finished-step-reserves-nothing.md)).
-An ordinary build's pause pod keeps running until its build ends.
+An ordinary build's pause pod keeps running until its build ends. A `job`
+web makes no pause pod, marks none finished and ends none; one it finds under
+a step's name is the other step runtime's (**Runtime switch**).
 
 **Pause-pod replacement**:
 Replacing a pause pod at most once if it dies before the step's command
@@ -220,11 +258,13 @@ started. Never after the command has begun, never when a capture holds the
 source, never when the pod's own init container failed. A failed
 replacement still spends the one attempt. An exact execution's start names
 the replacement, not the Pod admission saw, and a replacement on a node other
-than the admitted one is refused before the start.
+than the admitted one is refused before the start. Under `job` an exact
+execution's step Job whose pod died before any start is replaced by the same
+rules, once, and only on the ledger's never-started.
 
 **Relocation**:
-Moving an exact execution to another node when its pause pod was never bound
-to the node it was admitted on: Unschedulable past a short grace, nothing
+Moving an exact execution to another node when its pause pod, or its step
+Job's pod, was never bound to the node it was admitted on: Unschedulable past a short grace, nothing
 exec'd. The pod is deleted with a precondition on the unbound observation --
 the proof it never ran -- and the Run's admission, with a capturing
 execution's pending capture row, is re-pointed at a node chosen without the
@@ -247,8 +287,14 @@ interruption's. An interrupted step is given a **Repeat**; one that is not, or
 whose repeats are spent, ends its build errored, and the build's error event
 and the build itself record the interruption. A job's build ended by nothing
 else is then given an automatic rerun (ADR-0016; **Automatic rerun** in the
-ATC glossary). An exact execution lost this way has an unresolved
-outcome instead. Not an abort, whose log line reads "interrupted", and not a
+ATC glossary). An exact execution is never repeated, and its
+ledger keeps the truth of its command: on a pause pod the exit journal went
+with the pod and the outcome is unresolved; on a step Job whose launcher
+recorded that it forwarded the pod's termination signal, the stopped exit is
+recorded, the execution is closed, and the step's error is still the
+interruption; with no such record the outcome is unresolved and the error
+carries the interruption as well. A command that had ended by itself before
+its pod was taken keeps its own result. Not an abort, whose log line reads "interrupted", and not a
 Run interrupting an exact execution's command.
 _Avoid_: retryable error (an interruption says what happened; whether the step
 is run again is the job's `repeat_on_node_loss`, not a property of the error)
@@ -297,32 +343,39 @@ happens inside one attempt without spending it.
 _Avoid_: retry (that is `attempts:`), rerun (a new build), re-execution
 
 **Supervisor**:
-The in-pod shell wrapper a command runs under so a web restart resumes the
+The `exec` step runtime's in-pod shell wrapper a command runs under so a web restart resumes the
 run and replays its log instead of starting over. The command runs in a
 session of its own, so the exec session's hangup never reaches it or its
 children (ADR-0006); only pod deletion or an exact stop record ends it early.
 _Avoid_: task supervisor, supervisor script
 
 **Exit journal**:
-The start and exit records an exact execution's in-pod wrapper writes: the
+Under the `exec` step runtime, the start and exit records an exact execution's in-pod wrapper writes: the
 supervisor's for a task, the resource session's for a check, get or put. A
 resource session also journals the command's stdout and stderr, so a closed
 exec stream never reaches the command and a recovered outcome keeps the
 resource's answer. The node's start names where it is, so cancellation can interrupt and recover the
 command after the web is gone. Its start is claimed with one atomic creation,
 so of any racing claimants exactly one owns it. Only in-pod scripts write it;
-recovery reads it and never runs the command again.
+recovery reads it and never runs the command again. A step Job has none:
+its witness is the launcher's record in the pod's terminated status, read
+from the API, and its start gate does what the journal's claim does.
 _Avoid_: outcome file
 
 **Undelivered start**:
-A node-acknowledged start whose command never claimed its exit journal: the exec dial
+A node-acknowledged start whose command never ran. Under `exec` it never
+claimed its exit journal: the exec dial
 failed, or the node's answer was lost and nothing was sent. Whoever finds one
 closes it in the Pod by claiming the start and journaling the stopped exit
 (143 for a task, 130 for a resource command). A delivery that claimed first
-is left alone; one that arrives after never runs its producer.
+is left alone; one that arrives after never runs its producer. Under `job`
+the launcher never received its step envelope and exited saying so; whoever
+reads that record closes the start with the same stopped exit, and the
+launcher's exit, with the ledger's refusal to replay a closed start, is what
+keeps a late delivery from running anything.
 
 **Stopped delivery**:
-The one exec sent in place of the wrapper when the stop must precede the
+Under the `exec` step runtime, the one exec sent in place of the wrapper when the stop must precede the
 command and may not be a separate request: it writes the stop, closes the
 start and reports the journal's exit, and never names the producer. Used when
 the Run could not retain the start.
@@ -355,7 +408,8 @@ _Avoid_: strict init, materialize init
 **Reaper**:
 The periodic sweep that reports live pods, deletes pods marked destroying or
 left behind by builds that are no longer running (and, gracefully, finished
-capture-selected pause pods whose build still runs), and asks the artifact
+capture-selected pause pods whose build still runs; never a step Job's pod,
+which goes only with its Job), and asks the artifact
 daemon to drop their step directories. It never drops one a resource cache
 resolves into; that is left to the sweeper.
 _Avoid_: GC sweep loop, k8s worker reaper (upstream's build reaper is a

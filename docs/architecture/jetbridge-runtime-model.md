@@ -36,6 +36,9 @@ fails, except an exact execution's, which is left in place.
 
 ## Pause pod and replacement
 
+This is the `exec` step runtime, for every step under it. Under `job` no step
+has a pause pod; an exact execution there is a step Job (below).
+
 A pause pod is created first and the step's command is exec'd into it; the
 supervisor makes the command survive a web restart. The command runs detached
 in a session of its own, so the hangup of a dead web's exec session reaches
@@ -71,6 +74,83 @@ Replacement of a dead pause pod happens at most once, and never when:
 - a capture's held step marker names the pod;
 - the pod's own init container failed (kept for diagnosis);
 - the one replacement was already spent, even by a failed attempt.
+
+## Exact execution on a step Job
+
+Under the `job` step runtime an exact execution is a step Job, like every
+other step
+([ADR-0018](../adr/0018-under-the-job-step-runtime-an-exact-execution-is-a-step-job.md)).
+What the exec runtime does with the supervisor, the resource session and the
+exit journal is done here with the step envelope, the launcher's record and
+the pod's status, and nothing is exec'd:
+
+```
+Job created, unsuspended ─▶ pod admitted at the node ─▶ launcher asks for its envelope
+   ─▶ START recorded at the node and retained in the Run ─▶ envelope served ─▶ command runs
+   ─▶ main terminated + launcher record ─▶ OUTCOME recorded ─▶ answer read ─▶ result
+```
+
+- **The start gate is the envelope.** The launcher runs nothing without its
+  step envelope. The web serves it to the Job's own pod only after the start,
+  naming that pod and the process identity `job-v1:<Job UID>`, is recorded at
+  the node and retained in the Run. A launcher that asks again is served the
+  ledger's replay of the same start. Another pod, or a pod of an earlier Job
+  of the same name, is refused and nothing is recorded for it.
+- **The web is the only writer of the start and the outcome.** The pod
+  records neither. The outcome is main's terminated status corroborated by
+  the launcher's record in its termination message; a status with no record,
+  or a record that disagrees, is an unresolved outcome.
+- **A command told to stop is never a success.** The launcher's record names
+  the signal it forwarded before it collected the exit (`stopped_by`). Such a
+  command's exit 0 is recorded as 128 plus the signal; its own non-zero exit
+  is kept.
+- **A stop does not delete.** An aborted or timed-out step asks the node to
+  stop the execution, cuts the pod's `activeDeadlineSeconds` to now, and
+  records the outcome from the status the kubelet leaves. Run cancellation
+  from another web does the same from the node's start, which names the Job.
+- **The Job is the witness.** It is made with a plain create; a Job of the
+  step's name that is already there is resumed, for this execution only, and
+  never replaced. It is deleted only when the gate shut with no start in it
+  and the node says never-started. A pod that died before any start is
+  replaced once; a pod never bound to its pinned node is relocated.
+- **A web restart asks the ledger.** Never-started: the gate serves as usual.
+  Executing: the node's start must name this Job's pod and process, then the
+  pod is followed. Closed: the outcome is reported, with a resource command's
+  answer read from the answer directory, and nothing is followed. A finished
+  Job whose pod is gone is answered from the node the Run bound it to.
+- **An undelivered start** is a launcher that exited saying it never received
+  its envelope: the start is closed as stopped (143 for a task, 130 for a
+  resource command).
+- **Capture and sidecars.** A capture-selected execution's pod carries the
+  control init and ends by itself, which is what the seal waits for; nothing
+  deletes it, the reaper included. Sidecars are native sidecars; the outcome
+  is recorded when the command exits, without waiting for them.
+- **A finished step reserves nothing** by construction: the pod is terminal.
+  No pause-finish mark is written and none is acted on.
+
+## Switching step runtime
+
+A step belongs to the step runtime that started it. A web that finds, under a
+step's name, a pause pod (the web runs `job`) or a step Job (the web runs
+`exec`) makes nothing for the step, execs into nothing, deletes nothing, and
+ends the step with an error that names the runtime it belongs to. A second
+pod of the same handle would mount the same step host path, and its cleanup
+init container would empty it under a command that may still be running; and
+the other runtime's pod is the only witness of its command.
+
+For an exact execution the ledger is asked once and nothing is inferred:
+
+| The ledger says | The step ends | The execution |
+|---|---|---|
+| closed (finish or stop, with an outcome) | errored, naming the exit | closed; the Run retains the outcome |
+| never started | errored | admitted and unstarted; aborting the build closes it |
+| anything else, or no answer | errored, outcome unresolved | open until a web on the runtime that started it reads it |
+
+So a deployment drains its builds before it changes `kubernetes.stepRuntime`.
+One that does not gets an error on every step caught in flight, and a Run
+whose exact execution had started stays running until the deployment is
+switched back (`deploy/chart/MIGRATING.md`). The other runtime's pod or Job is
+left to the reaper, which collects it when its build is over.
 
 ## Interruption
 
@@ -118,9 +198,19 @@ stands.
   exit of 143 or 137, or no exit status) gives the pod three seconds to say
   what happened before the exit is believed, because the stream carries the
   signal's exit out before the kubelet's status reaches the API server.
-- **Exact execution.** A pod lost under an exact execution's command is not
-  reported as an interruption. The ledger is asked, and the outcome stays
-  unresolved; nothing runs the command again.
+- **Exact execution.** Nothing runs the command again, and what the ledger
+  holds is only what is proven. On a pause pod the exit journal goes with the
+  pod: the pod's loss is not reported as an interruption, the ledger is
+  asked, and the outcome stays unresolved. On a step Job the launcher's
+  record can outlive the command. When it says the launcher forwarded the
+  pod's termination signal and the pod shows what took it, the stopped exit
+  is recorded, the execution is closed, and the step's error is the
+  interruption, not a failure with exit 143; a web that resumes the Job
+  while the pod is there says the same, and once the pod is gone the
+  recorded exit is all that is left to report. With no record, or no pod, the
+  outcome is unresolved and the error carries the interruption too. A
+  command that ended by itself before its pod was taken keeps its result. A
+  step that was itself being aborted reports its own stop.
 
 An interrupted task, get, put or check is run again in place, on another
 node, up to two times (ADR-0015). The build stays started and the step's log
@@ -203,8 +293,8 @@ a repeat spends no attempt; the runtime only does what the repeat needs:
   as its cause. A resource step's answer is read from the node the repeat ran
   on.
 - **An exact execution is refused.** A repeat of a container under execution
-  control is an error before anything is deleted. No step of a Run's build is
-  repeated in place.
+  control is an error before anything is deleted, on a pause pod and on a
+  step Job alike. No step of a Run's build is repeated in place.
 
 Not repeated: a step of a job that sets `repeat_on_node_loss: false`, a step
 of a build being aborted or past its `timeout:`, and anything that is not an

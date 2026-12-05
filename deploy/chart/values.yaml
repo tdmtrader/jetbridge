@@ -310,8 +310,10 @@ kubernetes:
   # job: one suspended batch/v1 Job per step, the command in the pod spec, run
   # under the jb-launcher copied from the jetbridge image; admission control
   # sees every command. Needs batch/jobs and a tokenreviews grant instead.
-  # A Run-owned exact execution still uses exec in this release, so pods/exec
-  # stays granted in both modes for now.
+  # The value covers every step, a Run-owned exact execution included. A step
+  # in flight when it changes belongs to the runtime that started it and is
+  # refused by the other: drain builds before switching (MIGRATING.md).
+  # pods/exec stays granted in both modes for now.
   stepRuntime: exec
 
   # -- Image registry pull secret name for resource type image pulls.

@@ -1,6 +1,7 @@
 ---
 status: accepted
 date: 2026-12-01
+amended-by: ADR-0018 (a Run's steps are step Jobs under the job step runtime; this decision is the exec step runtime's)
 ---
 
 # A finished step reserves nothing; its pod object stays until the build ends
@@ -15,6 +16,15 @@ keeps a completed step's pod while its build is started, because its
 exit-status annotation is what a restarted web resumes the build from. So a
 finished step kept its CPU and memory until its build ended. A Run with two
 tasks of 6 CPU each hung on a 12-CPU node: the second was never scheduled.
+
+Amended 2026-12-05 by
+[ADR-0018](0018-under-the-job-step-runtime-an-exact-execution-is-a-step-job.md):
+a Run's steps no longer run on pause pods whatever the flag says. Under the
+`job` step runtime an exact execution is a step Job, whose pod is terminal
+when its command ends, so a finished step reserves nothing there by
+construction. This decision is now the `exec` step runtime's alone: a `job`
+web writes no owed mark, signals no pause shell, and its reaper's retry finds
+nothing to do.
 
 ## Decision
 
