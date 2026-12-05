@@ -127,6 +127,12 @@ original had, made exactly as a rerun a person asks for.
   be alive: it was never shown dead. `attempts:` makes no further attempt
   after one that ended beside such a run, which would be the command run
   beside it.
+- **A timeout that drops an interruption tells the build first.** A step
+  past its timeout ends as a timeout, with no error, whatever its error was
+  (a check, a get and a put say so themselves; `timeout:` drops the error of
+  the step under it), and it waits on no pod. A run lost as the timeout
+  expired was therefore not shown dead, and is told to the build's record as
+  one that may be alive before the error goes.
 - **Every run a step lost is asked about, however the step ends.** The
   runtime shows an earlier run dead when it sets a repeat up, but the step
   cannot see that it did: a repeat can end without reaching the runtime, on
