@@ -124,10 +124,12 @@ func repeatInterruptedRuns(
 		last = interruption
 		lost = append(lost, interruption.Interruption().Node)
 		if repeat == InterruptionRepeats {
+			// No repeat follows to show this last run dead.
 			return ok, &InterruptedStepError{
 				interruption: last,
 				outcome: fmt.Sprintf("the step was run %d times and lost its pod each time (%s); it is not run again",
 					len(lost), nodeList(lost)),
+				cause: runtime.ConfirmLostRunDead(ctx, err),
 			}
 		}
 
@@ -151,7 +153,8 @@ func newRepeatID() string {
 // WithoutInterruptionRepeatsStep runs a step so that an interruption ends it:
 // neither the step nor any step it runs inside itself (a task fetching its
 // image, a get checking its resource type) is run again in place. The
-// interruption is returned as it is, the step's typed cause.
+// interruption is returned as it is, the step's typed cause, once the run it
+// took is known dead (lostRunShownDead).
 type WithoutInterruptionRepeatsStep struct {
 	Step
 }
@@ -163,7 +166,36 @@ func WithoutInterruptionRepeats(step Step) Step {
 }
 
 func (step WithoutInterruptionRepeatsStep) Run(ctx context.Context, state RunState) (bool, error) {
-	return step.Step.Run(ContextWithoutInterruptionRepeats(ctx), state)
+	ok, err := step.Step.Run(ContextWithoutInterruptionRepeats(ctx), state)
+	return ok, lostRunShownDead(ctx, err)
+}
+
+// lostRunShownDead is err, the error of a step that is not run again, once
+// the run an interruption took from it is known dead
+// (runtime.ConfirmLostRunDead). The interruption is returned as it was. One
+// whose run cannot be shown dead is returned as a step that an interruption
+// ended beside a run that may still be alive, so that nothing reruns the
+// build beside it.
+//
+// Nothing is asked for a build that is being aborted or a step past its
+// timeout: neither is rerun, and neither waits on a pod. A step that an
+// interruption already ended (InterruptedStepError) has asked.
+func lostRunShownDead(ctx context.Context, err error) error {
+	if err == nil || ctx.Err() != nil || isStepTimeout(err) {
+		return err
+	}
+	var ended *InterruptedStepError
+	if errors.As(err, &ended) {
+		return err
+	}
+	var interruption runtime.InterruptionError
+	if !errors.As(err, &interruption) {
+		return err
+	}
+	if alive := runtime.ConfirmLostRunDead(ctx, err); alive != nil {
+		return &InterruptedStepError{interruption: interruption, outcome: "the step is not run again", cause: alive}
+	}
+	return err
 }
 
 // ContextWithoutInterruptionRepeats is ctx under which no step is run again
@@ -212,8 +244,9 @@ func nodeList(lost []string) string {
 }
 
 // InterruptedStepError is the error of a step that an interruption ended and
-// that is not run again in place: its repeats are spent, or a repeat could
-// not be set up. The interruption is still its typed cause
+// that is not run again in place: its repeats are spent, a repeat could not
+// be set up, or its lost run could not be shown dead. The interruption is
+// still its typed cause
 // (runtime.InterruptionOf), so whatever reruns the build can tell.
 type InterruptedStepError struct {
 	interruption runtime.InterruptionError
