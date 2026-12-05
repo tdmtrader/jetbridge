@@ -551,6 +551,43 @@ var _ = Describe("RepeatInterruptedStep", func() {
 			})
 		})
 
+		// A repeat can end before the runtime sets it up, which is where the
+		// run before it is shown dead: a task reads its config file first, and
+		// that file can have been lost with the node.
+		for name, early := range map[string]error{
+			"on an input lost with the node": fmt.Errorf("loading the task's config: %w", runtime.ErrInputLost),
+			"as a step that is never repeated": fmt.Errorf("an exact execution: %w", runtime.ErrNeverRepeated),
+			"as a repeat that was not started": fmt.Errorf("no node can take it: %w", runtime.ErrRepeatNotStarted),
+		} {
+			Context("when the repeat ends before it runs, "+name, func() {
+				BeforeEach(func() {
+					results = []scriptedResult{{err: lostRunOn("spot-1")}, {err: early}}
+				})
+
+				It("shows the run before it dead before the step ends", func() {
+					Expect(confirmed).To(Equal([]string{"spot-1"}))
+					Expect(InterruptedRunMayBeAlive(runErr)).To(BeFalse())
+					Expect(runErr).To(MatchError(early))
+					_, only := EndedByInterruption(runErr)
+					Expect(only).To(BeTrue())
+				})
+
+				Context("when it cannot be shown dead", func() {
+					BeforeEach(func() {
+						stillRuns = fmt.Errorf("%w: pod task-spot-1 has not ended and has not left the API", runtime.ErrEarlierRunMayBeAlive)
+					})
+
+					It("ends beside a run that may still be alive, so its build is not rerun", func() {
+						Expect(InterruptedRunMayBeAlive(runErr)).To(BeTrue())
+						Expect(runErr).To(MatchError(early))
+						interruption, only := EndedByInterruption(runErr)
+						Expect(only).To(BeTrue())
+						Expect(interruption.Node).To(Equal("spot-1"))
+					})
+				})
+			})
+		}
+
 		Context("when the job turned repeats off", func() {
 			BeforeEach(func() {
 				step = LogError(WithoutInterruptionRepeats(inner), delegateFactory)
