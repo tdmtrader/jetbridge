@@ -149,6 +149,66 @@ func (p *PeerResolver) peerIPs(ctx context.Context) ([]string, error) {
 	return ips, nil
 }
 
+// peerEndpoint is one peer daemon as its EndpointSlice describes it.
+type peerEndpoint struct {
+	IP string
+	// Node is the node the peer runs on, empty when the slice does not say.
+	Node string
+	// Ready is whether the endpoint is ready and not terminating: a daemon
+	// that is starting, failing its probe or being stopped is not one to
+	// leave a copy with.
+	Ready bool
+}
+
+// peerEndpoints returns every peer daemon (excluding self) with what its
+// EndpointSlice says of it. peerIPs is the same list without the conditions,
+// for a reader, which asks any peer that still answers.
+func (p *PeerResolver) peerEndpoints(ctx context.Context) ([]peerEndpoint, error) {
+	if p.clientset == nil {
+		return nil, nil
+	}
+	slices, err := p.clientset.DiscoveryV1().EndpointSlices(p.namespace).List(ctx, metav1.ListOptions{
+		LabelSelector: discoveryv1.LabelServiceName + "=" + p.service,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("list endpoint slices for %s: %w", p.service, err)
+	}
+	var peers []peerEndpoint
+	for _, slice := range slices.Items {
+		for _, ep := range slice.Endpoints {
+			ready := (ep.Conditions.Ready == nil || *ep.Conditions.Ready) &&
+				(ep.Conditions.Terminating == nil || !*ep.Conditions.Terminating)
+			node := ""
+			if ep.NodeName != nil {
+				node = *ep.NodeName
+			}
+			for _, addr := range ep.Addresses {
+				if addr != p.myPodIP {
+					peers = append(peers, peerEndpoint{IP: addr, Node: node, Ready: ready})
+				}
+			}
+		}
+	}
+	return peers, nil
+}
+
+// nodeGoing reports whether the Node named carries notice that it is being
+// taken: its daemon's annotation, not older than its validity, or a
+// termination taint. It is read with the get on nodes the daemon has. A node
+// that is not named or cannot be read is not held to be going.
+func (p *PeerResolver) nodeGoing(ctx context.Context, name string) bool {
+	if p.clientset == nil || name == "" {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	node, err := p.clientset.CoreV1().Nodes().Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		return false
+	}
+	return nodeNoticed(node, time.Now())
+}
+
 // Probe checks whether any peer daemon has the given artifact key.
 // Returns the IP of the first peer that responds 200 to HEAD /artifacts/<key>,
 // or ("", false) if no peer has it. Peers are probed concurrently.
