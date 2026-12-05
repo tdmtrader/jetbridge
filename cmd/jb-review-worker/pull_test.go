@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"io"
 	"net/http"
@@ -268,5 +269,69 @@ func TestAuthSocketRunsAReviewOnAPulledCredential(t *testing.T) {
 		if bytes.Contains(b, []byte(codextest.Secret)) {
 			t.Fatalf("the credential reached %s", name)
 		}
+	}
+}
+
+// The runtime and the worker share no code: the names of the variables the
+// runtime sets on an exact task are held, on both sides, to the wire golden.
+func TestTheWorkerReadsTheVariablesTheWireGoldenNames(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "agent", "session", "testdata", "run-credential-pull.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var golden struct {
+		URLEnv       string `json:"url_env"`
+		TokenFileEnv string `json:"token_file_env"`
+		CAFileEnv    string `json:"ca_file_env"`
+	}
+	if err := json.Unmarshal(raw, &golden); err != nil {
+		t.Fatal(err)
+	}
+	if golden.URLEnv != runCredentialURLEnv || golden.TokenFileEnv != stepTokenFileEnv || golden.CAFileEnv != stepCAFileEnv {
+		t.Errorf("the golden names %q, %q and %q; the worker reads %q, %q and %q",
+			golden.URLEnv, golden.TokenFileEnv, golden.CAFileEnv, runCredentialURLEnv, stepTokenFileEnv, stepCAFileEnv)
+	}
+}
+
+// Over https the worker verifies the web against the file JETBRIDGE_STEP_CA_FILE
+// names, and against nothing else: without it the same web is not trusted.
+func TestAuthSocketVerifiesTheWebAgainstTheNamedTrustAnchorFile(t *testing.T) {
+	runID := 7
+	token := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(token, []byte("step-token\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	web := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, `{"run_id":7,"delivery":"000102030405060708090a0b0c0d0e0f","credential":%q}`, base64.StdEncoding.EncodeToString(codextest.Auth()))
+	}))
+	t.Cleanup(web.Close)
+	anchor := filepath.Join(t.TempDir(), "step-ca.pem")
+	if err := os.WriteFile(anchor, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: web.Certificate().Raw}), 0o444); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(runCredentialURLEnv, web.URL+"/runtime/v1/run-credential")
+	t.Setenv(stepTokenFileEnv, token)
+
+	t.Setenv(stepCAFileEnv, anchor)
+	options := sessionOptions{authSocket: "/dev/shm/jb-review/auth.sock", runID: &runID, handoffTimeout: 10 * time.Second}
+	auth, err := options.openAuth(context.Background(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(auth)
+	auth.Close()
+	if err != nil || !bytes.Equal(got, codextest.Auth()) {
+		t.Fatalf("with the trust anchor named: read %d bytes, %v", len(got), err)
+	}
+
+	t.Setenv(stepCAFileEnv, "")
+	options.handoffTimeout = time.Second
+	auth, err = options.openAuth(context.Background(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer auth.Close()
+	if _, err := io.ReadAll(auth); err == nil || !strings.Contains(err.Error(), "x509: ") {
+		t.Fatalf("with no trust anchor named the web was trusted, or refused for another reason: %v", err)
 	}
 }
