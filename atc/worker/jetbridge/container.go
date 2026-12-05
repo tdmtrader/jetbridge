@@ -219,9 +219,8 @@ func newContainer(
 // a container, or nil when it takes one. It is the one place that decides it,
 // and it reads only the configuration, never the pod: under the job step
 // runtime no intercept is exec'd into a step's pod, whichever runtime made the
-// pod (a step Job's, a pause pod left from before a switch to job, a Run-owned
-// exact execution's pause pod) and whether or not this web holds an exec
-// transport. The operator debugs with kubectl exec instead.
+// pod (a step Job's, or a pause pod left from before a switch to job). The
+// operator debugs with kubectl exec instead.
 func (c *Container) InterceptRefusal() error {
 	if c.config.StepRuntime == StepRuntimeJob {
 		return runtime.InterceptRefusedError{Message: fmt.Sprintf(
