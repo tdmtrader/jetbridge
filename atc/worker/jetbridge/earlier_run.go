@@ -18,9 +18,11 @@ package jetbridge
 //     either step runtime, with or without a Job. stepPods lists them, and it
 //     is what a repeat's setup disposes of (discardInterruptedRun) and what a
 //     creation with no repeat looks at (earlierRunLeft).
-//   - A creation with no repeat that finds a pod of an earlier run that may
-//     be alive, or that was lost, makes nothing. It ends with that pod's
-//     interruption. The step is then repeated like any interrupted step: the
+//   - A creation with no repeat that finds a pod of an earlier run that is
+//     being deleted, or that was lost, makes nothing. It ends with that pod's
+//     interruption. One it finds running, with no deletion asked of it, is a
+//     pod it cannot follow: it deletes that pod first and then says so
+//     (deleteUnfollowedPod). The step is then repeated like any interrupted step: the
 //     repeat's setup deletes the pod without force, waits until it is known
 //     dead, refuses when it is not, keeps the repeat off its node and names
 //     the repeat a step directory of its own. Nothing here waits, so an

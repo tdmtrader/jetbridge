@@ -96,7 +96,12 @@ stands.
   still there (an interrupted wait deletes its Job on the way out, and the
   pod terminates for as long as its node takes) makes no Job beside it: the
   Job it created suspended is deleted again and the step ends with that
-  pod's interruption.
+  pod's interruption. A pod of the step that is running with no deletion
+  asked of it, met only by the step's handle (a pause pod from before the
+  step runtime was changed, or a Job's pod whose Job is gone), cannot be
+  followed: the web deletes it by its UID and then reports `pod_deleted`,
+  naming no node. The same holds on the exec step runtime for a Job's pod.
+  A Job is unsuspended, and a finished Job replaced, by its UID.
 - **Exec step runtime.** Before the command starts, a pause pod a watch sees
   deleted is an interruption whose command had not started; one that died is
   replaced once, as below. While the command runs, a watch on the pause pod
