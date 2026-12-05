@@ -248,7 +248,7 @@ _Avoid_: retryable error (an interruption says what happened; whether the step
 is run again is the job's `repeat_on_node_loss`, not a property of the error)
 
 **Preemption notice**:
-Word on a Node object that its machine is being taken (ADR-0017): the
+Word on a Node object that its machine is being taken (ADR-0018): the
 annotation `concourse-ci.org/preemption-notice`, written by the node's
 artifact daemon with the time it was told, or a termination taint put there
 by the cloud. The daemon learns from its own Node's taint and, where one

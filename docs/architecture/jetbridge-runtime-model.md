@@ -232,7 +232,7 @@ minutes; an aborted build does not wait. Reruns are counted by
 
 ### Preemption notice
 
-A node says when it is being taken, on its Node object (ADR-0017). The
+A node says when it is being taken, on its Node object (ADR-0018). The
 node's artifact daemon learns of it from a termination taint on its own Node
 (`cloud.google.com/impending-node-termination`, read every five seconds) and,
 where a metadata server answers as Google's, from Compute Engine's
