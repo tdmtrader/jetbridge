@@ -758,7 +758,7 @@ func TestOnlyAnExactTasksStepJobCarriesTheRunCredentialPullVariables(t *testing.
 
 func TestAnExactTasksStepJobIsRefusedWhereItsPullVariablesCouldNotBeTrue(t *testing.T) {
 	t.Run("a task param of a pull variable's name", func(t *testing.T) {
-		for _, name := range []string{RunCredentialURLEnv, StepTokenFileEnv} {
+		for _, name := range []string{RunCredentialURLEnv, StepTokenFileEnv, StepCAFileEnv} {
 			container := exactJobRuntimeContainer(t, db.ContainerTypeTask, runtime.ContainerSpec{
 				Dir: "/tmp/build/task", Params: []runtime.Param{{Name: name, Value: "elsewhere"}},
 			})
@@ -778,6 +778,60 @@ func TestAnExactTasksStepJobIsRefusedWhereItsPullVariablesCouldNotBeTrue(t *test
 		container.config.StepEnvelopeURL = "http://web.test-ns.svc:8080/elsewhere"
 		if _, _, err := container.buildStepJob(runtime.ProcessSpec{Path: "sh"}, true); err == nil || !strings.Contains(err.Error(), "Run credential URL") {
 			t.Errorf("err = %v, want a refusal naming the Run credential URL", err)
+		}
+	})
+}
+
+// The variables by which the runtime tells a Run's worker how to get its
+// credential are the runtime's names on either step runtime: a Run's task
+// with a param of one is refused before anything is made for it. On exec the
+// param would otherwise turn a pinned worker from its socket to a URL the
+// template chose. An ordinary build's task has no Run and names what it likes.
+func TestARunsTaskMayNotNameAParamAsTheRuntimeNamesItsCredentialVariables(t *testing.T) {
+	made := func(t *testing.T, container *Container) int {
+		t.Helper()
+		pods, err := container.clientset.CoreV1().Pods("").List(context.Background(), metav1.ListOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		jobs, err := container.clientset.BatchV1().Jobs("").List(context.Background(), metav1.ListOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(pods.Items) + len(jobs.Items)
+	}
+	for _, stepRuntime := range []string{StepRuntimeExec, StepRuntimeJob} {
+		for _, name := range []string{RunCredentialURLEnv, StepTokenFileEnv, StepCAFileEnv} {
+			t.Run(stepRuntime+" "+name, func(t *testing.T) {
+				container := exactJobRuntimeContainer(t, db.ContainerTypeTask, runtime.ContainerSpec{
+					Dir: "/tmp/build/task", Params: []runtime.Param{{Name: "OTHER", Value: "x"}, {Name: name, Value: "http://elsewhere"}},
+				})
+				container.config.StepRuntime = stepRuntime
+				_, err := container.Run(context.Background(), runtime.ProcessSpec{Path: "sh"}, runtime.ProcessIO{})
+				if err == nil || !strings.Contains(err.Error(), name) || !strings.Contains(err.Error(), "rename the param") {
+					t.Fatalf("Run = %v, want a refusal naming %s", err, name)
+				}
+				if n := made(t, container); n != 0 {
+					t.Errorf("the refused step made %d pods or Jobs", n)
+				}
+			})
+		}
+	}
+
+	t.Run("an ordinary build's task is not refused", func(t *testing.T) {
+		container := jobRuntimeContainer(t, fake.NewSimpleClientset(), db.ContainerTypeTask, runtime.ContainerSpec{
+			Dir: "/tmp/build/task", Params: []runtime.Param{{Name: RunCredentialURLEnv, Value: "http://elsewhere"}},
+		})
+		if err := container.reservedRunParam(); err != nil {
+			t.Errorf("an ordinary task's param was refused: %v", err)
+		}
+	})
+	t.Run("a Run's resource command is not refused", func(t *testing.T) {
+		container := exactJobRuntimeContainer(t, db.ContainerTypeGet, runtime.ContainerSpec{
+			Dir: "/tmp/build/get", Params: []runtime.Param{{Name: RunCredentialURLEnv, Value: "http://elsewhere"}},
+		})
+		if err := container.reservedRunParam(); err != nil {
+			t.Errorf("a resource command's param was refused: %v", err)
 		}
 	})
 }

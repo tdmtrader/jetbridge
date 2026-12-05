@@ -478,8 +478,9 @@ by exec, so its worker asks the web for it. The web serves
 `/runtime/v1/run-credential` and `/runtime/v1/run-credential/ready` to step
 pods, on the port and under the NetworkPolicy rules the step envelope route
 already has, and gives an exact task's container the URL and its step token
-file (`JETBRIDGE_RUN_CREDENTIAL_URL`, `JETBRIDGE_STEP_TOKEN_FILE`; a task
-param of either name is refused). A `jb-review-worker` image built before
+file (`JETBRIDGE_RUN_CREDENTIAL_URL`, `JETBRIDGE_STEP_TOKEN_FILE`). A Run's
+task with a param of either name, or `JETBRIDGE_STEP_CA_FILE`, is refused
+under either step runtime. A `jb-review-worker` image built before
 this release never asks: the handoff is refused after 30 seconds, before the
 Run's one-use claim is spent, the submission reports that nothing was
 claimed, and the web logs `run-credential-not-ready` with the reason.

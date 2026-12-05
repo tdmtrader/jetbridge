@@ -32,8 +32,10 @@ the Run only on it, and a worker told anything else destroys what it staged.
 Under `job` every producer of a Run runs as a step Job
 ([ADR-0018](0018-under-the-job-step-runtime-an-exact-execution-is-a-step-job.md)),
 and the runtime names that URL, and the file holding the step token, in an
-exact task's main container where it builds the step Job. A task param of
-either name is refused, so the command reads what the runtime set.
+exact task's main container where it builds the step Job. A Run's task
+with a param of either name, or of the CA file's, is refused on either step
+runtime: the command reads what the runtime set, and on `exec` a template
+cannot turn a pinned worker to the pull.
 
 A web has one transport, its step runtime's: exec under `exec`, the pull
 under `job`, where it holds no exec transport at all. The delivery still

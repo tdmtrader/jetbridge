@@ -261,6 +261,9 @@ func (c *Container) Run(ctx context.Context, spec runtime.ProcessSpec, io runtim
 			return nil, err
 		}
 	}
+	if err := c.reservedRunParam(); err != nil {
+		return nil, err
+	}
 	logger := lagerctx.FromContext(ctx).Session("container-run", lager.Data{
 		"handle": c.handle,
 	})
