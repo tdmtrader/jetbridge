@@ -141,7 +141,7 @@ func (c *Container) buildStepJob(spec runtime.ProcessSpec, hasEnvelope bool) (*b
 			"--envelope-url="+c.config.StepEnvelopeURL,
 			"--token-file="+filepath.Join(stepTokenMountPath, stepTokenFile))
 	}
-	resource := c.metadata.Type == db.ContainerTypeCheck || c.metadata.Type == db.ContainerTypeGet || c.metadata.Type == db.ContainerTypePut
+	resource := c.resourceStep()
 	if resource {
 		launcherArgs = append(launcherArgs, "--stdout-file="+filepath.Join(answerMountPath, answerFile))
 	}

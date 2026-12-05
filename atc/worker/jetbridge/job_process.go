@@ -169,13 +169,7 @@ func (p *jobProcess) Wait(ctx context.Context) (runtime.ProcessResult, error) {
 		return runtime.ProcessResult{}, err
 	}
 
-	// Main's log is the step's stdout for a task. For a resource command it
-	// is the command's stderr (the launcher sent stdout to the answer
-	// directory), so it goes to the step's stderr writer.
-	logWriter := p.processIO.Stdout
-	if p.answer {
-		logWriter = p.processIO.Stderr
-	}
+	logWriter := p.commandLogWriter()
 	logCtx, cancelLogs := context.WithCancel(ctx)
 	defer cancelLogs()
 	logDone := make(chan struct{})
@@ -211,11 +205,9 @@ func (p *jobProcess) Wait(ctx context.Context) (runtime.ProcessResult, error) {
 		completeContainerLog(ctx, p.clientset, p.config.Namespace, podName, mainContainerName, logWriter, p.processIO.Stderr, mainFollow)
 	}
 
-	if p.answer && p.processIO.Stdout != nil && state.result.ExitStatus == 0 {
-		if err := p.readAnswer(ctx, state.nodeName); err != nil {
-			spanErr = err
-			return runtime.ProcessResult{}, err
-		}
+	if err := p.exposeAnswer(ctx, state.nodeName, state.result.ExitStatus); err != nil {
+		spanErr = err
+		return runtime.ProcessResult{}, err
 	}
 
 	if p.storageBackend != nil && p.container != nil {
@@ -574,6 +566,27 @@ func completeContainerLog(ctx context.Context, clientset kubernetes.Interface, n
 	if _, err := io.Copy(w, stream); err != nil {
 		failed(err)
 	}
+}
+
+// commandLogWriter is where main's log goes. It is the step's stdout for a
+// task. For a resource command it is the command's stderr (the launcher sent
+// stdout to the answer directory), so it goes to the step's stderr writer.
+func (p *jobProcess) commandLogWriter() io.Writer {
+	if p.answer {
+		return p.processIO.Stderr
+	}
+	return p.processIO.Stdout
+}
+
+// exposeAnswer hands the step a resource command's answer once the command
+// has exited with exit, on the node it ran on. Only a successful command's
+// answer is read: that is the only one the resource protocol parses. A task
+// has none.
+func (p *jobProcess) exposeAnswer(ctx context.Context, nodeName string, exit int) error {
+	if !p.answer || p.processIO.Stdout == nil || exit != 0 {
+		return nil
+	}
+	return p.readAnswer(ctx, nodeName)
 }
 
 // readAnswer reads the resource command's stdout from the step's answer
