@@ -98,7 +98,17 @@ func ConfirmLostRunDead(ctx context.Context, err error) error {
 		return nil
 	}
 	alive := lost.ConfirmLostRunDead(ctx)
-	if alive == nil || errors.Is(alive, ErrEarlierRunMayBeAlive) {
+	if alive == nil {
+		return nil
+	}
+	// A wait that was cut short -- the step cancelled by a failed sibling of
+	// a fail-fast in_parallel -- showed nothing. Its error is given without
+	// the cancellation in its chain: what drops a cancelled step's error
+	// must not drop the word that the run may be alive.
+	if errors.Is(alive, context.Canceled) || errors.Is(alive, context.DeadlineExceeded) {
+		return fmt.Errorf("%w: %v", ErrEarlierRunMayBeAlive, alive)
+	}
+	if errors.Is(alive, ErrEarlierRunMayBeAlive) {
 		return alive
 	}
 	return fmt.Errorf("%w: %w", ErrEarlierRunMayBeAlive, alive)

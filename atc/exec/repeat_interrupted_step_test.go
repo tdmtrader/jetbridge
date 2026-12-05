@@ -782,3 +782,80 @@ type confirmableLoss struct {
 func (l *confirmableLoss) Unwrap() error { return l.error }
 
 func (l *confirmableLoss) ConfirmLostRunDead(ctx context.Context) error { return l.confirm(ctx) }
+
+// A fail-fast in_parallel cancels its other steps when one fails, and drops
+// what a cancelled step returns. A step cancelled with its pod lost has shown
+// nothing of that pod, and the build then ends by its sibling's interruption:
+// the word that a run may still be alive has to survive the cancellation, or
+// the build is rerun beside it.
+var _ = Describe("An interrupted step cancelled by a failed sibling of a fail-fast in_parallel", func() {
+	lost := func(node string, confirm func(context.Context) error) error {
+		return &confirmableLoss{
+			error: fmt.Errorf("run task: %w", runtime.NewInterruptionError(runtime.Interruption{
+				Reason: runtime.InterruptionPreempted, Pod: "task-" + node, Node: node, CommandStarted: true,
+			}, errors.New("pod interrupted"))),
+			confirm: confirm,
+		}
+	}
+	dead := func(context.Context) error { return nil }
+
+	run := func(first, second Step) error {
+		state := NewRunState(noopStepper, vars.StaticVariables{})
+		ok, err := InParallel([]Step{first, second}, 2, true).Run(context.Background(), state)
+		Expect(ok).To(BeFalse())
+		return err
+	}
+
+	wantNoRerun := func(err error) {
+		_, only := EndedByInterruption(err)
+		Expect(only).To(BeTrue())
+		Expect(InterruptedRunMayBeAlive(err)).To(BeTrue())
+	}
+
+	It("keeps the mark of a step cancelled while it waited to show its lost run dead", func() {
+		waiting := make(chan struct{})
+		first := new(scriptedStep)
+		first.RunStub = func(context.Context, RunState) (bool, error) {
+			<-waiting
+			return false, lost("spot-1", dead)
+		}
+		second := new(scriptedStep)
+		second.RunReturns(false, lost("spot-2", func(ctx context.Context) error {
+			close(waiting)
+			<-ctx.Done()
+			return fmt.Errorf("waiting for pod task-spot-2 to end: %w", ctx.Err())
+		}))
+
+		wantNoRerun(run(WithoutInterruptionRepeats(first), WithoutInterruptionRepeats(second)))
+	})
+
+	It("marks a step that lost its pod after it was cancelled, which is asked nothing", func() {
+		asked := false
+		first := new(scriptedStep)
+		first.RunReturns(false, lost("spot-1", dead))
+		second := new(scriptedStep)
+		second.RunStub = func(ctx context.Context, _ RunState) (bool, error) {
+			<-ctx.Done()
+			return false, lost("spot-2", func(context.Context) error { asked = true; return nil })
+		}
+
+		err := run(WithoutInterruptionRepeats(first), RepeatInterrupted(second, "task", nil))
+		wantNoRerun(err)
+		Expect(asked).To(BeFalse())
+	})
+
+	It("still drops the error of a cancelled step that lost nothing", func() {
+		first := new(scriptedStep)
+		first.RunReturns(false, lost("spot-1", dead))
+		second := new(scriptedStep)
+		second.RunStub = func(ctx context.Context, _ RunState) (bool, error) {
+			<-ctx.Done()
+			return false, ctx.Err()
+		}
+
+		err := run(WithoutInterruptionRepeats(first), WithoutInterruptionRepeats(second))
+		_, only := EndedByInterruption(err)
+		Expect(only).To(BeTrue())
+		Expect(InterruptedRunMayBeAlive(err)).To(BeFalse())
+	})
+})
