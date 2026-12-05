@@ -443,6 +443,7 @@ func (p *execProcess) Wait(ctx context.Context) (result runtime.ProcessResult, r
 	// whichever phase it lands.
 	const maxExecRetries = 2
 	var err error
+	var podLost *podLoss
 	// The transport is handed watched copies of the step's own streams, so
 	// that a retry can tell "the dial never connected" from "the command
 	// has started talking". Only the first is safe to run again.
@@ -454,8 +455,11 @@ func (p *execProcess) Wait(ctx context.Context) (result runtime.ProcessResult, r
 			"pod-name": p.podName,
 			"attempt":  fmt.Sprintf("%d", attempt),
 		})
+		// A watch on the pause pod beside the exec: a pod lost under the
+		// running command ends the exec (exec_pod_loss.go).
+		loss := p.watchPodLoss(execCtx)
 		err = p.executor.ExecInPod(
-			execCtx,
+			loss.ctx,
 			p.config.Namespace,
 			p.podName,
 			mainContainerName,
@@ -466,6 +470,7 @@ func (p *execProcess) Wait(ctx context.Context) (result runtime.ProcessResult, r
 			p.processSpec.TTY != nil,
 			ExecAttrs{Purpose: "step-command", Accepted: func() { p.execAccepted.Store(true) }},
 		)
+		podLost = loss.finish(ctx, err)
 		tracing.End(execSpan, err)
 		// A cancelled step reports its cancellation, whatever the torn-down
 		// transport made of it -- but an exit the command actually reached
@@ -480,7 +485,7 @@ func (p *execProcess) Wait(ctx context.Context) (result runtime.ProcessResult, r
 			break
 		}
 
-		if err == nil {
+		if podLost != nil || err == nil {
 			break
 		}
 		if p.control != nil {
@@ -537,6 +542,39 @@ func (p *execProcess) Wait(ctx context.Context) (result runtime.ProcessResult, r
 		case <-sidecarDone:
 		case <-time.After(sidecarFlushGrace):
 		}
+	}
+
+	// The pod was lost under the running command. Whatever the stream made of
+	// it -- an exit code, an error, or the nil a clean exit gives -- is not
+	// the command's answer. A controlled execution asks its ledger, as it
+	// does for every other destroyed pod below.
+	if podLost != nil {
+		if p.control != nil {
+			return p.reportExactOutcomeWithoutRerunning(commandCtx)
+		}
+		// What the transport made of it goes in the message, as it does when
+		// the Pod is asked after the fact (confirmPodSurvivedExec).
+		exitCode, transportFailed := 0, false
+		var exitErr *ExecExitError
+		if errors.As(err, &exitErr) {
+			exitCode = exitErr.ExitCode
+		} else if err != nil {
+			exitCode, transportFailed = execExitStatusUnknown, true
+		}
+		if podLost.pod != nil {
+			writePodDiagnostics(podLost.pod, p.processIO.Stderr)
+			writeNodeDiagnostics(ctx, p.clientset, podLost.pod, p.processIO.Stderr)
+		} else if p.processIO.Stderr != nil {
+			fmt.Fprintf(p.processIO.Stderr, "\n--- Pod Failure Context ---\nPod %s/%s: pod no longer exists (deleted while the step's command was running)\n",
+				p.config.Namespace, p.podName)
+		}
+		destroyed := p.destroyedDuringExec(podLost.pod, podLost.reason, podLost.evidence, exitCode)
+		logger.Error("pod-lost-during-exec", destroyed)
+		spanErr = destroyed
+		if transportFailed {
+			return runtime.ProcessResult{}, fmt.Errorf("exec in pod: %w", destroyed)
+		}
+		return runtime.ProcessResult{}, destroyed
 	}
 
 	if err != nil {
