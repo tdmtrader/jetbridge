@@ -395,3 +395,27 @@ func TestTheReaperGracefullyReleasesARetainedCapturedPod(t *testing.T) {
 		t.Errorf("an ordinary retained Pod was deleted: %v", err)
 	}
 }
+
+// A step Job's pod is not the reaper's to release. Its command is its main
+// container, so it has ended by itself by the time its exit status is on it,
+// and the seal sees that; deleted, a web resuming the step would find a Job
+// with no pod. A step pod goes only through its Job, with its build.
+func TestTheReaperDoesNotDeleteACapturedStepJobsPod(t *testing.T) {
+	controller := true
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+		Name: "captured-step-abcde", Namespace: "test-ns",
+		Annotations: map[string]string{exitStatusAnnotationKey: "0", captureStepAnnotation: "steps/x.capture"},
+		OwnerReferences: []metav1.OwnerReference{{
+			APIVersion: "batch/v1", Kind: "Job", Name: "captured-step", UID: "job-uid", Controller: &controller,
+		}},
+	}, Status: corev1.PodStatus{Phase: corev1.PodSucceeded}}
+	clientset := fake.NewSimpleClientset(pod)
+	deleted := countDeletes(clientset)
+
+	reaper := NewReaper(lagertest.NewTestLogger("reaper"), clientset, Config{Namespace: "test-ns", StepRuntime: StepRuntimeJob}, nil, nil)
+	reaper.releaseCapturedPods(t.Context(), reaper.logger, []metav1.ObjectMeta{pod.ObjectMeta})
+
+	if n := deleted.Load(); n != 0 {
+		t.Fatalf("the reaper issued %d deletes for a step Job's pod, want none", n)
+	}
+}
