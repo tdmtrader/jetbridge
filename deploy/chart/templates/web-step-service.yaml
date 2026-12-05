@@ -1,0 +1,23 @@
+{{- if eq .Values.kubernetes.stepRuntime "job" }}
+# The step channel: the web's own TLS listener for the routes a step Job's pod
+# calls (docs/adr/0019). A Service of its own and always ClusterIP, because
+# the web's main Service may be a LoadBalancer or a NodePort and this port is
+# for step pods inside the cluster only. It carries none of service.labels or
+# service.annotations, which exist to configure that load balancer.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "concourse.stepChannelServiceName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "concourse.labels" . | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "concourse.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: step
+      port: {{ include "concourse.stepChannelPort" . }}
+      targetPort: step
+      protocol: TCP
+{{- end }}

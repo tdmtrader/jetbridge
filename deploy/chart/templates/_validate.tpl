@@ -86,6 +86,20 @@ template first, so these rules run before anything else in the chart.
 {{- fail (printf "kubernetes.stepRuntime=job needs Kubernetes 1.29 or later (native sidecars); this cluster is %s" .Capabilities.KubeVersion.Version) -}}
 {{- end -}}
 {{- /*
+  Under the job step runtime the web has one more listener, the step channel,
+  on a port the chart does not let anyone choose. A listener the chart does
+  let them place must be placed elsewhere.
+*/ -}}
+{{- if eq .Values.kubernetes.stepRuntime "job" -}}
+{{- $stepPort := include "concourse.stepChannelPort" . | int -}}
+{{- if and .Values.web.tls.enabled (eq (int .Values.web.tls.bindPort) $stepPort) -}}
+{{- fail (printf "web.tls.bindPort is %d, the step channel's port under kubernetes.stepRuntime=job; give web.tls.bindPort another port" $stepPort) -}}
+{{- end -}}
+{{- if and .Values.metrics.enabled (eq (int .Values.metrics.port) $stepPort) -}}
+{{- fail (printf "metrics.port is %d, the step channel's port under kubernetes.stepRuntime=job; give metrics.port another port" $stepPort) -}}
+{{- end -}}
+{{- end -}}
+{{- /*
   The web refuses to start without --encryption-key and migrate-db runs under
   the same key, so one source must name it: secrets.encryptionKeySecret, or,
   for a deployment that predates it, a CONCOURSE_ENCRYPTION_KEY entry in
