@@ -33,7 +33,10 @@ const runPipelineCancelTimeout = 10 * time.Second
 // Without wait the step's whole job is to make the admission happen and to
 // say, in the build's event stream, which run it got. With wait it then polls
 // the child run's status until it is terminal, and succeeds only if the child
-// succeeded. Between polls it holds nothing: no container, no worker
+// succeeded. A child that was interrupted (atc.RunInterruption) is not the
+// call's last word: another run is admitted in its place, at most
+// atc.InterruptedRunReadmissions times, and the step ends with the last one
+// (ADR-0017). Between polls it holds nothing: no container, no worker
 // placement, no database connection -- each observation is one short call on
 // the port. If the build's context ends while it waits (abort, `timeout:`,
 // fail_fast) it asks for the child to be cancelled on its way out.
@@ -134,92 +137,126 @@ func (step *RunPipelineStep) run(ctx context.Context, state RunState, delegate R
 		},
 	}
 
-	admitted, err := step.admitter.AdmitChildRun(ctx, ChildRunRequest{
-		BuildID: step.metadata.BuildID,
-		PlanID:  step.planID,
+	// A waited call whose child run was interrupted -- it errored because
+	// step pods were lost with their nodes, and for no other reason -- admits
+	// another run in its place, and waits for that one: readmission counts
+	// them. Each is the same call, asked again under the next readmission,
+	// and only once the run before it has been observed terminal, so one
+	// child of the call runs at a time. A web that restarted runs the step
+	// from the top and re-attaches to each run in turn, by the same count.
+	for readmission := 0; ; readmission++ {
+		admitted, err := step.admitter.AdmitChildRun(ctx, ChildRunRequest{
+			BuildID: step.metadata.BuildID,
+			PlanID:  step.planID,
 
-		Template: runs.TemplateRef{
-			Team:     step.metadata.TeamName,
-			Pipeline: atc.PipelineRef{Name: resolvedPlan.Name},
-		},
-		Params:    resolvedPlan.Params,
-		Inputs:    inputs,
-		Principal: principal,
+			Template: runs.TemplateRef{
+				Team:     step.metadata.TeamName,
+				Pipeline: atc.PipelineRef{Name: resolvedPlan.Name},
+			},
+			Params:    resolvedPlan.Params,
+			Inputs:    inputs,
+			Principal: principal,
 
-		InputDigest: digest,
-	})
-	if err != nil {
-		// A refusal is a fact about this pipeline's config or about the
-		// template's state: the team is not the caller's, the template does
-		// not exist or is not a template, it is paused or archived, the params
-		// do not satisfy its declared schema, or a re-attach presented inputs
-		// that have moved since the call was recorded. Retrying changes none
-		// of it and the pipeline's author is the one who can, so the message
-		// goes to stderr where they read it and the step fails.
-		//
-		// runs.IsRefusal owns that set, rather than a list here: the step
-		// cannot name composition's refusal at all, and a second copy of the
-		// vocabulary would go stale on the first one the port adds.
-		if runs.IsRefusal(err) {
-			fmt.Fprintf(stderr, "%s\n", err)
-			delegate.Finished(logger, false)
+			InputDigest: digest,
 
-			return false, nil
+			Readmission: readmission,
+		})
+		if err != nil {
+			// A refusal is a fact about this pipeline's config or about the
+			// template's state: the team is not the caller's, the template does
+			// not exist or is not a template, it is paused or archived, the params
+			// do not satisfy its declared schema, or a re-attach presented inputs
+			// that have moved since the call was recorded. Retrying changes none
+			// of it and the pipeline's author is the one who can, so the message
+			// goes to stderr where they read it and the step fails.
+			//
+			// runs.IsRefusal owns that set, rather than a list here: the step
+			// cannot name composition's refusal at all, and a second copy of the
+			// vocabulary would go stale on the first one the port adds.
+			if runs.IsRefusal(err) {
+				fmt.Fprintf(stderr, "%s\n", err)
+				delegate.Finished(logger, false)
+
+				return false, nil
+			}
+
+			// Everything else is a fault, and the step errors rather than fails.
+			// That is what puts it in front of exec.LogError, and what lets an
+			// aborted build read as aborted: the engine's finish path tests
+			// errors.Is(err, context.Canceled), which a swallowed error defeats. It is deliberately not written to stderr -- the engine
+			// reports an errored step itself, and a build log is anonymously
+			// readable on a public pipeline, which is no place for a driver's
+			// message.
+			return false, err
 		}
 
-		// Everything else is a fault, and the step errors rather than fails.
-		// That is what puts it in front of exec.LogError, and what lets an
-		// aborted build read as aborted: the engine's finish path tests
-		// errors.Is(err, context.Canceled), which a swallowed error defeats. It is deliberately not written to stderr -- the engine
-		// reports an errored step itself, and a build log is anonymously
-		// readable on a public pipeline, which is no place for a driver's
-		// message.
-		return false, err
-	}
-
-	verb := "admitted"
-	if admitted.Replayed {
-		// A rerun of this build, or a second web node tracking it, arrives
-		// here. Saying so is the difference between a log that looks like two
-		// runs were started and one that shows the same run twice.
-		verb = "re-attached to"
-	}
-
-	fmt.Fprintf(stdout, "%s run #%d of %s/%s\n",
-		verb, admitted.Number, step.metadata.TeamName, resolvedPlan.Name)
-
-	url := runPipelineRunURL(step.metadata, resolvedPlan.Name, admitted.Number)
-	if url != "" {
-		fmt.Fprintf(stdout, "%s\n", url)
-	}
-
-	if !step.plan.Wait {
-		delegate.Finished(logger, true)
-
-		return true, nil
-	}
-
-	// Stored before waiting, and on a re-attach as much as on an admission:
-	// a replayed build starts with empty state, and a later call bound to
-	// this one reads the run id from here.
-	state.StoreResult(step.planID, admitted.RunID)
-
-	status, err := step.waitForChildRun(ctx, admitted, principal, stdout, stderr)
-	if err != nil {
-		if runs.IsRefusal(err) {
-			fmt.Fprintf(stderr, "%s\n", err)
-			delegate.Finished(logger, false)
-
-			return false, nil
+		verb := "admitted"
+		if admitted.Replayed {
+			// A rerun of this build, or a second web node tracking it, arrives
+			// here. Saying so is the difference between a log that looks like two
+			// runs were started and one that shows the same run twice.
+			verb = "re-attached to"
 		}
 
-		return false, err
-	}
+		fmt.Fprintf(stdout, "%s run #%d of %s/%s\n",
+			verb, admitted.Number, step.metadata.TeamName, resolvedPlan.Name)
 
-	if status != atc.RunStatusSucceeded {
-		// The child ran and did not succeed. That is this step failing, not
-		// erroring: the run's own log says why, and the URL leads to it.
-		fmt.Fprintf(stderr, "run #%d %s\n", admitted.Number, status)
+		url := runPipelineRunURL(step.metadata, resolvedPlan.Name, admitted.Number)
+		if url != "" {
+			fmt.Fprintf(stdout, "%s\n", url)
+		}
+
+		if !step.plan.Wait {
+			delegate.Finished(logger, true)
+
+			return true, nil
+		}
+
+		// Stored before waiting, and on a re-attach as much as on an admission:
+		// a replayed build starts with empty state, and a later call bound to
+		// this one reads the run id from here. A run admitted in place of an
+		// interrupted one takes the interrupted one's place here too.
+		state.StoreResult(step.planID, admitted.RunID)
+
+		child, err := step.waitForChildRun(ctx, admitted, principal, stdout, stderr)
+		if err != nil {
+			if runs.IsRefusal(err) {
+				fmt.Fprintf(stderr, "%s\n", err)
+				delegate.Finished(logger, false)
+
+				return false, nil
+			}
+
+			return false, err
+		}
+
+		if child.Status == atc.RunStatusSucceeded {
+			fmt.Fprintf(stdout, "run #%d succeeded\n", admitted.Number)
+			delegate.Finished(logger, true)
+
+			return true, nil
+		}
+
+		if lost := child.Interruption; lost != nil && child.Status == atc.RunStatusErrored {
+			why := step.notReadmitted(*lost, readmission)
+			if why == "" {
+				fmt.Fprintf(stdout, "run #%d was lost with %s; admitting another run in its place (%d of %d)\n",
+					admitted.Number, runLostWith(*lost), readmission+1, atc.InterruptedRunReadmissions)
+				logger.Info("readmitting-interrupted-child-run", lager.Data{
+					"run": admitted.RunID, "interruption": lost, "readmission": readmission + 1,
+				})
+				continue
+			}
+
+			// Nothing is admitted in its place, and the step is what it is
+			// for any child that did not succeed: failed.
+			fmt.Fprintf(stderr, "run #%d %s: it was lost with %s; no run is admitted in its place: %s\n",
+				admitted.Number, child.Status, runLostWith(*lost), why)
+		} else {
+			// The child ran and did not succeed. That is this step failing, not
+			// erroring: the run's own log says why, and the URL leads to it.
+			fmt.Fprintf(stderr, "run #%d %s\n", admitted.Number, child.Status)
+		}
 		if url != "" {
 			fmt.Fprintf(stderr, "%s\n", url)
 		}
@@ -227,15 +264,45 @@ func (step *RunPipelineStep) run(ctx context.Context, state RunState, delegate R
 
 		return false, nil
 	}
-
-	fmt.Fprintf(stdout, "run #%d succeeded\n", admitted.Number)
-	delegate.Finished(logger, true)
-
-	return true, nil
 }
 
-// waitForChildRun polls the child run until it is terminal and returns its
-// status. Each observation is one call on the port, and nothing is held
+// notReadmitted says why no run is admitted in place of an interrupted child
+// run, the call's readmission-th in place of one; it is empty when one is.
+//
+// None is admitted beside a lost run that may still be running its command,
+// or when the child's template turned repeats off: the run says either
+// itself. None is admitted by a step of a job that says
+// `repeat_on_node_loss: false`, and none once
+// atc.InterruptedRunReadmissions have been.
+func (step *RunPipelineStep) notReadmitted(lost atc.RunInterruption, readmission int) string {
+	switch {
+	case lost.NotRepeated != "":
+		return lost.NotRepeated
+	case step.plan.NoRepeatOnNodeLoss:
+		return "this build's job says repeat_on_node_loss: false"
+	case readmission >= atc.InterruptedRunReadmissions:
+		return fmt.Sprintf("%d runs were already admitted in place of interrupted ones", readmission)
+	}
+	return ""
+}
+
+// runLostWith says what a run was lost with: "node spot-1 (preempted)".
+func runLostWith(lost atc.RunInterruption) string {
+	what := "its pod"
+	switch {
+	case lost.Node != "":
+		what = "node " + lost.Node
+	case lost.Pod != "":
+		what = "its pod " + lost.Pod
+	}
+	if lost.Reason == "" {
+		return what
+	}
+	return what + " (" + lost.Reason + ")"
+}
+
+// waitForChildRun polls the child run until it is terminal and returns it as
+// last observed. Each observation is one call on the port, and nothing is held
 // between them.
 //
 // When the build's context ends first, it asks for the child to be cancelled
@@ -246,7 +313,7 @@ func (step *RunPipelineStep) waitForChildRun(
 	child ChildRun,
 	principal runs.Principal,
 	stdout, stderr io.Writer,
-) (atc.RunStatus, error) {
+) (ChildRunStatus, error) {
 	ticker := time.NewTicker(RunPipelineObserveInterval)
 	defer ticker.Stop()
 
@@ -257,19 +324,19 @@ func (step *RunPipelineStep) waitForChildRun(
 		})
 		if err != nil {
 			if ctx.Err() != nil {
-				return "", step.cancelChildRun(ctx, child, principal, stdout, stderr)
+				return ChildRunStatus{}, step.cancelChildRun(ctx, child, principal, stdout, stderr)
 			}
 
-			return "", err
+			return ChildRunStatus{}, err
 		}
 
 		if status.Terminal() {
-			return status.Status, nil
+			return status, nil
 		}
 
 		select {
 		case <-ctx.Done():
-			return "", step.cancelChildRun(ctx, child, principal, stdout, stderr)
+			return ChildRunStatus{}, step.cancelChildRun(ctx, child, principal, stdout, stderr)
 		case <-ticker.C:
 		}
 	}

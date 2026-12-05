@@ -54,6 +54,84 @@ var _ = Describe("admitting a child run", func() {
 		})
 	})
 
+	// A run admitted in place of an interrupted one is the same call's next
+	// iteration: a Run of its own, under a key of its own, and idempotent
+	// under (build_id, plan_id, readmission).
+	Describe("a readmission", func() {
+		It("admits a Run of its own as the call's next iteration, and re-attaches when asked again", func() {
+			first, err := service.Admit(ctx, req)
+			Expect(err).NotTo(HaveOccurred())
+
+			again := req
+			again.Readmission = 1
+			second, err := service.Admit(ctx, again)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(second.Replayed).To(BeFalse())
+			Expect(second.RunID).NotTo(Equal(first.RunID))
+
+			replayed, err := service.Admit(ctx, again)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(replayed.Replayed).To(BeTrue())
+			Expect(replayed.RunID).To(Equal(second.RunID))
+
+			Expect(countOf("SELECT count(*) FROM pipeline_runs")).To(Equal(2))
+			Expect(countOf("SELECT count(*) FROM composition_calls")).To(Equal(1))
+			Expect(countOf("SELECT count(*) FROM composition_iterations")).To(Equal(2))
+			Expect(iterationRunID(buildID, "1/2")).To(Equal(first.RunID))
+			Expect(countOf(`SELECT i.run_id FROM composition_iterations i JOIN composition_calls c ON c.id = i.call_id
+				WHERE c.build_id = $1 AND c.plan_id = '1/2' AND i.ordinal = 2`, buildID)).To(Equal(second.RunID))
+
+			By("the first run is still what the call's first iteration re-attaches to")
+			back, err := service.Admit(ctx, req)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(back.Replayed).To(BeTrue())
+			Expect(back.RunID).To(Equal(first.RunID))
+		})
+
+		It("is refused for a call that never admitted the run before it, and admits nothing", func() {
+			again := req
+			again.Readmission = 1
+			_, err := service.Admit(ctx, again)
+			Expect(err).To(MatchError(ContainSubstring("readmission 1 of a call that has no run 1")))
+
+			_, err = service.Admit(ctx, req)
+			Expect(err).NotTo(HaveOccurred())
+			skipped := req
+			skipped.Readmission = 2
+			_, err = service.Admit(ctx, skipped)
+			Expect(err).To(MatchError(ContainSubstring("readmission 2 of a call that has no run 2")))
+			Expect(countOf("SELECT count(*) FROM pipeline_runs")).To(Equal(1))
+		})
+
+		It("is refused when its digest is not the call's", func() {
+			_, err := service.Admit(ctx, req)
+			Expect(err).NotTo(HaveOccurred())
+
+			moved := req
+			moved.Readmission = 1
+			moved.InputDigest = "sha256:bbb"
+			_, err = service.Admit(ctx, moved)
+			var conflict composition.DigestConflictError
+			Expect(errorsAs(err, &conflict)).To(BeTrue())
+			Expect(countOf("SELECT count(*) FROM pipeline_runs")).To(Equal(1))
+		})
+
+		It("has a valid invocation key of its own", func() {
+			long := atc.PlanID(strings.Repeat("a", 200))
+			seen := map[string]bool{composition.ContractKey(buildID, "1/2"): true, composition.ContractKey(buildID, long): true}
+			for _, plan := range []atc.PlanID{"5a", "1/2", long} {
+				for readmission := 1; readmission <= 2; readmission++ {
+					key := composition.ReadmissionKey(buildID, plan, readmission)
+					Expect(atc.ValidRunInvocationToken(key)).To(BeTrue(), key)
+					Expect(seen).NotTo(HaveKey(key))
+					seen[key] = true
+				}
+			}
+			Expect(composition.ReadmissionKey(7, "5a", 0)).To(Equal(composition.ContractKey(7, "5a")))
+			Expect(composition.ReadmissionKey(7, "5a", 1)).To(Equal("build.7.plan.5a.again.1"))
+		})
+	})
+
 	// A3.
 	Describe("a moved sealed-input digest", func() {
 		It("is a typed conflict naming both digests, and admits nothing", func() {

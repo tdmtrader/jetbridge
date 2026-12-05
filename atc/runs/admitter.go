@@ -3,6 +3,7 @@ package runs
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"io"
 	"strconv"
@@ -197,7 +198,7 @@ func (a *admitter) LookupRun(ctx context.Context, tx Tx, runID int) (Run, error)
 // authorized against and the status reported are one snapshot.
 const observedRunQuery = `
 	SELECT r.id, r.number, r.template_pipeline_id, r.created_by, payload.id,
-	       r.status, r.cancel_requested_at IS NOT NULL, owner.name
+	       r.status, r.cancel_requested_at IS NOT NULL, owner.name, r.interruption
 	FROM pipeline_runs r
 	JOIN pipelines tp ON tp.id = r.template_pipeline_id
 	JOIN teams owner ON owner.id = tp.team_id
@@ -285,11 +286,12 @@ func (a *admitter) authorizedRun(ctx context.Context, tx db.Tx, runID int, princ
 		payloadID sql.NullInt64
 		state     string
 		teamName  string
+		lost      sql.NullString
 	)
 
 	err := tx.QueryRowContext(ctx, observedRunQuery, runID).Scan(
 		&status.Run.ID, &status.Run.Number, &status.Run.TemplateID, &status.Run.CreatedBy, &payloadID,
-		&state, &status.CancellationRequested, &teamName)
+		&state, &status.CancellationRequested, &teamName, &lost)
 	if errors.Is(err, sql.ErrNoRows) {
 		// No team to authorize against. The empty name authorizes nobody but
 		// an admin, through the accessor's own short-circuit.
@@ -313,6 +315,12 @@ func (a *admitter) authorizedRun(ctx context.Context, tx db.Tx, runID int, princ
 
 	status.Run.PayloadID = int(payloadID.Int64)
 	status.Status = atc.RunStatus(state)
+	if lost.Valid {
+		status.Interruption = new(atc.RunInterruption)
+		if err := json.Unmarshal([]byte(lost.String), status.Interruption); err != nil {
+			return RunStatus{}, err
+		}
+	}
 
 	return status, nil
 }
