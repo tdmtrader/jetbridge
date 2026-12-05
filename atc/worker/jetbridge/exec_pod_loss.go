@@ -43,6 +43,10 @@ type podLossWatch struct {
 	done    chan struct{}
 	found   chan struct{}
 	started func() bool
+	// settles is whether an exec that ended like a killed command waits for
+	// the pod to say why. An exact execution does not: its outcome is the
+	// ledger's, never an interruption.
+	settles bool
 
 	mu   sync.Mutex
 	lost *podLoss
@@ -69,6 +73,7 @@ func (p *execProcess) watchPodLoss(ctx context.Context) *podLossWatch {
 		// Before the kubelet accepted the exec nothing of the command ran,
 		// and a pod that died then is replaced once (recreatePausePod).
 		started: func() bool { return p.execAccepted.Load() || p.execTransportLive.Load() },
+		settles: p.control == nil,
 	}
 	go func() {
 		defer close(w.done)
@@ -130,25 +135,29 @@ func (p *execProcess) awaitPodLoss(ctx context.Context) *podLoss {
 }
 
 // podLostUnderCommand reads a pause pod seen while its step's command runs.
-// The pause container outlives every exec, so a pod that is being deleted,
-// shows a disruption, or has reached a terminal phase has taken, or is about
-// to take, the command with it.
+// The pause container outlives every exec, so a pod that is being deleted or
+// has reached a terminal phase has taken, or is about to take, the command
+// with it.
 func podLostUnderCommand(pod *corev1.Pod) *podLoss {
 	if pod.DeletionTimestamp != nil {
 		reason, _ := interruptionReasonForPod(pod, true)
 		return &podLoss{reason: reason, pod: pod,
 			evidence: fmt.Sprintf("pod %s is being deleted", pod.Name)}
 	}
-	if reason, ok := interruptionReasonForKilledCommand(pod); ok {
-		return &podLoss{reason: reason, pod: pod,
-			evidence: fmt.Sprintf("pod %s is %s", pod.Name, pod.Status.Phase)}
-	}
 	if pod.Status.Phase == corev1.PodFailed || pod.Status.Phase == corev1.PodSucceeded {
-		// Ended with nothing to say why: what a plain `kubectl delete pod`
-		// leaves once the kubelet has stopped the containers.
-		return &podLoss{reason: runtime.InterruptionPodDeleted, pod: pod,
+		reason, ok := interruptionReasonForKilledCommand(pod)
+		if !ok {
+			// Ended with nothing to say why: what a plain `kubectl delete
+			// pod` leaves once the kubelet has stopped the containers.
+			reason = runtime.InterruptionPodDeleted
+		}
+		return &podLoss{reason: reason, pod: pod,
 			evidence: fmt.Sprintf("pod %s ended (%s) while the step's command was running", pod.Name, pod.Status.Phase)}
 	}
+	// A pod that is still running and not being deleted has lost nothing
+	// yet, whatever it is marked: Kubernetes can set a disruption condition
+	// and abandon the disruption. The mark is read once the command has
+	// ended like a killed one (confirmPodSurvivedExec).
 	return nil
 }
 
@@ -156,7 +165,7 @@ func podLostUnderCommand(pod *corev1.Pod) *podLoss {
 // took the pod under a started command, or nil. An exec that ended like a
 // killed command gives the pod execLossSettle to say so first.
 func (w *podLossWatch) finish(ctx context.Context, execErr error) *podLoss {
-	if w.started() && endedLikeAKilledCommand(execErr) {
+	if w.settles && w.started() && endedLikeAKilledCommand(execErr) {
 		select {
 		case <-w.found:
 		case <-ctx.Done():
