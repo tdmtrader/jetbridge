@@ -6,6 +6,9 @@ package jetbridge_test
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -21,6 +24,7 @@ import (
 	"github.com/concourse/concourse/atc/db"
 	"github.com/concourse/concourse/atc/runtime"
 	"github.com/concourse/concourse/atc/worker/jetbridge"
+	"github.com/concourse/concourse/atc/worker/jetbridge/stepchannel"
 	"github.com/concourse/concourse/hangar/executioncontrol"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -33,16 +37,21 @@ import (
 // copied from the deployed jetbridge image, and nothing is exec'd.
 
 // liveStepChannel is a web's step channel as this process serves one to the
-// step pods it creates: where they fetch their step envelope. The zero value
-// is a web that serves none, for steps whose command needs no envelope.
+// step pods it creates: where they fetch their step envelope, over TLS, and
+// the trust anchor they are stamped with to verify it. The zero value is a
+// web that serves none, for steps whose command needs no envelope.
 type liveStepChannel struct {
 	envelopeURL string
+	anchor      string
 }
 
 // serveLiveStepChannel serves envelopes to step pods from this process, at
-// ip, for as long as the test runs.
+// ip, for as long as the test runs. It serves them as a web does: under the
+// step channel authority of a session signing key, here one of this test's
+// own, for the host step pods are sent to, here this pod's address.
 func serveLiveStepChannel(t *testing.T, clientset kubernetes.Interface, namespace, ip string, envelopes *jetbridge.StepEnvelopes) liveStepChannel {
 	t.Helper()
+	authority := liveStepChannelAuthority(t, ip)
 	listener, err := net.Listen("tcp", net.JoinHostPort(ip, "0"))
 	if err != nil {
 		t.Fatalf("listening for envelope requests: %v", err)
@@ -50,14 +59,34 @@ func serveLiveStepChannel(t *testing.T, clientset kubernetes.Interface, namespac
 	server := &http.Server{Handler: &jetbridge.StepEnvelopeHandler{
 		Logger: lagertest.NewTestLogger("envelope"), Clientset: clientset, Namespace: namespace, Envelopes: envelopes,
 	}}
-	go func() { _ = server.Serve(listener) }()
+	go func() { _ = server.Serve(tls.NewListener(listener, authority.ServerTLSConfig())) }()
 	t.Cleanup(func() { _ = server.Close() })
-	return liveStepChannel{envelopeURL: "http://" + listener.Addr().String() + jetbridge.StepEnvelopePath}
+	return liveStepChannel{
+		envelopeURL: "https://" + listener.Addr().String() + jetbridge.StepEnvelopePath,
+		anchor:      string(authority.AnchorPEM()),
+	}
 }
 
-// configure sends the step Jobs a runtime builds to this step channel.
+// liveStepChannelAuthority is the step channel authority of a session
+// signing key made for this call, for host.
+func liveStepChannelAuthority(t *testing.T, host string) *stepchannel.Authority {
+	t.Helper()
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generating a session signing key: %v", err)
+	}
+	authority, err := stepchannel.NewAuthority(key, host)
+	if err != nil {
+		t.Fatalf("deriving the step channel authority for %s: %v", host, err)
+	}
+	return authority
+}
+
+// configure sends the step Jobs a runtime builds to this step channel, with
+// its trust anchor.
 func (c liveStepChannel) configure(cfg *jetbridge.Config) {
 	cfg.StepEnvelopeURL = c.envelopeURL
+	cfg.StepChannelCA = c.anchor
 }
 
 // jobRuntimeWorker is a live worker on the job step runtime. The launcher
@@ -235,6 +264,66 @@ func TestLiveJobRuntimeResourceCommand(t *testing.T) {
 	}
 	if want := `[{"request":` + second + `}]`; stdout.String() != want {
 		t.Errorf("second answer = %q, want %q: the old Job's pod was followed", stdout.String(), want)
+	}
+}
+
+// A step pod verifies the web against the trust anchor it was created with,
+// and nothing else: sent to a web that serves under another session signing
+// key's authority, its launcher gives up at once and says why, instead of
+// retrying for the ten minutes it would wait out a web that is not there
+// yet. The command never runs and the envelope is never handed over.
+func TestLiveJobRuntimeStepRefusesAWebUnderAnotherAnchor(t *testing.T) {
+	ip := ownPodIP(t)
+	envelopes := jetbridge.NewStepEnvelopes()
+	clientset, _ := kubeClient(t)
+	stepChannel := serveLiveStepChannel(t, clientset, liveTestNamespace(), ip, envelopes)
+	// The anchor of another key for the same host: what a step pod holds
+	// when the session signing key was rotated under it.
+	stepChannel.anchor = string(liveStepChannelAuthority(t, ip).AnchorPEM())
+
+	handle := "live-job-anchor-" + time.Now().Format("150405")
+	worker, clientset, cfg := jobRuntimeWorker(t, envelopes, stepChannel)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	metadata := db.ContainerMetadata{Type: db.ContainerTypeCheck, StepName: "job-anchor"}
+	container, _, err := worker.FindOrCreateContainer(ctx, db.NewFixedHandleContainerOwner(handle), metadata,
+		runtime.ContainerSpec{TeamID: 1, Type: db.ContainerTypeCheck, ImageSpec: runtime.ImageSpec{ImageURL: "docker:///busybox"}}, nil)
+	if err != nil {
+		t.Fatalf("FindOrCreateContainer: %v", err)
+	}
+	jobName := jetbridge.GeneratePodName(metadata, handle)
+	t.Cleanup(func() { cleanupStepJob(t, clientset, cfg.Namespace, jobName) })
+
+	began := time.Now()
+	stdout, stderr := &bytes.Buffer{}, &bytes.Buffer{}
+	process, err := container.Run(ctx, runtime.ProcessSpec{
+		Path: "/bin/sh", Args: []string{"-c", `echo the-command-ran; cat`},
+	}, runtime.ProcessIO{Stdin: strings.NewReader(`{"secret":"in-request"}`), Stdout: stdout, Stderr: stderr})
+	var result runtime.ProcessResult
+	if err == nil {
+		result, err = process.Wait(ctx)
+	}
+	took := time.Since(began)
+	if err == nil && result.ExitStatus == 0 {
+		t.Fatalf("the step succeeded against a web its anchor does not vouch for (stdout: %s)", stdout.String())
+	}
+	// Scheduling and the image pulls are in this time; the launcher's wait
+	// for a web that never answers, ten minutes, is not.
+	if took > 3*time.Minute {
+		t.Errorf("the step took %s to fail: the launcher waited out a certificate it could never accept", took)
+	}
+	said := stderr.String() + fmt.Sprint(err)
+	var kept []byte
+	pods, logErr := clientset.CoreV1().Pods(cfg.Namespace).List(ctx, metav1.ListOptions{LabelSelector: "batch.kubernetes.io/job-name=" + jobName})
+	if logErr == nil && len(pods.Items) == 1 {
+		kept, logErr = clientset.CoreV1().Pods(cfg.Namespace).
+			GetLogs(pods.Items[0].Name, &corev1.PodLogOptions{Container: "main"}).DoRaw(ctx)
+	}
+	if !strings.Contains(said+string(kept), "was not accepted by this pod's step channel trust anchor") {
+		t.Errorf("the failure does not name the trust anchor: step said %q, the kubelet's log of main: %q (%v)", said, kept, logErr)
+	}
+	if strings.Contains(stdout.String()+stderr.String()+string(kept), "the-command-ran") {
+		t.Error("the command ran")
 	}
 }
 

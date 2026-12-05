@@ -35,6 +35,15 @@
       "coveredBy": ["TestLiveJobRuntimeTask", "TestLiveJobRuntimeResourceCommand", "TestLiveJobRuntimeExactTask", "TestLiveJobRuntimeExactTaskStop", "TestLiveJobRuntimeExactTaskUndeliveredStart", "TestLiveJobRuntimeExactTaskReattach", "TestLiveJobRuntimeExactGet", "TestLiveJobRuntimeExactGetStop", "TestLiveHangarRunConsumesAManagedInputAndDownloadsItsResult", "TestLiveHangarReviewRunPublishesAVerifiedReport", "TestLiveHangarImplementRunPublishesAVerifiedChangeAndValidation"],
       "note": "The deployed web runs every step as a step Job, a Run's exact executions included (ADR-0018). The TestLiveJobRuntime tests drive the job step runtime through a worker of their own, whatever the deployment runs; the TestLiveHangar Run tests go through the deployed web and fail unless every step pod of their Run is what this runtime makes (a Job's pod under job, a pause pod under exec), so it is this value that makes them the tier's end-to-end proof of a Run on step Jobs. No live test switches the step runtime with a step in flight: the runtime-switch rule is covered by unit tests only (runtime_switch_test.go)."
     },
+    "web.stepChannel": {
+      "expect": "http",
+      "coveredBy": [
+        "TestLiveDeployedWebServesTheStepChannel",
+        "TestLiveJobRuntimeResourceCommand",
+        "TestLiveJobRuntimeStepRefusesAWebUnderAnotherAnchor"
+      ],
+      "note": "The scheme of the step envelope URL the deployed web sends its own step pods to. The chart still renders a plain-HTTP URL, so the deployed web's own steps verify nothing; its step channel listener (ADR-0019) is up all the same, and TestLiveDeployedWebServesTheStepChannel reads what it presents and serves, without a trust anchor to verify the chain against. The TestLiveJobRuntime tests reach a step channel of their own over https, under the authority of a key of their own, and are what proves a step pod accepts the web under its stamped anchor and refuses it under another. This value becomes https when the chart sends step pods to the step channel."
+    },
     "web.hangarOutput": {
       "expect": "on",
       "coveredBy": ["TestLiveHangarRunConsumesAManagedInputAndDownloadsItsResult", "TestLiveHangarReviewRunPublishesAVerifiedReport", "TestLiveHangarImplementRunPublishesAVerifiedChangeAndValidation"],
