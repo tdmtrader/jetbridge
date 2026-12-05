@@ -75,13 +75,15 @@ seconds.
 > https serves these routes on a TLS listener of its own and
 > gives every step pod the trust anchor to verify it against, which closes
 > the reading, the replay and the substitution described below. The chart
-> does not send step pods there yet. Until it does, a chart deployment's
-> step envelope URL is still plain HTTP and the section below is still its
-> state.
+> renders such a URL, so the section below no longer describes a chart
+> deployment. It still describes a web started with a plain-HTTP step
+> envelope URL, which is accepted for now and which the chart no longer
+> renders.
 
 **The credential and the step token cross the pod network over plain
-HTTP.** The route is derived from the step envelope URL, which the chart sets
-to the web's in-cluster Service over plain HTTP. Exec carried the credential
+HTTP.** The route is derived from the step envelope URL, which the chart set
+to the web's in-cluster Service over plain HTTP when this was written. Exec
+carried the credential
 over TLS, verified at each hop, to the API server and from there to the
 kubelet. Against anything on the path between a step pod and the web inside
 the cluster, plain HTTP gives up both things that gave:

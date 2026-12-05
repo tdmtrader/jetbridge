@@ -108,15 +108,16 @@ running image lags it by one pipeline run:
 1. *Done.* The web serves the listener under `job`, whatever the scheme of
    its step envelope URL, and logs `step-channel-listening` with the address,
    the host and the anchor's SHA-256. With an https URL it stamps the anchor
-   and the pods verify. With an http URL nothing changes: no anchor is
-   stamped, and the three routes are still served on the web's plain port as
-   well. The chart renders the listener's Service (`<fullname>-web-step`,
-   always ClusterIP), its container port, and 8444 beside 8080 in the
-   NetworkPolicy rules that let step pods to the web.
-2. *Not yet.* The chart sends step pods to
-   `https://<fullname>-web-step.<namespace>.svc:8444`. Until it does, a chart
-   deployment's step pods still use plain HTTP and ADR-0017's account of
-   what that gives up stands for them.
+   and the pods verify. With an http URL no anchor is stamped, and the three
+   routes are still served on the web's plain port as well. The chart
+   renders the listener's Service (`<fullname>-web-step`, always ClusterIP),
+   its container port, and 8444 beside 8080 in the NetworkPolicy rules that
+   let step pods to the web.
+2. *Done.* The chart sends step pods to
+   `https://<fullname>-web-step.<namespace>.svc:8444`, so every step Job a
+   chart deployment's web builds carries the anchor and its pod verifies the
+   web. The plain port still serves the routes, for step pods created before
+   and for a web started by hand with an http URL, which is still accepted.
 3. *Not yet.* A web on `job` refuses a plain-HTTP step envelope URL at
    startup, the routes leave the plain port, and step pods are no longer let
    through to 8080.
@@ -140,6 +141,21 @@ and Runs, rotate the Secret, restart the web.
 **Changing the step envelope URL's host is the same kind of change.** The
 anchor vouches for one host. Pods created before the host changed hold an
 anchor, and a URL, for the old one.
+
+**Web pods of two hosts are kept apart while the web rolls.** A web's
+certificate names the host of the URL that web was started with, so during
+a rolling update from one host to another (the first switch to the step
+channel's Service, a renamed release) pods presenting either are running.
+The chart labels each web pod with a hash of its step channel host and the
+step channel Service selects on that label, so a step pod sent to a host is
+handed only to a web pod whose certificate names it. A step created before
+such a pod is Ready waits for one: no endpoints is a connection failure,
+which the launcher and the producer's worker both ask again after. This
+holds between two charts that both render the label. Going back to the
+chart from before it, whose step channel Service selects every web pod, is
+not kept apart: a step created under the newer chart can reach a reverted
+pod and is refused by name, so that rollback is taken after a drain or with
+the web replaced all at once.
 
 **Ed25519 under a FIPS policy is unverified.** Whether a FIPS-restricted Go
 runtime accepts Ed25519 certificate signatures in the configuration a

@@ -313,6 +313,10 @@ kubernetes:
   # sees every command. The Role grants batch/jobs and a tokenreviews grant
   # instead, and neither pods create nor pods/exec: the web execs into
   # nothing, so fly intercept is refused and a Run's credential is pulled.
+  # Step pods call the web on its step channel: a TLS listener of the web's
+  # own on port 8444, behind the ClusterIP Service <fullname>-web-step,
+  # verified by each pod against a trust anchor the web derives from the
+  # session signing key. There is no value for any of it.
   # The value covers every step, a Run-owned exact execution included. A step
   # in flight when it changes belongs to the runtime that started it and is
   # refused by the other: drain builds before switching (MIGRATING.md, which
@@ -506,7 +510,11 @@ secrets:
   # -- Required. Name of a pre-existing Secret holding the session signing
   # key, an RSA private key in PEM, under session_signing_key. Every web pod
   # mounts it at /keys, so all replicas sign and verify sessions with one key
-  # and a restart logs no one out. Create it once:
+  # and a restart logs no one out. Under kubernetes.stepRuntime: job the web
+  # also derives from it the trust anchor step pods verify the web against
+  # (docs/adr/0019): a step pod created before the key changed refuses the
+  # web afterwards, so replace the key only after a drain (MIGRATING.md,
+  # "The step channel over TLS"). Create it once:
   #   concourse generate-key -t rsa -f session_signing_key
   #   kubectl create secret generic jetbridge-session-signing-key \
   #     --from-file=session_signing_key

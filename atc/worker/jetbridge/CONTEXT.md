@@ -252,9 +252,10 @@ URL (`--kubernetes-step-envelope-url`); the Run credential URL is derived
 from it. Under the `job` step runtime the web serves the three on a TLS
 listener of its own (`--kubernetes-step-channel-bind-port`, 8444; TLS 1.3,
 those routes only), which a pod sent to an https step envelope URL reaches
-and verifies against its trust anchor. A pod sent to a plain-HTTP URL
-verifies nothing and is served the same routes on the web's own port; the
-chart still sends step pods there
+and verifies against its trust anchor; the chart sends every step pod there,
+at the listener's own Service. A pod sent to a plain-HTTP URL verifies
+nothing and is served the same routes on the web's own port, which a web
+started with such a URL still does
 ([ADR-0019](../../../docs/adr/0019-the-step-channel-is-the-webs-own-tls-listener.md)).
 Under `exec` there is no step channel.
 _Avoid_: envelope channel, step API, launcher endpoint

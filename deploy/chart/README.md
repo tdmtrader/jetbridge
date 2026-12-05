@@ -348,7 +348,11 @@ The chart has no value for it. It renders:
 
 - a Service of its own, `<fullname>-web-step`, always `ClusterIP`, in the
   release namespace. The web's main Service, which may be a `LoadBalancer`,
-  never carries the port.
+  never carries the port. It selects the web's pods by one label more than
+  the main Service does, `concourse.ci/step-channel-host`, a hash of the
+  step channel host a pod was started with: while the web rolls from one
+  host to another, only pods whose certificate names this Service are behind
+  it.
 - the web container's `step` port, 8444. The number is the default of the
   web's `--kubernetes-step-channel-bind-port`, which the chart never passes;
   `web.tls.bindPort` and `metrics.port` may not be 8444 under `job`, and the
@@ -357,12 +361,20 @@ The chart has no value for it. It renders:
   admits step pods to the web, and with `networkPolicy.taskEgressTo` the
   same two ports in the rule that lets step pods out to it.
 
-The web logs `step-channel-listening` at startup, with the address, the host
-its certificate names and the SHA-256 of its trust anchor; every replica
-logs the same anchor. **The chart does not send step pods there yet**: the
-step envelope URL it renders is still the web's main Service over plain
-HTTP, so step pods verify nothing and the listener serves nobody. See
-`MIGRATING.md`, "The step channel over TLS", for the order this lands in.
+The chart sends every step pod there: the step envelope URL it gives the web
+is `https://<fullname>-web-step.<release namespace>.svc:8444/runtime/v1/step-envelope`,
+whatever `web.tls` and `service.httpPort` are, and the web stamps its trust
+anchor into each step Job so the pod verifies the web before it tells it a
+token. The web logs `step-channel-listening` at startup, with the address,
+the host its certificate names and the SHA-256 of its trust anchor; every
+replica logs the same anchor.
+
+Two things follow for an operator. **A web image from before the step
+channel must not run under this chart on `job`**: it does not listen on
+8444, and every step that needs an envelope fails. And **the session signing
+key is now what step pods trust the web by**: rotate
+`secrets.signingKeySecret` only after a drain. `MIGRATING.md`, "The step
+channel over TLS", has the order to deploy in, the checks, and the rotation.
 
 ### Storage
 
@@ -530,7 +542,7 @@ OTLP wins.
 
 | Parameter | Default | Description |
 |-----------|---------|-------------|
-| `secrets.signingKeySecret` | `""` | **Required.** Pre-existing Secret holding `session_signing_key`, an RSA private key in PEM. Every web pod mounts it at `/keys`. |
+| `secrets.signingKeySecret` | `""` | **Required.** Pre-existing Secret holding `session_signing_key`, an RSA private key in PEM. Every web pod mounts it at `/keys`. Under `kubernetes.stepRuntime: job` the web also derives the step channel's trust anchor from it, so a step pod created before the key changed refuses the web afterwards: drain, then rotate (`MIGRATING.md`). |
 | `secrets.artifactDaemonKeySecret` | `""` | **Required.** Pre-existing Secret holding `artifact-daemon.key`, exactly 32 random bytes. The web signs every resolve capability and Hangar warrant with it; every artifact daemon verifies them. The chart never generates it. |
 | `secrets.encryptionKeySecret` | `""` | **Required.** Pre-existing Secret holding `encryption-key`, the 16- or 32-byte database encryption key. Rendered as `CONCOURSE_ENCRYPTION_KEY` on the web container and on `migrate-db`. A deployment that already sets `CONCOURSE_ENCRYPTION_KEY` through `web.env` may keep that until it moves; the chart refuses both at once. |
 

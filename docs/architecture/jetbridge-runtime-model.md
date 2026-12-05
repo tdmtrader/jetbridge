@@ -363,10 +363,10 @@ step Job ─▶ launcher init env JB_STEP_CA ─▶ /jb/step-ca.pem (main: read-
   (8444): TLS 1.3, HTTP/1.1, the three routes and nothing else, with its own
   timeouts. The web logs `step-channel-listening` with the address, the host
   and the anchor's SHA-256 when it is up. Under `exec` nothing listens.
-- **The anchor is stamped only for an https step envelope URL.** A step Job
-  sent to a plain-HTTP URL carries none and its pod verifies nothing; the
-  web still serves it the three routes on its own port. That is what the
-  chart renders today.
+- **The anchor is stamped only for an https step envelope URL**, which is
+  what the chart renders: the listener's own Service. A step Job sent to a
+  plain-HTTP URL carries none and its pod verifies nothing; the web still
+  serves it the three routes on its own port.
 - **A certificate the pod's anchor does not accept ends the step at once**,
   by name: the launcher does not wait out its ten minutes, and a producer's
   handoff fails within its timeout naming the certificate. It happens to a
@@ -406,13 +406,14 @@ with the second check's verdict. The offer lives in the memory of the web that
 took the owner's request, so with several web replicas each of the producer's
 requests reaches it only with probability; a miss refuses or fails the
 handoff, which says so, and never misdelivers. The route is the step
-channel's (above). Where the step envelope URL is https the producer is
-given the trust anchor's file and tells its token, and takes a credential,
-only to and from a web the anchor vouches for. Where it is plain HTTP, which
-is what the chart still renders, the credential and the step token are
-readable on the pod network and nothing proves the web to the producer, so
-an answer can be substituted there (ADR-0017 says what that costs). A start
-the other step runtime made, met after a runtime switch, is refused by name.
+channel's (above). Where the step envelope URL is https, as the chart
+renders it, the producer is given the trust anchor's file and tells its
+token, and takes a credential, only to and from a web the anchor vouches
+for. Where a web was started with a plain-HTTP URL, the credential and the
+step token are readable on the pod network and nothing proves the web to
+the producer, so an answer can be substituted there (ADR-0017 says what
+that costs). A start the other step runtime made, met after a runtime
+switch, is refused by name.
 
 A session deadline and a stop are the same field. A stop still cuts a pod
 that carries a session deadline, and a pod the deadline ended is Failed with

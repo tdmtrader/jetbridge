@@ -68,7 +68,7 @@ func TestTheJobStepRuntimeRendersItsFlagsAndGrants(t *testing.T) {
 	args := strings.Join(web.Args, "\n")
 	for _, want := range []string{
 		"--kubernetes-step-runtime=job",
-		"--kubernetes-step-envelope-url=http://jb-concourse-jetbridge-web.cicd.svc:8080/runtime/v1/step-envelope",
+		"--kubernetes-step-envelope-url=https://jb-concourse-jetbridge-web-step.cicd.svc:8444/runtime/v1/step-envelope",
 	} {
 		if !strings.Contains(args, want) {
 			t.Errorf("web lacks %q", want)
@@ -111,22 +111,6 @@ func TestTheJobStepRuntimeRendersItsFlagsAndGrants(t *testing.T) {
 	}
 	if !grants(webClusterRole(t, out), "authentication.k8s.io", "tokenreviews", "create") {
 		t.Error("the job runtime does not grant tokenreviews create on the web ClusterRole")
-	}
-}
-
-// With web TLS on, the step pod reaches the web over its HTTPS port.
-// The envelope URL is the plain HTTP port even with web TLS on: the route is
-// served there too, and a step pod trusts no CA the web's certificate needs.
-func TestTheJobStepRuntimeEnvelopeURLStaysHTTPWithWebTLS(t *testing.T) {
-	// An explicit namespace: without one helm takes the ambient namespace,
-	// which in CI is the runner pod's.
-	web := webDeployment(t, renderInNamespace(t, "cicd", "kubernetes.stepRuntime=job", "web.tls.enabled=true", "web.tls.bindPort=8443"))
-	want := "- --kubernetes-step-envelope-url=http://jb-concourse-jetbridge-web.cicd.svc:8080/runtime/v1/step-envelope\n"
-	if !strings.Contains(web, want) {
-		t.Errorf("web lacks %q", strings.TrimSpace(want))
-	}
-	if strings.Contains(web, "step-envelope-url=https://") {
-		t.Error("the envelope URL follows web TLS")
 	}
 }
 
