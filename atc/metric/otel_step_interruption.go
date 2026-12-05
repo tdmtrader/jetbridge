@@ -3,6 +3,7 @@ package metric
 import (
 	"context"
 
+	"github.com/concourse/concourse/atc/db"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	otelmetric "go.opentelemetry.io/otel/metric"
@@ -18,7 +19,9 @@ var (
 )
 
 // InitOTelStepInterruption creates the OTel instruments for steps run again
-// in place, and builds rerun, after an interruption.
+// in place, and builds rerun, after an interruption. Each carries every
+// member of its attributes from the start, at zero, as the /metrics page
+// does.
 func InitOTelStepInterruption() {
 	meter := otel.Meter("concourse")
 
@@ -69,15 +72,41 @@ func InitOTelStepInterruption() {
 	if err == nil {
 		earlierPodsQuestionsCounter = c
 	}
+
+	ctx := context.Background()
+	for _, reason := range interruptionReasonLabels {
+		for _, started := range []bool{true, false} {
+			addStepInterruption(ctx, 0, reason, started)
+		}
+		for _, stepType := range repeatedStepTypeLabels {
+			addStepInterruptionRepeat(ctx, 0, reason, stepType)
+		}
+		addBuildInterruptionRerun(ctx, 0, reason)
+	}
+	for _, outcome := range stepInterruptionOutcomeLabels {
+		addStepInterruptionOutcome(ctx, 0, outcome)
+	}
+	for _, refusal := range db.InterruptionRerunRefusals() {
+		addBuildInterruptionRerunRefused(ctx, 0, string(refusal))
+	}
+	for _, before := range earlierPodsBeforeLabels {
+		for _, answer := range earlierPodsAnswerLabels {
+			addEarlierPodsAsked(ctx, 0, before, answer)
+		}
+	}
 }
 
 // RecordStepInterruption counts one run of a step that ended by an
 // interruption of the given reason.
 func RecordStepInterruption(ctx context.Context, reason string, commandStarted bool) {
+	addStepInterruption(ctx, 1, reason, commandStarted)
+}
+
+func addStepInterruption(ctx context.Context, count float64, reason string, commandStarted bool) {
 	if stepInterruptionsCounter == nil {
 		return
 	}
-	stepInterruptionsCounter.Add(ctx, 1,
+	stepInterruptionsCounter.Add(ctx, count,
 		otelmetric.WithAttributes(
 			attribute.String("interruption.reason", reason),
 			attribute.Bool("interruption.command_started", commandStarted),
@@ -88,28 +117,40 @@ func RecordStepInterruption(ctx context.Context, reason string, commandStarted b
 // RecordStepInterruptionOutcome counts how one step that lost a run to an
 // interruption ended.
 func RecordStepInterruptionOutcome(ctx context.Context, outcome string) {
+	addStepInterruptionOutcome(ctx, 1, outcome)
+}
+
+func addStepInterruptionOutcome(ctx context.Context, count float64, outcome string) {
 	if stepInterruptionOutcomesCounter == nil {
 		return
 	}
-	stepInterruptionOutcomesCounter.Add(ctx, 1, otelmetric.WithAttributes(attribute.String("outcome", outcome)))
+	stepInterruptionOutcomesCounter.Add(ctx, count, otelmetric.WithAttributes(attribute.String("outcome", outcome)))
 }
 
 // RecordBuildInterruptionRerunRefused counts one build that ended by an
 // interruption and was not rerun automatically, by why.
 func RecordBuildInterruptionRerunRefused(ctx context.Context, why string) {
+	addBuildInterruptionRerunRefused(ctx, 1, why)
+}
+
+func addBuildInterruptionRerunRefused(ctx context.Context, count float64, why string) {
 	if buildInterruptionRerunsRefusedCounter == nil {
 		return
 	}
-	buildInterruptionRerunsRefusedCounter.Add(ctx, 1, otelmetric.WithAttributes(attribute.String("why", why)))
+	buildInterruptionRerunsRefusedCounter.Add(ctx, count, otelmetric.WithAttributes(attribute.String("why", why)))
 }
 
 // RecordEarlierPodsAsked counts one time a build's earlier pods were asked
 // about, by what was about to run beside them and the answer.
 func RecordEarlierPodsAsked(ctx context.Context, before, answer string) {
+	addEarlierPodsAsked(ctx, 1, before, answer)
+}
+
+func addEarlierPodsAsked(ctx context.Context, count float64, before, answer string) {
 	if earlierPodsQuestionsCounter == nil {
 		return
 	}
-	earlierPodsQuestionsCounter.Add(ctx, 1,
+	earlierPodsQuestionsCounter.Add(ctx, count,
 		otelmetric.WithAttributes(
 			attribute.String("before", before),
 			attribute.String("answer", answer),
@@ -120,10 +161,14 @@ func RecordEarlierPodsAsked(ctx context.Context, before, answer string) {
 // RecordBuildInterruptionRerun counts one build rerun automatically after it
 // ended by an interruption of the given reason.
 func RecordBuildInterruptionRerun(ctx context.Context, reason string) {
+	addBuildInterruptionRerun(ctx, 1, reason)
+}
+
+func addBuildInterruptionRerun(ctx context.Context, count float64, reason string) {
 	if buildInterruptionRerunsCounter == nil {
 		return
 	}
-	buildInterruptionRerunsCounter.Add(ctx, 1,
+	buildInterruptionRerunsCounter.Add(ctx, count,
 		otelmetric.WithAttributes(attribute.String("interruption.reason", reason)),
 	)
 }
@@ -131,10 +176,14 @@ func RecordBuildInterruptionRerun(ctx context.Context, reason string) {
 // RecordStepInterruptionRepeat counts one step run again in place after an
 // interruption of the given reason.
 func RecordStepInterruptionRepeat(ctx context.Context, reason, stepType string) {
+	addStepInterruptionRepeat(ctx, 1, reason, stepType)
+}
+
+func addStepInterruptionRepeat(ctx context.Context, count float64, reason, stepType string) {
 	if stepInterruptionRepeatsCounter == nil {
 		return
 	}
-	stepInterruptionRepeatsCounter.Add(ctx, 1,
+	stepInterruptionRepeatsCounter.Add(ctx, count,
 		otelmetric.WithAttributes(
 			attribute.String("interruption.reason", reason),
 			attribute.String("step.type", stepType),
