@@ -128,15 +128,12 @@ var _ = Describe("RunPipelineStep", func() {
 		planID = "58"
 
 		observeInterval time.Duration
-		stopWait        time.Duration
 		lostRuns        *exec.LostRuns
 	)
 
 	BeforeEach(func() {
 		observeInterval = exec.RunPipelineObserveInterval
 		exec.RunPipelineObserveInterval = time.Millisecond
-		stopWait = exec.RunPipelineStopWait
-		exec.RunPipelineStopWait = 50 * time.Millisecond
 
 		testLogger = lagertest.NewTestLogger("run-pipeline-action-test")
 		ctx, cancel = context.WithCancel(context.Background())
@@ -186,7 +183,6 @@ var _ = Describe("RunPipelineStep", func() {
 	AfterEach(func() {
 		cancel()
 		exec.RunPipelineObserveInterval = observeInterval
-		exec.RunPipelineStopWait = stopWait
 	})
 
 	JustBeforeEach(func() {
@@ -367,56 +363,36 @@ var _ = Describe("RunPipelineStep", func() {
 
 				It("says so on stderr without the fault, and still returns the context's error", func() {
 					Expect(errors.Is(stepErr, context.Canceled)).To(BeTrue())
-					Expect(execBuildLog(fixture, realBuild, event.OriginSourceStderr)).To(HavePrefix(
+					Expect(execBuildLog(fixture, realBuild, event.OriginSourceStderr)).To(Equal(
 						"failed to cancel run #7\n"))
 				})
 			})
 
 			// The wait is cut short by more than an abort: a `timeout` over
-			// the step, a sibling that failed in a fail-fast in_parallel. The
-			// build goes on past the step, and so does whatever waits on its
-			// Run. The child it asked to stop is looked at until it ends, for
-			// what it says of a lost run that may be alive; one that is not
-			// seen to end is not known to have stopped, and nothing is run
-			// beside it either (ADR-0017).
-			Context("and the child, asked to stop, ends saying a lost run of it may be alive", func() {
-				BeforeEach(func() {
-					scriptedPort.statuses = []exec.ChildRunStatus{
-						childStatus(atc.RunStatusRunning), childStatus(atc.RunStatusRunning), childStatus(atc.RunStatusRunning),
-						{RunID: 42, Number: 7, Status: atc.RunStatusAborted, Interruption: &atc.RunInterruption{
-							EndedOtherwise: true, LostRunMayBeAlive: true, NotRepeated: "a lost run of a step of job unit could not be shown to have ended",
-						}},
-					}
-				})
-
-				It("tells the build so", func() {
-					Expect(errors.Is(stepErr, context.Canceled)).To(BeTrue())
-					Expect(lostRuns.MayBeAlive()).To(BeTrue())
-					Expect(execBuildLog(fixture, realBuild, event.OriginSourceStderr)).To(Equal(
-						"run #7 aborted, and a lost run of it may still be running its command: a lost run of a step of job unit could not be shown to have ended\n"))
-				})
-			})
-
-			Context("and the child, asked to stop, ends with no such word", func() {
-				BeforeEach(func() {
-					scriptedPort.statuses = []exec.ChildRunStatus{
-						childStatus(atc.RunStatusRunning), childStatus(atc.RunStatusRunning), childStatus(atc.RunStatusAborted),
-					}
-				})
-
-				It("tells the build of no lost run", func() {
+			// the step, a sibling that failed in a fail-fast in_parallel. A
+			// child that was asked to stop and is still stopping is not a
+			// lost run, however long it takes: the build is told nothing of
+			// it. It is left for the build to ask after before it finishes
+			// (ADR-0017).
+			Context("and the child, asked to stop, has not ended", func() {
+				It("tells the build of no lost run, and does not wait for the child", func() {
 					Expect(errors.Is(stepErr, context.Canceled)).To(BeTrue())
 					Expect(lostRuns.MayBeAlive()).To(BeFalse())
+					Expect(scriptedPort.observations).To(HaveLen(2), "nothing was observed after the wait was cut short")
 					Expect(execBuildLog(fixture, realBuild, event.OriginSourceStderr)).To(BeEmpty())
 				})
-			})
 
-			Context("and the child is not seen to end", func() {
-				It("tells the build that a run of it may be alive", func() {
-					Expect(errors.Is(stepErr, context.Canceled)).To(BeTrue())
-					Expect(lostRuns.MayBeAlive()).To(BeTrue())
-					Expect(execBuildLog(fixture, realBuild, event.OriginSourceStderr)).To(Equal(
-						"run #7 was not seen to end after it was asked to stop; nothing is run in its place while it may be running\n"))
+				It("leaves the child for the build to ask after", func() {
+					left := lostRuns.StoppedChildRuns()
+					Expect(left).To(HaveLen(1))
+					Expect(left[0].RunID).To(Equal(42))
+					Expect(left[0].Number).To(Equal(7))
+
+					scriptedPort.statuses = []exec.ChildRunStatus{childStatus(atc.RunStatusAborted)}
+					status, err := left[0].Observe(context.Background())
+					Expect(err).NotTo(HaveOccurred())
+					Expect(status.Status).To(Equal(atc.RunStatusAborted))
+					Expect(scriptedPort.observations[len(scriptedPort.observations)-1].Principal).To(Equal(scriptedPort.observations[0].Principal))
 				})
 			})
 		})

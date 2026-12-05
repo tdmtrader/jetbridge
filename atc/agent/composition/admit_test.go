@@ -54,6 +54,88 @@ var _ = Describe("admitting a child run", func() {
 		})
 	})
 
+	// The attempts of an `attempts:` are calls of their own, and one child of
+	// the step runs at a time across them: a call that names the calls
+	// before it is given no Run while the last Run of one of them has not
+	// ended, or beside one that says a lost run of it may be alive.
+	Describe("a call after earlier calls of the same step", func() {
+		var later composition.Request
+
+		ended := func(runID int, status string, interruption any) {
+			GinkgoHelper()
+			_, err := dbConn.Exec(`ALTER TABLE pipeline_runs DISABLE TRIGGER run_terminal_result_match`)
+			Expect(err).NotTo(HaveOccurred())
+			defer func() {
+				_, err := dbConn.Exec(`ALTER TABLE pipeline_runs ENABLE TRIGGER run_terminal_result_match`)
+				Expect(err).NotTo(HaveOccurred())
+			}()
+			_, err = dbConn.Exec(`UPDATE pipeline_runs SET status = $2, completed_at = now(), result_manifest = '{}', interruption = $3 WHERE id = $1`,
+				runID, status, interruption)
+			Expect(err).NotTo(HaveOccurred())
+		}
+
+		BeforeEach(func() {
+			later = req
+			later.PlanID = atc.PlanID("1/3")
+			later.After = []atc.PlanID{"1/2", "1/never-called"}
+		})
+
+		It("is given no Run while the earlier call's Run has not ended, and names that Run", func() {
+			first, err := service.Admit(ctx, req)
+			Expect(err).NotTo(HaveOccurred())
+
+			held, err := service.Admit(ctx, later)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(held.RunID).To(BeZero())
+			Expect(held.Earlier).NotTo(BeNil())
+			Expect(held.Earlier.Run.ID).To(Equal(first.RunID))
+			Expect(held.Earlier.Status).To(Equal(atc.RunStatusRunning))
+			Expect(countOf("SELECT count(*) FROM pipeline_runs")).To(Equal(1))
+			Expect(countOf("SELECT count(*) FROM composition_calls")).To(Equal(1))
+		})
+
+		It("is admitted once the earlier call's Run has ended", func() {
+			first, err := service.Admit(ctx, req)
+			Expect(err).NotTo(HaveOccurred())
+			ended(first.RunID, "aborted", nil)
+
+			admitted, err := service.Admit(ctx, later)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(admitted.Earlier).To(BeNil())
+			Expect(admitted.RunID).NotTo(Equal(first.RunID))
+			Expect(countOf("SELECT count(*) FROM pipeline_runs")).To(Equal(2))
+		})
+
+		It("is given no Run beside an earlier one that ended saying a lost run of it may be alive", func() {
+			first, err := service.Admit(ctx, req)
+			Expect(err).NotTo(HaveOccurred())
+			ended(first.RunID, "aborted", `{"job":"unit","ended_otherwise":true,"lost_run_may_be_alive":true,"not_repeated":"a lost run could not be shown to have ended"}`)
+
+			held, err := service.Admit(ctx, later)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(held.Earlier).NotTo(BeNil())
+			Expect(held.Earlier.Status).To(Equal(atc.RunStatusAborted))
+			Expect(held.Earlier.Interruption.MayBeAlive()).To(BeTrue())
+			Expect(countOf("SELECT count(*) FROM pipeline_runs")).To(Equal(1))
+		})
+
+		It("re-attaches to its own Run whatever the earlier ones say", func() {
+			_, err := service.Admit(ctx, req)
+			Expect(err).NotTo(HaveOccurred())
+			unasked := later
+			unasked.After = nil
+			admitted, err := service.Admit(ctx, unasked)
+			Expect(err).NotTo(HaveOccurred())
+
+			By("the earlier call's Run is still running")
+			again, err := service.Admit(ctx, later)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(again.Earlier).To(BeNil())
+			Expect(again.Replayed).To(BeTrue())
+			Expect(again.RunID).To(Equal(admitted.RunID))
+		})
+	})
+
 	// A run admitted in place of an interrupted one is the same call's next
 	// iteration: a Run of its own, under a key of its own, and idempotent
 	// under (build_id, plan_id, readmission).

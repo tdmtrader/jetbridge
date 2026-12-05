@@ -91,9 +91,19 @@ func (a childRunAdmitter) AdmitChildRun(ctx context.Context, req exec.ChildRunRe
 
 		Readmission:  req.Readmission,
 		ExistingOnly: req.ReattachOnly,
+		After:        req.After,
 	})
 	if err != nil {
 		return exec.ChildRun{}, err
+	}
+	if result.Earlier != nil {
+		return exec.ChildRun{Earlier: &exec.ChildRunStatus{
+			RunID:                 result.Earlier.Run.ID,
+			Number:                result.Earlier.Run.Number,
+			Status:                result.Earlier.Status,
+			CancellationRequested: result.Earlier.CancellationRequested,
+			Interruption:          result.Earlier.Interruption,
+		}}, nil
 	}
 
 	return exec.ChildRun{

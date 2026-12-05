@@ -36,10 +36,6 @@ func (step *RetryStep) Run(ctx context.Context, state RunState) (bool, error) {
 	var attemptOk bool
 	var attemptErr error
 
-	var first []atc.PlanID
-	if len(step.plans) > 0 {
-		first = step.plans[0]
-	}
 	counts := countsOfAttempts(ctx)
 
 	for i, attempt := range step.Attempts {
@@ -48,11 +44,7 @@ func (step *RetryStep) Run(ctx context.Context, state RunState) (bool, error) {
 		// The Runs a waited run_pipeline step admits in place of interrupted
 		// ones are counted across the attempts, for each such step of the
 		// attempt on its own.
-		var attemptPlans []atc.PlanID
-		if i < len(step.plans) {
-			attemptPlans = step.plans[i]
-		}
-		attemptCtx, lostRuns := lostRunsOfAttempt(withChildReadmissions(ctx, counts, first, attemptPlans))
+		attemptCtx, lostRuns := lostRunsOfAttempt(withChildReadmissions(ctx, counts, step.plans, i))
 		attemptOk, attemptErr = attempt.Run(attemptCtx, state)
 		if ctx.Err() != nil {
 			return false, ctx.Err()
@@ -63,7 +55,11 @@ func (step *RetryStep) Run(ctx context.Context, state RunState) (bool, error) {
 		// beside it.
 		// The attempt's error says so, or its record does: a step past its
 		// timeout ends with no error at all.
-		if InterruptedRunMayBeAlive(attemptErr) || lostRuns.MayBeAlive() {
+		//
+		// So does a run of the build before this one, on the build's row:
+		// what this run of the plan keeps in memory began with this web, and
+		// the row does not say which step left the run.
+		if InterruptedRunMayBeAlive(attemptErr) || lostRuns.MayBeAlive() || lostRuns.saidBeforeThisRun() {
 			break
 		}
 

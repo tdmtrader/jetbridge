@@ -27,10 +27,6 @@ var RunPipelineObserveInterval = 10 * time.Second
 // out of an ended context, which it makes under a context of its own.
 const runPipelineCancelTimeout = 10 * time.Second
 
-// RunPipelineStopWait is how long a waited run_pipeline step whose wait was
-// cut short looks at the child run it asked to stop, to see how it ends.
-var RunPipelineStopWait = 10 * time.Second
-
 // RunPipelineStep admits one run of a template pipeline on the build's own
 // team and, when the plan says wait, follows it to the end.
 //
@@ -180,7 +176,37 @@ func (step *RunPipelineStep) run(ctx context.Context, state RunState, delegate R
 
 			Readmission:  readmission,
 			ReattachOnly: spentAll != nil,
+			After:        shared.earlier(step.planID),
 		})
+		if err == nil && admitted.Earlier != nil {
+			// The step made this call before, in an earlier attempt, and
+			// that call's run stands in the way: nothing was admitted.
+			earlier := *admitted.Earlier
+			if !earlier.Terminal() {
+				// It is stopping: its attempt's wait was cut short. One
+				// child of the step runs at a time, so this attempt waits
+				// for it, for as long as the attempt itself may run, and
+				// asks again.
+				fmt.Fprintf(stdout, "waiting for run #%d, of an earlier attempt, to end\n", earlier.Number)
+				if err := step.waitForEarlierChildRun(ctx, earlier, principal); err != nil {
+					return false, err
+				}
+				readmission--
+				continue
+			}
+			// It ended saying a lost run of it may be alive. Nothing is
+			// admitted beside that, and the build is told.
+			NoteLostRunMayBeAlive(ctx)
+			why := "a lost run of it may still be running its command"
+			if earlier.Interruption != nil && earlier.Interruption.NotRepeated != "" {
+				why = earlier.Interruption.NotRepeated
+			}
+			fmt.Fprintf(stderr, "run #%d, of an earlier attempt, %s; no run is admitted beside it: %s\n",
+				earlier.Number, earlier.Status, why)
+			delegate.Finished(logger, false)
+
+			return false, nil
+		}
 		if err == nil && spentAll != nil {
 			if admitted.Absent {
 				spentAll()
@@ -408,6 +434,34 @@ func (step *RunPipelineStep) waitForChildRun(
 	}
 }
 
+// waitForEarlierChildRun waits for the run of an earlier attempt's call to
+// end. It returns the context's error when the attempt's own time runs out
+// or its build is aborted first: nothing was admitted, and nothing is asked
+// to stop, the run having been asked already.
+func (step *RunPipelineStep) waitForEarlierChildRun(ctx context.Context, earlier ChildRunStatus, principal runs.Principal) error {
+	ticker := time.NewTicker(RunPipelineObserveInterval)
+	defer ticker.Stop()
+
+	for {
+		status, err := step.admitter.ObserveChildRun(ctx, ChildRunObservation{RunID: earlier.RunID, Principal: principal})
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return err
+		}
+		if status.Terminal() {
+			return nil
+		}
+
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+		}
+	}
+}
+
 // cancelChildRun asks for the child run to stop, because the build that is
 // waiting for it has been told to, and returns the build's context error.
 //
@@ -440,52 +494,21 @@ func (step *RunPipelineStep) cancelChildRun(
 		fmt.Fprintf(stderr, "failed to cancel run #%d\n", child.Number)
 	}
 
-	step.seeChildRunEnd(ctx, child, principal, stderr)
+	// The run is stopping, and nobody watches it to its end from here. It
+	// is not a lost run and the build is told nothing of it; the build asks
+	// after it before it finishes, for what it says of itself when it ends
+	// (LostRuns.StoppedChildRuns), and a later attempt of the step waits
+	// for it before it admits a run of its own (ChildRunRequest.After).
+	admitter := step.admitter
+	NoteStoppedChildRun(ctx, StoppedChildRun{
+		RunID:  child.RunID,
+		Number: child.Number,
+		Observe: func(ctx context.Context) (ChildRunStatus, error) {
+			return admitter.ObserveChildRun(ctx, ChildRunObservation{RunID: child.RunID, Principal: principal})
+		},
+	})
 
 	return ctx.Err()
-}
-
-// seeChildRunEnd looks at the child run the step asked to stop until it
-// ends, for at most RunPipelineStopWait, and tells the build's LostRuns when
-// something may still be running of it.
-//
-// The step's wait is cut short by more than an abort of its build: a
-// `timeout` over the step ends it failed, a fail-fast in_parallel ends it
-// with a sibling's failure, and either can be under a `try` or an
-// `attempts:`. The build then goes on past a child nobody watched to its end,
-// and what that child says of itself -- that a lost run of it may be alive --
-// would reach no one: not the next attempt, which is a call with a child of
-// its own, and not whatever waits on the build's Run. So the child is looked
-// at here. One that ends says what it says. One that is not seen to end was
-// not shown to have stopped, and nothing is run beside it either: the build
-// is told as it is of a lost run that could not be shown dead.
-//
-// It is looked at under a context of its own, the step's having ended.
-func (step *RunPipelineStep) seeChildRunEnd(ctx context.Context, child ChildRun, principal runs.Principal, stderr io.Writer) {
-	lookCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), RunPipelineStopWait)
-	defer cancel()
-
-	interval := min(RunPipelineObserveInterval, time.Second)
-	for {
-		status, err := step.admitter.ObserveChildRun(lookCtx, ChildRunObservation{RunID: child.RunID, Principal: principal})
-		if err == nil && status.Terminal() {
-			if status.Interruption.MayBeAlive() {
-				NoteLostRunMayBeAlive(ctx)
-				fmt.Fprintf(stderr, "run #%d %s, and a lost run of it may still be running its command: %s\n",
-					child.Number, status.Status, status.Interruption.NotRepeated)
-			}
-			return
-		}
-
-		select {
-		case <-lookCtx.Done():
-			NoteLostRunMayBeAlive(ctx)
-			fmt.Fprintf(stderr, "run #%d was not seen to end after it was asked to stop; nothing is run in its place while it may be running\n",
-				child.Number)
-			return
-		case <-time.After(interval):
-		}
-	}
 }
 
 // runPipelineInputs binds each of the plan's inputs to the child run its

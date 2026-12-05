@@ -13,7 +13,9 @@ import (
 	. "github.com/onsi/gomega"
 
 	"github.com/concourse/concourse/atc"
+	"github.com/concourse/concourse/atc/db"
 	"github.com/concourse/concourse/atc/engine"
+	"github.com/concourse/concourse/atc/event"
 	"github.com/concourse/concourse/atc/exec"
 	"github.com/concourse/concourse/vars"
 )
@@ -194,6 +196,8 @@ type siblingsPort struct {
 	admitted   []string
 	reattached []string
 	runs       []exec.ChildRunStatus
+	// named is the earlier calls each call named when it first asked.
+	named map[atc.PlanID][]atc.PlanID
 }
 
 func (p *siblingsPort) AdmitChildRun(_ context.Context, request exec.ChildRunRequest) (exec.ChildRun, error) {
@@ -202,6 +206,12 @@ func (p *siblingsPort) AdmitChildRun(_ context.Context, request exec.ChildRunReq
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.named == nil {
+		p.named = map[atc.PlanID][]atc.PlanID{}
+	}
+	if _, asked := p.named[request.PlanID]; !asked {
+		p.named[request.PlanID] = request.After
+	}
 	ends := p.ends[request.PlanID]
 	found := request.Readmission < p.held[request.PlanID]
 	if request.ReattachOnly && !found {
@@ -413,6 +423,13 @@ var _ = Describe("two waited run_pipeline steps of one template under one `attem
 			Expect(port.admitted).To(Equal([]string{"x1", "x1", "x2", "x2", "y1", "y2"}))
 			Expect(stepOk).To(BeTrue())
 		})
+
+		It("names, with each call, every call the step made before it, in either `attempts:`", func() {
+			Expect(port.named["x1"]).To(BeEmpty())
+			Expect(port.named["x2"]).To(Equal([]atc.PlanID{"x1"}))
+			Expect(port.named["y1"]).To(Equal([]atc.PlanID{"x1", "x2"}))
+			Expect(port.named["y2"]).To(Equal([]atc.PlanID{"x1", "x2", "y1"}))
+		})
 	})
 
 	// A step made while the build runs -- one an across makes -- has the id
@@ -433,10 +450,200 @@ var _ = Describe("two waited run_pipeline steps of one template under one `attem
 			port.ends["across-2/1"] = []exec.ChildRunStatus{interrupted(), succeeded}
 		})
 
+		It("names, with each call, the call of the step made in the same place before it", func() {
+			Expect(port.named["across-1/0"]).To(BeEmpty())
+			Expect(port.named["across-2/0"]).To(Equal([]atc.PlanID{"across-1/0"}))
+			Expect(port.named["across-2/1"]).To(Equal([]atc.PlanID{"across-1/1"}))
+		})
+
 		It("counts each across the attempts, on its own", func() {
 			Expect(stepErr).NotTo(HaveOccurred())
 			Expect(stepOk).To(BeFalse())
 			Expect(port.admitted).To(ConsistOf("across-1/0", "across-1/0", "across-1/0", "across-1/1", "across-2/0", "across-2/1", "across-2/1"))
+		})
+	})
+})
+
+// stoppingPort is the port as the attempts of a waited call under a
+// `timeout` see it: a child whose wait was cut short is asked to stop and
+// takes a while to, and the port admits no run for a later attempt of the
+// step while an earlier one's has not ended, or beside one that says a lost
+// run of it may be alive (ChildRunRequest.After).
+type stoppingPort struct {
+	mu sync.Mutex
+
+	// stopsAfter is how many observations after it was asked to stop the
+	// first attempt's run takes to end, -1 for never; stopped is how it
+	// ends.
+	stopsAfter int
+	stopped    exec.ChildRunStatus
+
+	runs     []*stoppingRun
+	admitted []string
+	// beside is set when a run was admitted while another had not ended.
+	beside bool
+}
+
+type stoppingRun struct {
+	plan      atc.PlanID
+	asked     bool
+	sinceStop int
+	first     bool
+}
+
+func (p *stoppingPort) status(id int) exec.ChildRunStatus {
+	run := p.runs[id-1]
+	end := exec.ChildRunStatus{Status: atc.RunStatusSucceeded}
+	if run.first {
+		end = p.stopped
+		if !run.asked || p.stopsAfter < 0 || run.sinceStop <= p.stopsAfter {
+			end = exec.ChildRunStatus{Status: atc.RunStatusRunning}
+		}
+	}
+	end.RunID, end.Number = id, id
+	return end
+}
+
+func (p *stoppingPort) AdmitChildRun(_ context.Context, request exec.ChildRunRequest) (exec.ChildRun, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, earlier := range request.After {
+		for id, run := range p.runs {
+			if run.plan != earlier {
+				continue
+			}
+			if status := p.status(id + 1); !status.Terminal() || status.Interruption.MayBeAlive() {
+				return exec.ChildRun{Earlier: &status}, nil
+			}
+		}
+	}
+	for id := range p.runs {
+		if !p.status(id + 1).Terminal() {
+			p.beside = true
+		}
+	}
+	p.runs = append(p.runs, &stoppingRun{plan: request.PlanID, first: len(p.runs) == 0})
+	p.admitted = append(p.admitted, string(request.PlanID))
+	return exec.ChildRun{RunID: len(p.runs), Number: len(p.runs)}, nil
+}
+
+func (p *stoppingPort) ObserveChildRun(_ context.Context, observation exec.ChildRunObservation) (exec.ChildRunStatus, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	run := p.runs[observation.RunID-1]
+	if run.asked {
+		run.sinceStop++
+	}
+	return p.status(observation.RunID), nil
+}
+
+func (p *stoppingPort) CancelChildRun(_ context.Context, cancellation exec.ChildRunCancellation) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.runs[cancellation.RunID-1].asked = true
+	return nil
+}
+
+// A child Run whose wait was cut short is asked to stop, and stopping takes
+// longer than anyone waits at the step: its pods have a grace period, its
+// captures settle, its cancellation is worked through. It is not a lost run.
+// The next attempt of the step waits for it, reads what it says of itself,
+// and only then admits a run of its own (ADR-0017).
+var _ = Describe("attempts over a waited run_pipeline step under a timeout", func() {
+	var (
+		ctx      context.Context
+		port     *stoppingPort
+		lostRuns *exec.LostRuns
+		fixture  *execDBFixture
+		build    db.Build
+
+		secondAttempt string
+
+		stepOk  bool
+		stepErr error
+	)
+
+	BeforeEach(func() {
+		observeInterval := exec.RunPipelineObserveInterval
+		exec.RunPipelineObserveInterval = time.Millisecond
+		DeferCleanup(func() { exec.RunPipelineObserveInterval = observeInterval })
+
+		ctx = lagerctx.NewContext(context.Background(), lagertest.NewTestLogger("run-pipeline-stopping"))
+		ctx, lostRuns = exec.WithLostRuns(ctx)
+		port = &stoppingPort{stopsAfter: 40, stopped: exec.ChildRunStatus{Status: atc.RunStatusAborted}}
+		secondAttempt = "10s"
+	})
+
+	JustBeforeEach(func() {
+		fixture = useExecDB()
+		team, pipeline, job, realBuild := createExecJobBuild(fixture, "some-team", atc.PipelineRef{Name: "parent-pipeline"},
+			atc.Config{Jobs: atc.JobConfigs{{Name: "some-job"}}}, "some-user")
+		build = realBuild
+		call := func(planID atc.PlanID) exec.Step {
+			return exec.NewRunPipelineStep(planID, atc.RunPipelinePlan{Name: "unit-tests", Wait: true},
+				exec.StepMetadata{
+					TeamID: team.ID(), TeamName: team.Name(), JobID: job.ID(), JobName: job.Name(),
+					BuildID: build.ID(), BuildName: build.Name(), PipelineID: pipeline.ID(), PipelineName: pipeline.Name(),
+				},
+				runPipelineStepDelegateFactory(func(state exec.RunState) exec.RunPipelineStepDelegate {
+					return engine.NewRunPipelineStepDelegate(build, planID, state, clock.NewClock())
+				}),
+				port,
+			)
+		}
+		state := exec.NewRunState(noopStepper, vars.StaticVariables{})
+		stepOk, stepErr = exec.RetryUnder(
+			[][]atc.PlanID{{"within-1", "call-1"}, {"within-2", "call-2"}},
+			exec.Timeout(call("call-1"), "30ms"),
+			exec.Timeout(call("call-2"), secondAttempt),
+		).Run(ctx, state)
+	})
+
+	Context("when the first attempt's child takes a while to stop, and ends as any stopped run does", func() {
+		It("makes the next attempt, which admits its child only once the first has ended", func() {
+			Expect(stepErr).NotTo(HaveOccurred())
+			Expect(stepOk).To(BeTrue())
+			Expect(port.admitted).To(Equal([]string{"call-1", "call-2"}))
+			Expect(port.beside).To(BeFalse())
+			Expect(execBuildLog(fixture, build, event.OriginSourceStdout)).To(ContainSubstring(
+				"waiting for run #1, of an earlier attempt, to end\n"))
+		})
+
+		It("tells the build of no lost run", func() {
+			Expect(lostRuns.MayBeAlive()).To(BeFalse())
+		})
+	})
+
+	Context("when the first attempt's child ends saying a lost run of it may be alive", func() {
+		BeforeEach(func() {
+			port.stopped = exec.ChildRunStatus{Status: atc.RunStatusAborted, Interruption: &atc.RunInterruption{
+				EndedOtherwise: true, LostRunMayBeAlive: true,
+				NotRepeated: "a lost run of a step of job unit could not be shown to have ended",
+			}}
+		})
+
+		It("admits nothing for the next attempt, and tells the build", func() {
+			Expect(stepErr).NotTo(HaveOccurred())
+			Expect(stepOk).To(BeFalse())
+			Expect(port.admitted).To(Equal([]string{"call-1"}))
+			Expect(lostRuns.MayBeAlive()).To(BeTrue())
+			Expect(execBuildLog(fixture, build, event.OriginSourceStderr)).To(ContainSubstring(
+				"run #1, of an earlier attempt, aborted; no run is admitted beside it: a lost run of a step of job unit could not be shown to have ended\n"))
+		})
+	})
+
+	Context("when the first attempt's child has not ended by the time the next attempt's own time runs out", func() {
+		BeforeEach(func() {
+			port.stopsAfter = -1
+			secondAttempt = "60ms"
+		})
+
+		It("admits nothing beside it, and tells the build of no lost run", func() {
+			Expect(stepErr).NotTo(HaveOccurred())
+			Expect(stepOk).To(BeFalse())
+			Expect(port.admitted).To(Equal([]string{"call-1"}))
+			Expect(lostRuns.MayBeAlive()).To(BeFalse())
+			Expect(lostRuns.StoppedChildRuns()).To(HaveLen(1))
 		})
 	})
 })
