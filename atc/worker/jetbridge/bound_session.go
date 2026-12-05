@@ -53,19 +53,9 @@ func (s *OutputSource) ExecBoundSession(ctx context.Context, node string, start 
 	if original != start {
 		return output.ErrInvalidIdentity
 	}
-	pods, err := s.client.CoreV1().Pods(s.controls.config.Namespace).List(ctx, metav1.ListOptions{FieldSelector: "spec.nodeName=" + node})
+	pod, err := s.sessionPod(ctx, node, start)
 	if err != nil {
 		return err
-	}
-	var pod *corev1.Pod
-	for index := range pods.Items {
-		if string(pods.Items[index].UID) == string(start.PodUID) {
-			pod = &pods.Items[index]
-			break
-		}
-	}
-	if pod == nil {
-		return fmt.Errorf("%w: original session Pod is absent", output.ErrUnresolved)
 	}
 	containerID, err := liveSessionContainer(pod)
 	if err != nil {
@@ -86,6 +76,36 @@ func (s *OutputSource) ExecBoundSession(ctx context.Context, node string, start 
 	// Exec addresses a name. Refuse a successful response if it crossed a Pod
 	// or node replacement; the caller must then treat readiness as uncertain.
 	return s.checkBoundSession(ctx, pod.Name, node, start, containerID, seconds, deadline)
+}
+
+// sessionPod is the pod the start names, read on the start's node.
+func (s *OutputSource) sessionPod(ctx context.Context, node string, start executioncontrol.Acknowledgement) (*corev1.Pod, error) {
+	pods, err := s.client.CoreV1().Pods(s.controls.config.Namespace).List(ctx, metav1.ListOptions{FieldSelector: "spec.nodeName=" + node})
+	if err != nil {
+		return nil, err
+	}
+	for index := range pods.Items {
+		if string(pods.Items[index].UID) == string(start.PodUID) {
+			return &pods.Items[index], nil
+		}
+	}
+	return nil, fmt.Errorf("%w: original session Pod is absent", output.ErrUnresolved)
+}
+
+// sessionDeadline is what holding pod to lifetime from its start comes to:
+// the seconds its activeDeadlineSeconds must be, which a tighter deadline the
+// pod already has lowers and nothing raises, and the moment they run out. A
+// lifetime already spent is refused. The pod must have started.
+func sessionDeadline(pod *corev1.Pod, lifetime time.Duration) (int64, time.Time, error) {
+	seconds := int64((lifetime-1)/time.Second) + 1
+	if pod.Spec.ActiveDeadlineSeconds != nil && *pod.Spec.ActiveDeadlineSeconds < seconds {
+		seconds = *pod.Spec.ActiveDeadlineSeconds
+	}
+	deadline := pod.Status.StartTime.Add(time.Duration(seconds) * time.Second)
+	if !time.Now().Before(deadline) {
+		return 0, time.Time{}, fmt.Errorf("%w: session lifetime expired", output.ErrConflict)
+	}
+	return seconds, deadline, nil
 }
 
 // sessionDeadlineAttempts bounds how often the session deadline's patch is
@@ -112,13 +132,9 @@ var sessionDeadlineRetryPause = 100 * time.Millisecond
 // server answers a failed test, like a refused change, with 422.
 func (s *OutputSource) installSessionDeadline(ctx context.Context, pod *corev1.Pod, lifetime time.Duration) (*corev1.Pod, int64, time.Time, error) {
 	for attempt := 1; ; attempt++ {
-		seconds := int64((lifetime-1)/time.Second) + 1
-		if pod.Spec.ActiveDeadlineSeconds != nil && *pod.Spec.ActiveDeadlineSeconds < seconds {
-			seconds = *pod.Spec.ActiveDeadlineSeconds
-		}
-		deadline := pod.Status.StartTime.Add(time.Duration(seconds) * time.Second)
-		if !time.Now().Before(deadline) {
-			return nil, 0, time.Time{}, fmt.Errorf("%w: session lifetime expired", output.ErrConflict)
+		seconds, deadline, err := sessionDeadline(pod, lifetime)
+		if err != nil {
+			return nil, 0, time.Time{}, err
 		}
 		if pod.Spec.ActiveDeadlineSeconds != nil && *pod.Spec.ActiveDeadlineSeconds <= seconds {
 			return pod, seconds, deadline, nil
