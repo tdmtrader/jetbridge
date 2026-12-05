@@ -5,7 +5,9 @@ import (
 	"code.cloudfoundry.org/lager/v3/lagertest"
 	"context"
 	"errors"
+	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -194,11 +196,36 @@ func jobPodLabels(job *batchv1.Job) map[string]string {
 	return labels
 }
 
+// jobControllerOption changes what jobControllerDouble does.
+type jobControllerOption func(*jobControllerOptions)
+
+type jobControllerOptions struct {
+	podsOutliveJob bool
+}
+
+// podsLeftTerminating has a deleted Job leave its pods there, being deleted:
+// what a pod on a node that no longer answers is, for as long as the node
+// takes. The pod keeps its phase and gets a deletion timestamp.
+func podsLeftTerminating() jobControllerOption {
+	return func(o *jobControllerOptions) { o.podsOutliveJob = true }
+}
+
 // jobControllerDouble stands in for the Job controller on the fake
 // clientset: a Job gets the pod the caller describes, labelled and owned the
 // way the controller does it, once it is not suspended (at its creation, or
-// at the patch that unsuspends it), and a deleted Job takes its pods.
-func jobControllerDouble(clientset *fake.Clientset, podFor func(job *batchv1.Job) *corev1.Pod) {
+// at the patch that unsuspends it), and a deleted Job takes its pods
+// (podsLeftTerminating leaves them being deleted).
+//
+// Every Job made has a UID of its own, as on the API server: "uid-<name>"
+// for the first Job of a name and "uid-<name>-<n>" for the nth after it. A
+// delete honours a UID precondition.
+func jobControllerDouble(clientset *fake.Clientset, podFor func(job *batchv1.Job) *corev1.Pod, opts ...jobControllerOption) {
+	var options jobControllerOptions
+	for _, opt := range opts {
+		opt(&options)
+	}
+	var madeMu sync.Mutex
+	made := map[string]int{}
 	makePod := func(job *batchv1.Job) error {
 		pod := podFor(job)
 		if pod == nil {
@@ -216,7 +243,14 @@ func jobControllerDouble(clientset *fake.Clientset, podFor func(job *batchv1.Job
 		if _, err := clientset.Tracker().Get(jobs, job.Namespace, job.Name); err == nil {
 			return true, nil, apierrors.NewAlreadyExists(schema.GroupResource{Group: "batch", Resource: "jobs"}, job.Name)
 		}
+		madeMu.Lock()
+		made[job.Name]++
+		n := made[job.Name]
+		madeMu.Unlock()
 		job.UID = types.UID("uid-" + job.Name)
+		if n > 1 {
+			job.UID = types.UID(fmt.Sprintf("uid-%s-%d", job.Name, n))
+		}
 		if err := clientset.Tracker().Add(job); err != nil {
 			return true, nil, err
 		}
@@ -250,18 +284,31 @@ func jobControllerDouble(clientset *fake.Clientset, podFor func(job *batchv1.Job
 		// lock, and a clientset call from inside it deadlocks.
 		// The garbage collector takes the pods the Job owns, by its UID: a
 		// pod of a Job of this name that went before is not this Job's.
-		name := action.(k8stesting.DeleteAction).GetName()
+		del := action.(k8stesting.DeleteAction)
+		name := del.GetName()
 		stored, err := clientset.Tracker().Get(jobs, action.GetNamespace(), name)
 		if err != nil {
 			return false, nil, nil
 		}
 		uid := string(stored.(*batchv1.Job).UID)
-		listed, _ := clientset.Tracker().List(schema.GroupVersionResource{Version: "v1", Resource: "pods"}, schema.GroupVersionKind{Version: "v1", Kind: "Pod"}, action.GetNamespace(), metav1.ListOptions{})
+		if p := del.GetDeleteOptions().Preconditions; p != nil && p.UID != nil && string(*p.UID) != uid {
+			return true, nil, apierrors.NewConflict(schema.GroupResource{Group: "batch", Resource: "jobs"}, name, errors.New("UID precondition failed"))
+		}
+		podsResource := schema.GroupVersionResource{Version: "v1", Resource: "pods"}
+		listed, _ := clientset.Tracker().List(podsResource, schema.GroupVersionKind{Version: "v1", Kind: "Pod"}, action.GetNamespace(), metav1.ListOptions{})
 		if pods, ok := listed.(*corev1.PodList); ok {
-			for _, pod := range pods.Items {
-				if pod.Labels[jobNameLabelKey] == name && pod.Labels[jobUIDLabelKey] == uid {
-					_ = clientset.Tracker().Delete(schema.GroupVersionResource{Version: "v1", Resource: "pods"}, pod.Namespace, pod.Name)
+			for i := range pods.Items {
+				pod := &pods.Items[i]
+				if pod.Labels[jobNameLabelKey] != name || pod.Labels[jobUIDLabelKey] != uid {
+					continue
 				}
+				if options.podsOutliveJob {
+					now := metav1.Now()
+					pod.DeletionTimestamp = &now
+					_ = clientset.Tracker().Update(podsResource, pod, pod.Namespace)
+					continue
+				}
+				_ = clientset.Tracker().Delete(podsResource, pod.Namespace, pod.Name)
 			}
 		}
 		return false, nil, nil
