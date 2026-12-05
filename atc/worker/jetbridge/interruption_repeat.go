@@ -178,7 +178,7 @@ func (c *Container) prepareRepeat(ctx context.Context) error {
 	})
 	// Whatever stops the earlier run being disposed of leaves it not known
 	// dead (runtime.ErrEarlierRunMayBeAlive).
-	earlier, err := c.discardInterruptedRun(ctx, logger)
+	earlier, err := c.discardInterruptedRun(ctx, logger, false)
 	if err != nil {
 		return repeatNotStarted(fmt.Errorf("%w: %w", runtime.ErrEarlierRunMayBeAlive, err))
 	}
@@ -199,17 +199,76 @@ func repeatNotStarted(err error) error {
 }
 
 // ownRepeat reports whether a Job or pod carrying labels was made by this
-// run of the step.
+// run of the step, a repeat.
 func (c *Container) ownRepeat(labels map[string]string) bool {
-	id := c.containerSpec.Repeat.ID
-	return id != "" && labels[repeatIDLabelKey] == id
+	repeat := c.containerSpec.Repeat
+	return repeat != nil && repeat.ID != "" && labels[repeatIDLabelKey] == repeat.ID
+}
+
+// lostRunError is the error of a run of this container that an interruption
+// took, with the way to show that run dead (runtime.LostRunConfirmer). It
+// says and unwraps to exactly what the run returned.
+type lostRunError struct {
+	cause     error
+	container *Container
+}
+
+func (e *lostRunError) Error() string { return e.cause.Error() }
+
+func (e *lostRunError) Unwrap() error { return e.cause }
+
+func (e *lostRunError) ConfirmLostRunDead(ctx context.Context) error {
+	return e.container.confirmLostRunDead(ctx)
+}
+
+// lostRun is err, what a run of this container ended with, carrying the way
+// to show the run dead when an interruption is its cause. An interruption
+// says the pod was being taken, not that its command has ended. A step that
+// is run again has the earlier run shown dead by the repeat's setup
+// (prepareRepeat); one that is not run again asks through this error before
+// it ends, because the build may be rerun (runtime.ConfirmLostRunDead).
+//
+// The error of an exact execution is left as it is: nothing of one is ever
+// removed here, and its build is never rerun.
+func (c *Container) lostRun(err error) error {
+	if err == nil || c == nil || c.containerSpec.ExecutionControl != nil {
+		return err
+	}
+	var interruption runtime.InterruptionError
+	if !errors.As(err, &interruption) {
+		return err
+	}
+	var carried runtime.LostRunConfirmer
+	if errors.As(err, &carried) {
+		return err
+	}
+	return &lostRunError{cause: err, container: c}
+}
+
+// confirmLostRunDead disposes of what this container's interrupted run left,
+// its own Job or pod included, and returns once that run is known dead
+// (awaitInterruptedPodDead): the same deletion, the same wait and the same
+// refusal as a repeat's setup, for a step with no repeat to come. It can
+// hold the end of a step for interruptedRunGrace when the pod neither ends
+// nor leaves the API. Asked again, it finds nothing and returns at once.
+func (c *Container) confirmLostRunDead(ctx context.Context) error {
+	logger := lagerctx.FromContext(ctx).Session("confirm-lost-run-dead", lager.Data{"handle": c.handle})
+	if _, err := c.discardInterruptedRun(ctx, logger, true); err != nil {
+		return fmt.Errorf("%w: %w", runtime.ErrEarlierRunMayBeAlive, err)
+	}
+	return nil
 }
 
 // discardInterruptedRun deletes the Job (job step runtime) or the pause pod
 // (exec step runtime) of the step's earlier run, by an ordinary deletion, and
 // waits until that run is known dead. It returns the step directories of the
 // earlier repeats whose Job or pod was there to name one.
-func (c *Container) discardInterruptedRun(ctx context.Context, logger lager.Logger) ([]string, error) {
+//
+// A repeat's setup leaves what the repeat itself made. With own set, what
+// this container's own run made is disposed of as well: the run is over, and
+// nothing follows it.
+func (c *Container) discardInterruptedRun(ctx context.Context, logger lager.Logger, own bool) ([]string, error) {
+	spared := func(labels map[string]string) bool { return !own && c.ownRepeat(labels) }
 	var earlier []string
 	noteDirectory := func(annotations map[string]string) {
 		if directory := annotations[stepDirectoryAnnotation]; isRepeatStepDirectory(c.handle, directory) {
@@ -225,7 +284,7 @@ func (c *Container) discardInterruptedRun(ctx context.Context, logger lager.Logg
 		case apierrors.IsNotFound(err):
 		case err != nil:
 			return nil, fmt.Errorf("reading the step job of the earlier run: %w", err)
-		case c.ownRepeat(job.Labels):
+		case spared(job.Labels):
 			return nil, nil
 		default:
 			noteDirectory(job.Annotations)
@@ -239,7 +298,7 @@ func (c *Container) discardInterruptedRun(ctx context.Context, logger lager.Logg
 			return nil, fmt.Errorf("listing the pods of the earlier run: %w", err)
 		}
 		for _, pod := range listed.Items {
-			if !c.ownRepeat(pod.Labels) {
+			if !spared(pod.Labels) {
 				left = append(left, pod)
 			}
 		}
@@ -250,7 +309,7 @@ func (c *Container) discardInterruptedRun(ctx context.Context, logger lager.Logg
 			return nil, nil
 		case err != nil:
 			return nil, fmt.Errorf("reading the pod of the earlier run: %w", err)
-		case c.ownRepeat(pod.Labels):
+		case spared(pod.Labels):
 			return nil, nil
 		}
 		left = append(left, *pod)

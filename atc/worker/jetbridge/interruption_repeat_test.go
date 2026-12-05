@@ -201,6 +201,114 @@ var _ = Describe("Running an interrupted step again on the exec runtime", func()
 		Entry("on a node whose Node object was removed while the pod still reads Running", false),
 	)
 
+	// A step that is not run again (its repeats spent, or turned off by its
+	// job) has no repeat after it to show the lost run dead, and its build
+	// may be rerun. The error the run ended with carries the way to ask.
+	Describe("a step that is not run again", func() {
+		lose := func(repeat *runtime.Repeat) error {
+			GinkgoHelper()
+			_, err := run(repeat)
+			_, ok := runtime.InterruptionOf(err)
+			Expect(ok).To(BeTrue(), "the run should end with an interruption, got %v", err)
+			return err
+		}
+		// The node does not answer: a deletion is recorded and never confirmed.
+		neverConfirmed := func() *atomic.Int32 {
+			var forced atomic.Int32
+			fakeClientset.PrependReactor("delete", "pods", func(action k8stesting.Action) (bool, apiruntime.Object, error) {
+				if grace := action.(k8stesting.DeleteActionImpl).DeleteOptions.GracePeriodSeconds; grace != nil && *grace == 0 {
+					forced.Add(1)
+				}
+				return true, nil, nil
+			})
+			return &forced
+		}
+		podUID := func() string {
+			pod, err := fakeClientset.CoreV1().Pods(namespace).Get(ctx, handle, metav1.GetOptions{})
+			if apierrors.IsNotFound(err) {
+				return ""
+			}
+			Expect(err).ToNot(HaveOccurred())
+			return string(pod.UID)
+		}
+
+		It("has its lost pod deleted, and is dead once the pod has left the API", func() {
+			lost := lose(nil)
+			Expect(runtime.ConfirmLostRunDead(ctx, lost)).To(Succeed())
+			Expect(podUID()).To(BeEmpty(), "the lost run's pod is gone")
+			Expect(runtime.ConfirmLostRunDead(ctx, lost)).To(Succeed(), "asked again, there is nothing to wait for")
+		})
+
+		It("may be alive when its pod has not ended and does not leave the API, and the pod is not forced away", func() {
+			lost := lose(nil)
+			forced := neverConfirmed()
+
+			err := runtime.ConfirmLostRunDead(ctx, lost)
+			Expect(errors.Is(err, runtime.ErrEarlierRunMayBeAlive)).To(BeTrue(), "got %v", err)
+			Expect(err).To(MatchError(ContainSubstring("on node node-1, has not ended and has not left the API")))
+			Expect(forced.Load()).To(BeZero(), "the pod is never deleted with no grace")
+			Expect(podUID()).To(Equal("pod-uid-first"), "the pod is left as it is")
+			Expect(podsCreated.Load()).To(BeEquivalentTo(1), "nothing is made beside it")
+		})
+
+		It("is asked the same of a repeat's own lost pod, which a repeat's setup would leave", func() {
+			// Every command is killed by its node's shutdown.
+			executor.setExecFuncIO(func(_ io.Reader, _, _ io.Writer) error {
+				pods := fakeClientset.CoreV1().Pods(namespace)
+				pod, err := pods.Get(ctx, handle, metav1.GetOptions{})
+				Expect(err).ToNot(HaveOccurred())
+				pod.Status.Reason = "Terminated"
+				pod.Status.Conditions = []corev1.PodCondition{{
+					Type: corev1.DisruptionTarget, Status: corev1.ConditionTrue, Reason: "TerminationByKubelet",
+				}}
+				_, err = pods.UpdateStatus(ctx, pod, metav1.UpdateOptions{})
+				Expect(err).ToNot(HaveOccurred())
+				return &jetbridge.ExecExitError{ExitCode: 143}
+			})
+			lose(nil)
+			lost := lose(&runtime.Repeat{Number: 1, ID: "r1", LostNodes: []string{"node-1"}})
+			Expect(podUID()).To(Equal("pod-uid-second"))
+			forced := neverConfirmed()
+
+			err := runtime.ConfirmLostRunDead(ctx, lost)
+			Expect(errors.Is(err, runtime.ErrEarlierRunMayBeAlive)).To(BeTrue(), "got %v", err)
+			Expect(err).To(MatchError(ContainSubstring("on node node-2, has not ended and has not left the API")))
+			Expect(forced.Load()).To(BeZero())
+			Expect(podUID()).To(Equal("pod-uid-second"))
+		})
+
+		// The web that lost the step went away. The web that is finds the
+		// lost pod, being deleted, with no repeat, and asks the same.
+		It("is asked the same by a web that restarted and found the lost pod", func() {
+			lose(nil)
+			pods := fakeClientset.CoreV1().Pods(namespace)
+			pod, err := pods.Get(ctx, handle, metav1.GetOptions{})
+			Expect(err).ToNot(HaveOccurred())
+			deleting := metav1.Now()
+			pod.DeletionTimestamp = &deleting
+			_, err = pods.Update(ctx, pod, metav1.UpdateOptions{})
+			Expect(err).ToNot(HaveOccurred())
+			forced := neverConfirmed()
+
+			lost := lose(nil)
+			Expect(podsCreated.Load()).To(BeEquivalentTo(1), "the web that restarted makes no pod")
+			err = runtime.ConfirmLostRunDead(ctx, lost)
+			Expect(errors.Is(err, runtime.ErrEarlierRunMayBeAlive)).To(BeTrue(), "got %v", err)
+			Expect(forced.Load()).To(BeZero())
+			Expect(podUID()).To(Equal("pod-uid-first"))
+		})
+
+		It("does not wait when the build is aborted", func() {
+			lost := lose(nil)
+			neverConfirmed()
+			aborted, abort := context.WithCancel(ctx)
+			abort()
+
+			err := runtime.ConfirmLostRunDead(aborted, lost)
+			Expect(errors.Is(err, context.Canceled)).To(BeTrue(), "got %v", err)
+		})
+	})
+
 	It("says an input was lost when the new pod cannot fetch the step's inputs, and runs nothing", func() {
 		interruptFirstRun()
 		fetchFails.Store(true)
