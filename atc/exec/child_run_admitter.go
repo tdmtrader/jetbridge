@@ -54,6 +54,14 @@ type ChildRunRequest struct {
 	Inputs map[string]atc.RunInputSource
 
 	InputDigest string
+
+	// Readmission is 0 for the call's first child run and n for the nth run
+	// admitted in place of one that was interrupted (atc.RunInterruption).
+	// It is part of the call's identity: the same node asking twice with
+	// the same Readmission re-attaches, and each Readmission is a run of
+	// its own. A step asks for one only after it has observed the run
+	// before it terminal, so one child of a call runs at a time.
+	Readmission int
 }
 
 // ChildRun is the admitted run, in the terms the step reports it in.
@@ -84,6 +92,9 @@ type ChildRunStatus struct {
 	Number                int
 	Status                atc.RunStatus
 	CancellationRequested bool
+	// Interruption is set on a child run that ended errored because step
+	// pods were lost with their nodes, and for no other reason.
+	Interruption *atc.RunInterruption
 }
 
 // Terminal reports whether the child run has finished.

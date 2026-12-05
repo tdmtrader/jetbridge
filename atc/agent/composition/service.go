@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 
 	"github.com/concourse/concourse/atc"
 	"github.com/concourse/concourse/atc/runs"
@@ -28,6 +29,10 @@ type Request struct {
 	// InputDigest is the sealed inputs of the call, recorded on first
 	// admission and verified on every later one. Never part of the key.
 	InputDigest string
+
+	// Readmission is 0 for the call's first Run and n for the nth Run
+	// admitted in place of one that was interrupted. Part of the key.
+	Readmission int
 }
 
 // Result is what the caller gets back: the child run, and whether this call
@@ -55,7 +60,9 @@ func NewService(admitter runs.Admitter) *Service {
 }
 
 // Admit admits a child run for the request's call identity, or re-attaches to
-// the one already admitted for it.
+// the one already admitted for it. The identity is (build_id, plan_id) and,
+// for a Run admitted in place of an interrupted one, which readmission it is:
+// each is one iteration of the call, in composition_iterations by ordinal.
 //
 // There is exactly one dedup path and it is core's: the
 // versioned port keys the invocation on ContractKey(build_id, plan_id), scoped
@@ -75,13 +82,35 @@ func (s *Service) Admit(ctx context.Context, req Request) (Result, error) {
 	}
 	defer tx.Rollback()
 
+	// A Run admitted in place of an interrupted one is the call's next
+	// iteration, and there is none without the one before it. The caller
+	// asks only once it has seen that one end; this is the half of that
+	// rule this package can see in its own tables.
+	if req.Readmission > 0 {
+		var recorded bool
+		err := tx.QueryRowContext(ctx, `
+			SELECT EXISTS (
+				SELECT 1 FROM composition_iterations i
+				JOIN composition_calls c ON c.id = i.call_id
+				WHERE c.build_id = $1 AND c.plan_id = $2 AND i.ordinal = $3
+			)
+		`, req.BuildID, string(req.PlanID), req.Readmission).Scan(&recorded)
+		if err != nil {
+			return Result{}, err
+		}
+		if !recorded {
+			return Result{}, fmt.Errorf("readmission %d of a call that has no run %d: build %d, plan %s",
+				req.Readmission, req.Readmission, req.BuildID, req.PlanID)
+		}
+	}
+
 	run, replayed, err := s.admitter.AdmitVersionedRun(ctx, tx, runs.Admission{
 		Template:  req.Template,
 		Params:    req.Params,
 		Inputs:    req.Inputs,
 		Principal: req.Principal,
 
-		ContractKey: ContractKey(req.BuildID, req.PlanID),
+		ContractKey: ReadmissionKey(req.BuildID, req.PlanID, req.Readmission),
 	})
 	if err != nil {
 		return Result{}, err
@@ -120,6 +149,28 @@ func (s *Service) Cancel(ctx context.Context, runID int, principal runs.Principa
 // through the versioned port, or one whose iteration was lost -- is repointed
 // at the admitted Run rather than allowed to refuse it.
 func (s *Service) record(ctx context.Context, tx runs.Tx, req Request, run runs.Run) error {
+	// A readmission is recorded under the call its first Run made, whose
+	// digest it must present: the call row is kept, never overwritten.
+	if req.Readmission > 0 {
+		var (
+			callID   int64
+			recorded string
+		)
+		err := tx.QueryRowContext(ctx, `SELECT id, input_digest FROM composition_calls WHERE build_id = $1 AND plan_id = $2`,
+			req.BuildID, string(req.PlanID)).Scan(&callID, &recorded)
+		if err != nil {
+			return err
+		}
+		if recorded != req.InputDigest {
+			return DigestConflictError{Recorded: recorded, Presented: req.InputDigest}
+		}
+		_, err = tx.ExecContext(ctx, `
+			INSERT INTO composition_iterations (call_id, ordinal, run_id) VALUES ($1, $2, $3)
+			ON CONFLICT (call_id, ordinal) DO UPDATE SET run_id = EXCLUDED.run_id
+		`, callID, req.Readmission+1, run.ID)
+		return err
+	}
+
 	var callID int64
 	err := tx.QueryRowContext(ctx, `
 		INSERT INTO composition_calls (build_id, plan_id, input_digest)
@@ -151,9 +202,9 @@ func (s *Service) verify(ctx context.Context, tx runs.Tx, req Request, run runs.
 	err := tx.QueryRowContext(ctx, `
 		SELECT c.input_digest, i.run_id
 		FROM composition_calls c
-		JOIN composition_iterations i ON i.call_id = c.id AND i.ordinal = 1
+		JOIN composition_iterations i ON i.call_id = c.id AND i.ordinal = $3
 		WHERE c.build_id = $1 AND c.plan_id = $2
-	`, req.BuildID, string(req.PlanID)).Scan(&recordedDigest, &recordedRunID)
+	`, req.BuildID, string(req.PlanID), req.Readmission+1).Scan(&recordedDigest, &recordedRunID)
 	if errors.Is(err, sql.ErrNoRows) || (err == nil && recordedRunID != run.ID) {
 		return s.record(ctx, tx, req, run)
 	}
