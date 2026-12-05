@@ -1,0 +1,244 @@
+package db
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/concourse/concourse/atc"
+	"github.com/concourse/concourse/atc/event"
+)
+
+// InterruptionReruns is how many reruns are created automatically for one
+// original build that was lost with a node. A rerun of a rerun counts
+// against the same original; a rerun a person made counts against nothing.
+const InterruptionReruns = 2
+
+// InterruptionRerun is what FinishInterrupted did about rerunning the build.
+type InterruptionRerun struct {
+	// Build is the rerun that was created, nil when none was.
+	Build Build
+	// NotRerun says why no rerun was created, in the words the build's log
+	// has. It is empty when a rerun was created, and when the build is one
+	// that is never rerun here and is told nothing: a build with no job, a
+	// Run's build, a build its user aborted.
+	NotRerun string
+}
+
+// interruptedFinish is a finish by an interruption, carried into the
+// transaction that writes the build's status.
+type interruptedFinish struct {
+	interruption atc.BuildInterruption
+	// optedOut is read before the transaction opens: the job's config is on
+	// another row, behind the one connection a test's pool has.
+	optedOut bool
+
+	outcome InterruptionRerun
+}
+
+// FinishInterrupted finishes a build that ended because a step's pod was
+// lost with its node and nothing could repeat the step in place. The build
+// ends errored and keeps the interruption (Interruption).
+//
+// In the same transaction, a job's build is rerun: a new build of the same
+// original, with the inputs that one had, made as a rerun a person asks for
+// is made and scheduled as one. No rerun is made
+//
+//   - for a build with no job (a one-off build, a check: a check runs again
+//     on its interval);
+//   - for a Run's build: a Run recovers as a Run, not build by build;
+//   - for a build its user aborted;
+//   - for a job that says `repeat_on_node_loss: false`;
+//   - for a job that is paused or no longer in its pipeline, or whose
+//     pipeline is paused or archived: nothing reruns it later either;
+//   - once InterruptionReruns automatic reruns of the original exist.
+//
+// Exactly one rerun is made for one interrupted build. The decision and the
+// rerun are in the transaction that completes the build, which holds the
+// build's row: a second finish waits, finds the build completed and does
+// nothing. The unique index on builds.interrupted_build_id stands behind
+// that.
+func (b *build) FinishInterrupted(interruption atc.BuildInterruption) (InterruptionRerun, error) {
+	lost := &interruptedFinish{interruption: interruption}
+
+	if b.jobID != 0 {
+		job, found, err := b.Job()
+		if err != nil {
+			return InterruptionRerun{}, err
+		}
+		if found {
+			config, err := job.Config()
+			if err != nil {
+				return InterruptionRerun{}, err
+			}
+			lost.optedOut = !config.RepeatsOnNodeLoss()
+		}
+	}
+
+	if err := b.finish(context.Background(), BuildStatusErrored, nil, lost); err != nil {
+		return InterruptionRerun{}, err
+	}
+	return lost.outcome, nil
+}
+
+// rerunInterrupted decides, inside the build's finishing transaction, whether
+// the interrupted build is rerun, creates the rerun, and says in the build's
+// log what it did.
+func (b *build) rerunInterrupted(tx Tx, lost *interruptedFinish) error {
+	if b.jobID == 0 {
+		return nil
+	}
+
+	var (
+		aborted, jobActive, jobPaused, pipelinePaused, pipelineArchived bool
+		buildRunID, payloadRunID                                        sql.NullInt64
+		originalID                                                      int
+		originalName                                                    string
+	)
+	err := tx.QueryRow(`
+		SELECT b.aborted, b.pipeline_run_id, p.pipeline_run_id,
+			j.active, j.paused, p.paused, p.archived,
+			o.id, o.name
+		FROM builds b
+		JOIN jobs j ON j.id = b.job_id
+		JOIN pipelines p ON p.id = j.pipeline_id
+		JOIN builds o ON o.id = COALESCE(b.rerun_of, b.rerun_of_old, b.id)
+		WHERE b.id = $1
+	`, b.id).Scan(&aborted, &buildRunID, &payloadRunID,
+		&jobActive, &jobPaused, &pipelinePaused, &pipelineArchived,
+		&originalID, &originalName)
+	if err != nil {
+		return err
+	}
+
+	if aborted || buildRunID.Valid || payloadRunID.Valid {
+		return nil
+	}
+
+	refuse := func(why string) error {
+		lost.outcome.NotRerun = "this build was " + lostWith(lost.interruption) + "; it is not rerun automatically: " + why
+		return b.saveInterruptionRerunEvent(tx, lost)
+	}
+
+	switch {
+	case lost.optedOut:
+		return refuse("its job says repeat_on_node_loss: false")
+	case !jobActive:
+		return refuse("its job is no longer in the pipeline")
+	case pipelineArchived:
+		return refuse("its pipeline is archived")
+	case pipelinePaused:
+		return refuse("its pipeline is paused")
+	case jobPaused:
+		return refuse("its job is paused")
+	}
+
+	var automatic int
+	err = tx.QueryRow(`
+		SELECT COUNT(*) FROM builds
+		WHERE (rerun_of = $1 OR rerun_of_old = $1) AND interrupted_build_id IS NOT NULL
+	`, originalID).Scan(&automatic)
+	if err != nil {
+		return err
+	}
+	if automatic >= InterruptionReruns {
+		chain, err := interruptedRuns(tx, originalID)
+		if err != nil {
+			return err
+		}
+		return refuse(fmt.Sprintf("build %s was already rerun automatically %d times, and its runs were lost with %s",
+			originalName, automatic, chain))
+	}
+
+	rerun, err := createRerunBuild(tx, b.conn, b.lockFactory, b.jobID, 0, originalID, map[string]any{
+		"interrupted_build_id": b.id,
+	})
+	if err != nil {
+		return err
+	}
+
+	lost.outcome.Build = rerun
+	return b.saveInterruptionRerunEvent(tx, lost)
+}
+
+// saveInterruptionRerunEvent says in the build's log, as an error at the
+// build's own origin, that the build was lost and what was done about it.
+func (b *build) saveInterruptionRerunEvent(tx Tx, lost *interruptedFinish) error {
+	message := lost.outcome.NotRerun
+	if rerun := lost.outcome.Build; rerun != nil {
+		var automatic int
+		err := tx.QueryRow(`
+			SELECT COUNT(*) FROM builds
+			WHERE (rerun_of = $1 OR rerun_of_old = $1) AND interrupted_build_id IS NOT NULL
+		`, rerun.RerunOf()).Scan(&automatic)
+		if err != nil {
+			return err
+		}
+		message = fmt.Sprintf("this build was %s; rerun %s was started automatically with the same inputs (automatic rerun %d of %d)",
+			lostWith(lost.interruption), rerun.Name(), automatic, InterruptionReruns)
+	}
+
+	return b.saveEvent(tx, event.Error{
+		Message: message,
+		Origin:  event.Origin{ID: event.OriginID(b.privatePlan.ID)},
+		Time:    time.Now().Unix(),
+		Interruption: &event.Interruption{
+			Reason:         lost.interruption.Reason,
+			Pod:            lost.interruption.Pod,
+			Node:           lost.interruption.Node,
+			CommandStarted: lost.interruption.CommandStarted,
+		},
+	})
+}
+
+// interruptedRuns names each build of an original's chain that was lost, and
+// what it was lost with, oldest first. The build finishing now is among them:
+// its interruption is already written in this transaction.
+func interruptedRuns(tx Tx, originalID int) (string, error) {
+	rows, err := tx.Query(`
+		SELECT name, COALESCE(interruption->>'reason', ''), COALESCE(interruption->>'pod', ''), COALESCE(interruption->>'node', '')
+		FROM builds
+		WHERE (id = $1 OR rerun_of = $1 OR rerun_of_old = $1) AND interruption IS NOT NULL
+		ORDER BY id
+	`, originalID)
+	if err != nil {
+		return "", err
+	}
+	defer Close(rows)
+
+	var runs []string
+	for rows.Next() {
+		var name string
+		var interruption atc.BuildInterruption
+		if err := rows.Scan(&name, &interruption.Reason, &interruption.Pod, &interruption.Node); err != nil {
+			return "", err
+		}
+		runs = append(runs, name+": "+lostTo(interruption))
+	}
+	if err := rows.Err(); err != nil {
+		return "", err
+	}
+	return strings.Join(runs, ", "), nil
+}
+
+// lostWith says what a build was lost with: "lost with node spot-1
+// (preempted)".
+func lostWith(interruption atc.BuildInterruption) string {
+	return "lost with " + lostTo(interruption)
+}
+
+func lostTo(interruption atc.BuildInterruption) string {
+	what := "its pod"
+	switch {
+	case interruption.Node != "":
+		what = "node " + interruption.Node
+	case interruption.Pod != "":
+		what = "its pod " + interruption.Pod
+	}
+	if interruption.Reason == "" {
+		return what
+	}
+	return what + " (" + interruption.Reason + ")"
+}

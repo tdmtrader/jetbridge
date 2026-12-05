@@ -266,6 +266,11 @@ func (b *onFinishBuild) Finish(status BuildStatus) error {
 	return b.Build.Finish(status)
 }
 
+func (b *onFinishBuild) FinishInterrupted(interruption atc.BuildInterruption) (InterruptionRerun, error) {
+	defer b.onFinish()
+	return b.Build.FinishInterrupted(interruption)
+}
+
 // Discard clears the in-flight tracking of a check that will never run.
 func (b *onFinishBuild) Discard() {
 	b.onFinish()

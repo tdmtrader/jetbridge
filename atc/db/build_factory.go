@@ -53,6 +53,8 @@ type BuildForAPI interface {
 	RerunOf() int
 	RerunOfName() string
 	RerunNumber() int
+	Interruption() *atc.BuildInterruption
+	InterruptedBuildID() int
 	CreatedBy() *string
 
 	IsRunning() bool

@@ -33,6 +33,23 @@ type Build struct {
 	RerunNumber          int           `json:"rerun_number,omitempty"`
 	RerunOf              *RerunOfBuild `json:"rerun_of,omitempty"`
 	CreatedBy            *string       `json:"created_by,omitempty"`
+	// Interruption is set on a build that ended errored because a step's
+	// pod was lost with its node, and says what was lost.
+	Interruption *BuildInterruption `json:"interruption,omitempty"`
+	// AutomaticRerun is true for a rerun that was created because the build
+	// it reruns ended by an interruption, and not by a person.
+	AutomaticRerun bool `json:"automatic_rerun,omitempty"`
+}
+
+// BuildInterruption is the loss of a step's pod that ended a build: the
+// interruption its error event carries, kept on the build.
+type BuildInterruption struct {
+	// Reason is pod_deleted, evicted, node_lost or preempted.
+	Reason string `json:"reason"`
+	Pod    string `json:"pod,omitempty"`
+	Node   string `json:"node,omitempty"`
+	// CommandStarted is false only when nothing of the step's command ran.
+	CommandStarted bool `json:"command_started"`
 }
 
 type RerunOfBuild struct {

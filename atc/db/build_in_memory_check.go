@@ -234,7 +234,11 @@ func (b *inMemoryCheckBuildForApi) Events(from uint) (EventSource, error) {
 func (b *inMemoryCheckBuildForApi) RerunOf() int        { return 0 }
 func (b *inMemoryCheckBuildForApi) RerunOfName() string { return "" }
 func (b *inMemoryCheckBuildForApi) RerunNumber() int    { return 0 }
-func (b *inMemoryCheckBuildForApi) ReapTime() time.Time { return time.Time{} }
+func (b *inMemoryCheckBuildForApi) Interruption() *atc.BuildInterruption {
+	return nil
+}
+func (b *inMemoryCheckBuildForApi) InterruptedBuildID() int { return 0 }
+func (b *inMemoryCheckBuildForApi) ReapTime() time.Time     { return time.Time{} }
 func (b *inMemoryCheckBuildForApi) Job() (Job, bool, error) {
 	return nil, false, errors.New("not implemented for in memory build")
 }
@@ -414,6 +418,13 @@ func (b *inMemoryCheckBuild) AcquireTrackingLock(logger lager.Logger, interval t
 	}
 
 	return lock, true, nil
+}
+
+// FinishInterrupted finishes the check errored. A check keeps no build row
+// to record the interruption on and is never rerun: it runs again on its
+// interval.
+func (b *inMemoryCheckBuild) FinishInterrupted(atc.BuildInterruption) (InterruptionRerun, error) {
+	return InterruptionRerun{}, b.Finish(BuildStatusErrored)
 }
 
 func (b *inMemoryCheckBuild) Finish(status BuildStatus) error {
