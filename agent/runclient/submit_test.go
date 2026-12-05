@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -214,6 +215,28 @@ func TestSubmitCredentialStates(t *testing.T) {
 		again, err := p.client(t).Submit(bounded(t), testWorkload("implement"), ws.options(p))
 		if err != nil || !again.Ready || again.RunID != result.RunID || handoffs.Load() != 1 {
 			t.Fatalf("a ready Run was handed off again: %+v %v %d", again, err, handoffs.Load())
+		}
+	})
+	t.Run("a worker that is not ready costs nothing and the same command retries", func(t *testing.T) {
+		p := newPlatform(t, "outcome")
+		ws := newTestWorkspace(t, "first")
+		p.Schedule(t, p.team, testTemplate, "outcome")
+		p.ProducerUnready(p.team, true)
+		handoffs := countHandoffs(t, p, nil)
+		result, err := p.client(t).Submit(bounded(t), testWorkload("implement"), ws.options(p))
+		if !errors.Is(err, ErrCredentialNotClaimed) || result.Ready || result.State != "available" || result.RunID < 1 {
+			t.Fatalf("an unready worker was not reported as unclaimed: %+v %v", result, err)
+		}
+		if _, attempts := p.Delivered(result.RunID); handoffs.Load() != 1 || attempts != 0 {
+			t.Fatalf("an unready worker was sent something: %d handoffs, %d deliveries", handoffs.Load(), attempts)
+		}
+		p.ProducerUnready(p.team, false)
+		again, err := p.client(t).Submit(bounded(t), testWorkload("implement"), ws.options(p))
+		if err != nil || !again.Ready || again.RunID != result.RunID {
+			t.Fatalf("the same command did not complete the handoff: %+v %v", again, err)
+		}
+		if delivered, attempts := p.Delivered(result.RunID); handoffs.Load() != 2 || attempts != 1 || string(delivered) != `{"synthetic-auth":true}` {
+			t.Fatalf("the retried handoff: %d handoffs, %d deliveries, %q", handoffs.Load(), attempts, delivered)
 		}
 	})
 	t.Run("claimed is never retried", func(t *testing.T) {
