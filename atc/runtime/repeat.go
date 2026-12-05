@@ -163,3 +163,31 @@ func LostRunRepeat(err error) int {
 	}
 	return max(counted.LostRunRepeat(), 0)
 }
+
+type earlierRunsAnswerKey struct{}
+
+// WithEarlierRunsAnswer is ctx under which a runtime says when it has
+// answered what the earlier runs of a step left (EarlierRunsAnswered), and a
+// func that reports whether it has.
+//
+// A step that a web before this one may have run is run again from the top,
+// and its runtime looks for a pod of an earlier run before it makes one. A
+// step that ends before the runtime got that far has asked about no pod: the
+// engine learns it here, and does not rerun the build beside a pod nobody
+// looked for.
+//
+// The answer is the one step's. A step run inside it is given its own.
+func WithEarlierRunsAnswer(ctx context.Context) (context.Context, func() bool) {
+	answered := new(atomic.Bool)
+	return context.WithValue(ctx, earlierRunsAnswerKey{}, answered), answered.Load
+}
+
+// EarlierRunsAnswered records, for the step ctx runs, that its runtime has
+// answered what the step's earlier runs left: it found none, it found one
+// and follows it, or it found one that was lost and says so with an
+// interruption. A look that was cut short is no answer.
+func EarlierRunsAnswered(ctx context.Context) {
+	if answered, ok := ctx.Value(earlierRunsAnswerKey{}).(*atomic.Bool); ok {
+		answered.Store(true)
+	}
+}

@@ -224,8 +224,13 @@ func newContainer(
 }
 
 func (c *Container) Run(ctx context.Context, spec runtime.ProcessSpec, io runtime.ProcessIO) (_ runtime.Process, retErr error) {
-	// An interruption leaves carrying the way to show the run dead (lostRun).
-	defer func() { retErr = c.lostRun(retErr) }()
+	// An interruption leaves carrying the way to show the run dead (lostRun),
+	// and a Run that got as far as a process or a pod's interruption has
+	// answered what the step's earlier runs left (earlier_run.go).
+	defer func() {
+		retErr = c.lostRun(retErr)
+		answerEarlierRuns(ctx, retErr)
+	}()
 
 	if c.checkStart != nil {
 		if err := c.checkStart(ctx); err != nil {
@@ -291,24 +296,24 @@ func (c *Container) Run(ctx context.Context, spec runtime.ProcessSpec, io runtim
 			}
 		}
 		existingPod, getErr := c.clientset.CoreV1().Pods(c.config.Namespace).Get(ctx, podName, metav1.GetOptions{})
-		needsCreate := getErr != nil // pod doesn't exist
-		if getErr == nil && !c.lookedUp && !podTerminal(existingPod) {
-			// A live pod this Run reuses may be a repeat's, made by a web
-			// before this one: its step directory is the step's.
-			c.followStepDirectory(existingPod.Annotations)
-			// And its number is that run's. A check's pause pod is reused by
-			// every check after the one it was made for, and says nothing
-			// of this one.
-			if c.containerSpec.Type != db.ContainerTypeCheck {
-				c.noteRunFound(existingPod.Labels)
-			}
-		}
-		// A step with a params Secret makes one only for a pod that is not
-		// there: replacing it under a live pod whose read merely failed could
-		// take it from that pod's main container before it starts.
-		if getErr != nil && !apierrors.IsNotFound(getErr) && c.hasStepEnvSecret() && !c.lookedUp {
+		// Only a pod the API says is not there is made. A read that failed
+		// for any other reason says nothing of the pod: taken for a pod that
+		// is gone, a healthy pause pod would be listed as an earlier run's
+		// and reported lost, a pause pod would be made over it, and a params
+		// Secret would be replaced under its main container before it
+		// starts. The error is the step's, and a transient one is tried
+		// again.
+		if getErr != nil && !apierrors.IsNotFound(getErr) {
 			err = wrapIfTransient(fmt.Errorf("reading the step's pod %q: %w", podName, getErr))
 			return nil, err
+		}
+		needsCreate := getErr != nil // the pod does not exist
+		if getErr == nil && !c.lookedUp && !podTerminal(existingPod) {
+			// A live pod this Run reuses may be a repeat's, made by a web
+			// before this one: its step directory is the step's, and its
+			// number is that run's (never a check's: noteRunFound).
+			c.followStepDirectory(existingPod.Annotations)
+			c.noteRunFound(existingPod.Labels)
 		}
 
 		// A looked-up Container (fly hijack/intercept) carries no
@@ -479,7 +484,13 @@ func (c *Container) bindVolumesToPod(podName string) {
 
 func (c *Container) Attach(ctx context.Context, processID string, io runtime.ProcessIO) (runtime.Process, error) {
 	process, err := c.attach(ctx, processID, io)
-	return process, c.lostRun(err)
+	err = c.lostRun(err)
+	if process != nil {
+		// A step that is attached to has found its earlier run. An attach
+		// that failed sends the step to Run, which answers.
+		answerEarlierRuns(ctx, err)
+	}
+	return process, err
 }
 
 func (c *Container) attach(ctx context.Context, processID string, io runtime.ProcessIO) (runtime.Process, error) {
@@ -538,9 +549,7 @@ func (c *Container) attach(ctx context.Context, processID string, io runtime.Pro
 	// on web restart. Check the pod annotation for a persisted exit status.
 	if c.executor != nil {
 		c.followStepDirectory(pod.Annotations)
-		if c.containerSpec.Type != db.ContainerTypeCheck {
-			c.noteRunFound(pod.Labels)
-		}
+		c.noteRunFound(pod.Labels)
 		// No annotation means the exec has not completed. The error makes
 		// the engine fall through to Run(), which detects the existing pod
 		// and re-execs the command.

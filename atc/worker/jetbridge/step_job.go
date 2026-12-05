@@ -339,7 +339,7 @@ func (c *Container) createStepJob(ctx context.Context, job *batchv1.Job, allowan
 				return false, nil
 			}
 			logger.Info("replacing-finished-step-job")
-			if err := c.replaceFinishedStepJob(ctx); err != nil {
+			if err := c.replaceFinishedStepJob(ctx, existing.UID); err != nil {
 				return false, err
 			}
 			continue
@@ -384,7 +384,10 @@ func (c *Container) createStepJob(ctx context.Context, job *batchv1.Job, allowan
 		if publish != nil {
 			publish()
 		}
-		patch := []byte(`{"spec":{"suspend":false}}`)
+		// The Job that is started is the one made and looked beside above:
+		// the patch names its UID, and the API server refuses it for a Job
+		// of this name that is another.
+		patch := []byte(fmt.Sprintf(`{"metadata":{"uid":%q},"spec":{"suspend":false}}`, string(created.UID)))
 		if _, err := c.clientset.BatchV1().Jobs(c.config.Namespace).Patch(ctx, job.Name, types.MergePatchType, patch, metav1.PatchOptions{}); err != nil {
 			return false, fmt.Errorf("unsuspend step job: %w", err)
 		}
@@ -423,14 +426,12 @@ func (c *Container) stepJobDone(ctx context.Context, existing *batchv1.Job) (boo
 	return existing.Spec.Suspend != nil && *existing.Spec.Suspend, nil
 }
 
-// replaceFinishedStepJob deletes the finished Job and waits for its name and
-// its pod to be gone, so the pod that follows is a new one and the name is
-// free.
-func (c *Container) replaceFinishedStepJob(ctx context.Context) error {
-	c.mu.RLock()
-	uid := c.jobUID
-	c.mu.RUnlock()
-	if err := deleteStepJob(ctx, c.clientset, c.config.Namespace, c.podName, ""); err != nil {
+// replaceFinishedStepJob deletes the finished Job and waits for it and its
+// pod to be gone, so the pod that follows is a new one and the name is free.
+// uid is the Job that was judged finished, and only that Job is deleted: one
+// made under the name since was judged by nobody.
+func (c *Container) replaceFinishedStepJob(ctx context.Context, uid types.UID) error {
+	if err := deleteStepJob(ctx, c.clientset, c.config.Namespace, c.podName, uid); err != nil {
 		return err
 	}
 	c.mu.Lock()
@@ -438,8 +439,8 @@ func (c *Container) replaceFinishedStepJob(ctx context.Context) error {
 	c.mu.Unlock()
 	deadline := time.Now().Add(time.Minute)
 	for {
-		_, err := c.clientset.BatchV1().Jobs(c.config.Namespace).Get(ctx, c.podName, metav1.GetOptions{})
-		jobGone := apierrors.IsNotFound(err)
+		job, err := c.clientset.BatchV1().Jobs(c.config.Namespace).Get(ctx, c.podName, metav1.GetOptions{})
+		jobGone := apierrors.IsNotFound(err) || (err == nil && job.UID != uid)
 		if err != nil && !jobGone {
 			return fmt.Errorf("waiting for the finished step job to go: %w", err)
 		}
