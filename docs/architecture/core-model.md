@@ -123,6 +123,11 @@ Completion, under the run lock, whenever a run build finishes:
    exact executions, left a lost run that may be alive writes that too, in
    the same record, marked as ended otherwise when it is not an interrupted
    run. So does one with a build whose record does not say either way.
+   A build says it on its own row (`builds.lost_run_may_be_alive`), written
+   when a step of it says so and not with its status, so a build that
+   succeeded, was aborted or was finished by the run's cancellation says it
+   as one ended by an interruption does. An errored build that was aborted
+   is not one an interruption ended.
 
 A run is never continued, its steps are never repeated in place and its
 builds are never rerun automatically. An interrupted run is recovered by a
@@ -134,7 +139,10 @@ command or a job of its template says `repeat_on_node_loss: false`.
 A lost run that may be alive holds whatever ended the run. A gate, the
 queue's compose and land, a waited `run_pipeline` step and `attempts:` over
 one all read it before they admit anything in the run's place, and admit
-nothing: the queue pauses, and the step fails and tells its build.
+nothing: the queue pauses, and the step fails and tells its build. A waited
+step whose wait is cut short asks its child to stop and looks at it until it
+ends, for ten seconds: a child not seen to end is told to the build the same
+way. A run that succeeded goes on as a succeeded run; it keeps the record.
 
 A run build cannot end while an execution of it has no closure. One that
 ended errored over such an execution asks, at its finish, whether the
@@ -146,7 +154,9 @@ minutes is closed as lost too, and its run says a lost run may be alive. An
 outcome the node delivers afterwards is refused: the closure is immutable
 (ADR-0017). When every execution the build ended over turns out to have an
 outcome on its node, nothing is lost and the build is not finished: the
-tracker runs its plan again and the step takes the real outcome.
+tracker runs its plan again and the step takes the real outcome. A build
+aborted while that asking waits is finished aborted: the asking stops on the
+abort, and the abort is read again before the terminal write.
 
 The landing queue applies the same rule to its other Runs with one
 difference. An interrupted compose Run is composed again, at most twice for

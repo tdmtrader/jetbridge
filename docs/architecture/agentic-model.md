@@ -64,9 +64,14 @@ Build ─ step ──▶ Composition call ──1:n──▶ Composition iterati
   before it terminal, so one child of a call runs at a time, and at most
   three iterations exist.
   Under `attempts:` each attempt is a call of its own, but the two
-  readmissions are the step's, counted across its attempts; and a child run
+  readmissions are the step's, counted across its attempts and for that
+  step alone, whatever template its siblings run; and a child run
   that says a lost run of it may be alive ends the attempts, whatever its
   status.
+  A step that would admit no further run asks for the existing run only
+  (`Request.ExistingOnly`): the next iteration if it is recorded, `Absent`
+  if not, and nothing is admitted. The budget limits admission, never
+  re-attachment.
 
 ## Invariants the store enforces
 
