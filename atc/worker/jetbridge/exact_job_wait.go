@@ -623,10 +623,11 @@ func (p *jobProcess) reportLedgerOutcome(ctx context.Context, classified executi
 // pod. The answer of a resource command comes with it, from the node's answer
 // directory, as on every other path.
 //
-// It reports only what is proven. The node asked is the one the Run pinned
-// the execution to, and it must still be that node; the outcome must be this
-// execution's, recorded on that node for this Job's process. With no pinned
-// node, a node that is gone or replaced, a ledger that does not answer, or
+// It reports only what is proven. The node asked is the one the Run bound
+// the execution to before its pod existed (boundExecutionNode: a pinned
+// execution's node, or a capture's), and it must still be that node; the
+// outcome must be this execution's, recorded on that node for this Job's
+// process. With no such node, a node that is gone or replaced, a ledger that does not answer, or
 // any classification but a closed outcome, it reports nothing and the Job is
 // handled as before: followed if its pod appears, unresolved and kept if not.
 func (p *jobProcess) reportOutcomeWithoutPod(ctx context.Context) (runtime.ProcessResult, bool, error) {
@@ -636,7 +637,7 @@ func (p *jobProcess) reportOutcomeWithoutPod(ctx context.Context) (runtime.Proce
 	}
 	logger := lagerctx.FromContext(ctx).Session("exact-step-job-without-pod", lager.Data{"job": p.jobName, "job-uid": string(e.jobUID)})
 	control := e.control.control
-	pinned := control.Node
+	pinned := boundExecutionNode(control)
 	if pinned == nil || p.container.outputControls == nil {
 		return runtime.ProcessResult{}, false, nil
 	}

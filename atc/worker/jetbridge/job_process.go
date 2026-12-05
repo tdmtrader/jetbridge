@@ -61,6 +61,9 @@ type jobProcess struct {
 	// to another node; followPod then hands it back with errExactRelocate
 	// once it has waited relocationGrace.
 	relocatable func(*corev1.Pod) bool
+	// sidecarFollows is every sidecar log follow this process started, over
+	// all of its Jobs (closeSidecarLogs).
+	sidecarFollows sync.WaitGroup
 }
 
 func newJobProcess(id string, container *Container, pio runtime.ProcessIO) *jobProcess {
@@ -103,6 +106,9 @@ func (p *jobProcess) wait(ctx context.Context) (runtime.ProcessResult, error) {
 	})
 	var spanErr error
 	defer func() { tracing.End(span, spanErr) }()
+	// Deferred before the log follows are, so it runs after they are
+	// cancelled.
+	defer p.closeSidecarLogs()
 
 	if p.exact != nil {
 		result, err := p.waitExact(lagerctx.NewContext(ctx, logger))
@@ -400,7 +406,9 @@ func (p *jobProcess) sidecarLogWriters() (map[string]io.Writer, error) {
 
 // streamLogs follows main's log into w and each sidecar's into its writer,
 // and reports what main's follow delivered. Sidecars are native sidecars, so
-// their streams end when the pod does.
+// their streams end when the pod does, which the kubelet sees to once main
+// has exited: the step waits for them only sidecarLogGrace, and a follow
+// still open then ends with ctx.
 func (p *jobProcess) streamLogs(ctx context.Context, podName string, w io.Writer, sidecarWriters map[string]io.Writer) logFollow {
 	if w == nil {
 		return logFollow{}
@@ -408,7 +416,9 @@ func (p *jobProcess) streamLogs(ctx context.Context, podName string, w io.Writer
 	var sidecars sync.WaitGroup
 	for name, writer := range sidecarWriters {
 		sidecars.Add(1)
+		p.sidecarFollows.Add(1)
 		go func(name string, writer io.Writer) {
+			defer p.sidecarFollows.Done()
 			defer sidecars.Done()
 			followContainerLogs(ctx, p.clientset, p.config.Namespace, podName, name, writer, p.processIO.Stderr)
 		}(name, writer)
@@ -416,6 +426,26 @@ func (p *jobProcess) streamLogs(ctx context.Context, podName string, w io.Writer
 	follow := followContainerLogs(ctx, p.clientset, p.config.Namespace, podName, mainContainerName, w, p.processIO.Stderr)
 	waitWithGrace(&sidecars, sidecarLogGrace)
 	return follow
+}
+
+// closeSidecarLogs closes each sidecar's writer once Wait is over and no
+// follow can write to it again. The engine's writer holds an unterminated
+// last line back until it is closed (closeSidecarWriter), so without this a
+// sidecar's last line never reaches the build log. It is done once per Wait
+// rather than by each follow, because an exact execution whose pod is
+// replaced or moved follows the sidecars of more than one pod into the same
+// writers. Every follow's context is cancelled by the time Wait returns; one
+// that still has not ended keeps its writer open rather than have it closed
+// under a write.
+func (p *jobProcess) closeSidecarLogs() {
+	if p.container == nil || !waitWithGrace(&p.sidecarFollows, sidecarFlushGrace) {
+		return
+	}
+	for _, sidecar := range p.container.containerSpec.Sidecars {
+		if w := p.processIO.SidecarWriters[sidecar.Name]; w != nil {
+			closeSidecarWriter(w)
+		}
+	}
 }
 
 // logFollow is what one container's log follow delivered: how many bytes of

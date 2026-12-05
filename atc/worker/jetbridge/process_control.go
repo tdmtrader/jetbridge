@@ -707,7 +707,7 @@ func (c *Container) captureStepDirectoryOf(ctx context.Context) string {
 		return ""
 	}
 
-	pod, err := c.clientset.CoreV1().Pods(c.config.Namespace).Get(ctx, c.podName, metav1.GetOptions{})
+	pod, err := c.stepPod(ctx)
 	if err != nil {
 		return ""
 	}
@@ -715,13 +715,44 @@ func (c *Container) captureStepDirectoryOf(ctx context.Context) string {
 	return pod.Annotations[captureStepAnnotation]
 }
 
+// captureNodeName is the node whose ledger answers for this step's source:
+// the node its pod is on, or, when the pod is gone or was never bound, the
+// node the Run bound the execution to before any pod existed. "" when
+// neither says, which the classifier refuses.
 func (c *Container) captureNodeName(ctx context.Context) string {
-	pod, err := c.clientset.CoreV1().Pods(c.config.Namespace).Get(ctx, c.podName, metav1.GetOptions{})
-	if err != nil {
-		return ""
+	if pod, err := c.stepPod(ctx); err == nil && pod.Spec.NodeName != "" {
+		return pod.Spec.NodeName
 	}
+	if bound := boundExecutionNode(c.containerSpec.ExecutionControl); bound != nil {
+		return bound.Name
+	}
+	return ""
+}
 
-	return pod.Spec.NodeName
+// stepPod reads the pod this container's step runs in: the pause pod of the
+// step's name, or under the job step runtime its Job's pod.
+func (c *Container) stepPod(ctx context.Context) (*corev1.Pod, error) {
+	name, err := c.resolvePodName(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return c.clientset.CoreV1().Pods(c.config.Namespace).Get(ctx, name, metav1.GetOptions{})
+}
+
+// boundExecutionNode is the node an exact execution was bound to before its
+// pod existed, or nil for one the scheduler places: the node the Run pinned
+// it to, or the node its capture's step directory is on. An envelope naming
+// both names the same node (runtime.ExecutionControl.Validate).
+func boundExecutionNode(control *runtime.ExecutionControl) *runtime.ExecutionNode {
+	switch {
+	case control == nil:
+		return nil
+	case control.Node != nil:
+		return control.Node
+	case control.Capture != nil && control.Capture.Node != "":
+		return &runtime.ExecutionNode{Name: control.Capture.Node, UID: control.Capture.NodeUID}
+	}
+	return nil
 }
 
 // captureClassifier is a read of the output ledger. It is its own small

@@ -370,13 +370,24 @@ func (t *podEventTracker) emitPodLifecycleEvents(ctx context.Context, pod *corev
 }
 
 // failedInitContainer reports the first init container that terminated
-// non-zero, which is the step's own setup failing rather than the pause pod
-// being taken away from it.
+// non-zero, which is the step's own setup failing rather than the step's pod
+// being taken away from it. A native sidecar is not one: it is an init
+// container only in the pod spec (step_job.go), runs beside the command, and
+// is ended by the kubelet when the pod is, usually non-zero.
 func failedInitContainer(pod *corev1.Pod) (name string, exitCode int32, failed bool) {
 	if pod == nil {
 		return "", 0, false
 	}
+	sidecars := map[string]bool{}
+	for _, init := range pod.Spec.InitContainers {
+		if init.RestartPolicy != nil && *init.RestartPolicy == corev1.ContainerRestartPolicyAlways {
+			sidecars[init.Name] = true
+		}
+	}
 	for _, cs := range pod.Status.InitContainerStatuses {
+		if sidecars[cs.Name] {
+			continue
+		}
 		if cs.State.Terminated != nil && cs.State.Terminated.ExitCode != 0 {
 			return cs.Name, cs.State.Terminated.ExitCode, true
 		}
