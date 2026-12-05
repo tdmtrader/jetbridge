@@ -182,6 +182,10 @@ func (c *Container) prepareRepeat(ctx context.Context) error {
 	if err != nil {
 		return repeatNotStarted(fmt.Errorf("%w: %w", runtime.ErrEarlierRunMayBeAlive, err))
 	}
+	// Every earlier run is known dead. The step is told, so that it does not
+	// ask about them again when it ends: by then the repeat's Job or pod
+	// stands under the step's name, and would be taken for the lost one.
+	runtime.LostRunsDisposed(ctx)
 	c.removeStaleStepDirs(ctx, logger, earlier)
 	keepOff, err := c.nodesToKeepOff(ctx, logger)
 	if err != nil {
@@ -250,7 +254,12 @@ func (c *Container) lostRun(err error) error {
 // (awaitInterruptedPodDead): the same deletion, the same wait and the same
 // refusal as a repeat's setup, for a step with no repeat to come. It can
 // hold the end of a step for interruptedRunGrace when the pod neither ends
-// nor leaves the API. Asked again, it finds nothing and returns at once.
+// nor leaves the API.
+//
+// It asks by the step's name, so it must not be asked once a repeat of the
+// step has been set up: the repeat's Job or pod then stands under that name.
+// A repeat's setup says when it has disposed of the earlier runs
+// (runtime.LostRunsDisposed), and the step asks about none of them after.
 func (c *Container) confirmLostRunDead(ctx context.Context) error {
 	logger := lagerctx.FromContext(ctx).Session("confirm-lost-run-dead", lager.Data{"handle": c.handle})
 	if _, err := c.discardInterruptedRun(ctx, logger, true); err != nil {

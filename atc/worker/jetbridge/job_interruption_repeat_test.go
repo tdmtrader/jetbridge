@@ -812,3 +812,102 @@ func TestARepeatDeletesTheEarlierRunsStepDirectoriesFromALostNodeThatAnswers(t *
 		}
 	})
 }
+
+// A repeat's Job takes the lost run's name. The lost run's error can show
+// that run dead (ConfirmLostRunDead), and it asks by that name: asked once
+// the repeat stands there, it would take the repeat's Job, and the record of
+// the finished command with it, for the lost run. So the setup of a repeat
+// says when it has disposed of the earlier runs, and the step asks about none
+// of them afterwards (exec.repeatInterruptedRuns).
+func TestARepeatsSetupSaysItDisposedOfTheEarlierRuns(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("a repeat set up over a dead run says so, and its finished Job stays", func(t *testing.T) {
+		clientset := fake.NewSimpleClientset()
+		jobsMade := 0
+		jobControllerDouble(clientset, func(job *batchv1.Job) *corev1.Pod {
+			jobsMade++
+			if jobsMade == 1 {
+				pod := terminatedJobPod(job.Name+"-first", 143)
+				pod.Status.Reason = "Shutdown"
+				return pod
+			}
+			pod := terminatedJobPod(job.Name+"-again", 0)
+			pod.Spec.NodeName = "node-2"
+			return pod
+		})
+		spec := runtime.ContainerSpec{Dir: "/tmp/build/task"}
+		io := runtime.ProcessIO{Stdout: &bytes.Buffer{}, Stderr: &bytes.Buffer{}}
+		command := runtime.ProcessSpec{ID: "task", Path: "sh", Args: []string{"-c", "make"}}
+
+		first := jobRuntimeContainer(t, clientset, db.ContainerTypeTask, spec)
+		process, err := runtime.AttachOrRun(ctx, first, command, io)
+		if err != nil {
+			t.Fatalf("first run: %v", err)
+		}
+		if _, err = process.Wait(ctx); err == nil {
+			t.Fatal("the first run was not lost")
+		}
+		var confirmer runtime.LostRunConfirmer
+		if !errors.As(err, &confirmer) {
+			t.Fatalf("the lost run's error %v cannot show its run dead", err)
+		}
+
+		spec.Repeat = repeatOf(1, "node-1")
+		again := jobRuntimeContainer(t, clientset, db.ContainerTypeTask, spec)
+		repeatCtx, disposal := runtime.WithLostRunsDisposal(ctx)
+		if err := again.prepareRepeat(repeatCtx); err != nil {
+			t.Fatalf("prepareRepeat: %v", err)
+		}
+		if !disposal.Disposed() {
+			t.Fatal("the repeat's setup did not say it disposed of the earlier run")
+		}
+		process, err = runtime.AttachOrRun(repeatCtx, again, command, io)
+		if err != nil {
+			t.Fatalf("the repeat: %v", err)
+		}
+		if result, err := process.Wait(repeatCtx); err != nil || result.ExitStatus != 0 {
+			t.Fatalf("the repeat = (exit %d, %v), want exit 0", result.ExitStatus, err)
+		}
+		if _, err := clientset.BatchV1().Jobs("test-ns").Get(ctx, again.podName, metav1.GetOptions{}); err != nil {
+			t.Fatalf("the repeat's finished Job: %v", err)
+		}
+	})
+
+	t.Run("a repeat that was refused says nothing", func(t *testing.T) {
+		grace := interruptedRunGrace
+		interruptedRunGrace = 200 * time.Millisecond
+		defer func() { interruptedRunGrace = grace }()
+
+		clientset := fake.NewSimpleClientset(readyNode("node-1", nil), readyNode("node-2", nil))
+		container := jobRuntimeContainer(t, clientset, db.ContainerTypeTask, runtime.ContainerSpec{Dir: "/d", Repeat: repeatOf(1, "node-1")})
+		stuck := terminatedJobPod("lost-pod", 0)
+		stuck.Namespace = "test-ns"
+		stuck.Labels = map[string]string{jobNameLabelKey: container.podName}
+		stuck.Status = corev1.PodStatus{Phase: corev1.PodRunning}
+		deleting := metav1.Now()
+		stuck.DeletionTimestamp = &deleting
+		if _, err := clientset.CoreV1().Pods("test-ns").Create(ctx, stuck, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		repeatCtx, disposal := runtime.WithLostRunsDisposal(ctx)
+		if err := container.prepareRepeat(repeatCtx); !errors.Is(err, runtime.ErrEarlierRunMayBeAlive) {
+			t.Fatalf("prepareRepeat = %v, want a refusal", err)
+		}
+		if disposal.Disposed() {
+			t.Fatal("a refused repeat said it disposed of the earlier run")
+		}
+	})
+
+	t.Run("a first run says nothing", func(t *testing.T) {
+		clientset := fake.NewSimpleClientset()
+		container := jobRuntimeContainer(t, clientset, db.ContainerTypeTask, runtime.ContainerSpec{Dir: "/d"})
+		firstCtx, disposal := runtime.WithLostRunsDisposal(ctx)
+		if err := container.prepareRepeat(firstCtx); err != nil {
+			t.Fatal(err)
+		}
+		if disposal.Disposed() {
+			t.Fatal("a first run said it disposed of an earlier run")
+		}
+	})
+}

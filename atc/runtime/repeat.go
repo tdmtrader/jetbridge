@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync/atomic"
 )
 
 // Repeat says that a step is being run again in place because an interruption
@@ -112,4 +113,33 @@ func ConfirmLostRunDead(ctx context.Context, err error) error {
 		return alive
 	}
 	return fmt.Errorf("%w: %w", ErrEarlierRunMayBeAlive, alive)
+}
+
+// LostRunsDisposal is how a step learns that the runtime disposed of what
+// its earlier runs left, in setting a repeat up. The step would otherwise ask
+// about those runs itself when it ends (ConfirmLostRunDead), and that asks by
+// the step's name: once a repeat's pod stands under that name, asking would
+// take the repeat's pod for the lost one.
+type LostRunsDisposal struct {
+	disposed atomic.Bool
+}
+
+type lostRunsDisposalKey struct{}
+
+// WithLostRunsDisposal is ctx under which a runtime that disposes of a
+// step's earlier runs says so to the returned LostRunsDisposal.
+func WithLostRunsDisposal(ctx context.Context) (context.Context, *LostRunsDisposal) {
+	disposal := new(LostRunsDisposal)
+	return context.WithValue(ctx, lostRunsDisposalKey{}, disposal), disposal
+}
+
+// Disposed reports whether the runtime disposed of the step's earlier runs.
+func (d *LostRunsDisposal) Disposed() bool { return d != nil && d.disposed.Load() }
+
+// LostRunsDisposed is called by a runtime once every earlier run of the step
+// it is setting a repeat up for is known dead and what it left is gone.
+func LostRunsDisposed(ctx context.Context) {
+	if disposal, ok := ctx.Value(lostRunsDisposalKey{}).(*LostRunsDisposal); ok {
+		disposal.disposed.Store(true)
+	}
 }
