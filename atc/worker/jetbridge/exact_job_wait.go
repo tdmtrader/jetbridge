@@ -425,28 +425,73 @@ func (p *jobProcess) recordOutcomeFromPod(ctx context.Context, podName string) (
 
 // errExactAnswerUnread is an exact resource command whose outcome is
 // recorded, at the node and in the Run, and whose answer could not be read
-// from the answer directory: the node's artifact daemon did not serve it, or
-// the step directory is gone (the reaper and the sweeper drop it after the
-// build). The outcome stands and nothing is run again; the step errors,
-// neither failed nor unresolved, exactly as the exec runtime's step does
-// when the journaled answer of a recorded outcome cannot be read from its
-// Pod (process_outcome_recovery.go: exposeJournaledAnswer). No exit status
-// is left on the container for it. A later Wait on the same execution finds
-// the ledger's outcome and reads the answer again.
+// from the answer directory: the node's artifact daemon did not serve it for
+// as long as exposeExactAnswer asks, or the step directory is gone (the
+// reaper and the sweeper drop it after the build). The outcome stands and
+// nothing is run again; the step errors, neither failed nor unresolved,
+// exactly as the exec runtime's step does when the journaled answer of a
+// recorded outcome cannot be read from its Pod
+// (process_outcome_recovery.go: exposeJournaledAnswer). No exit status is
+// left on the container for it, so nothing answers for the step from one.
+//
+// Nothing reads the answer again for this step: it has errored, and its build
+// with it. Only a Run that comes back to the same container before that is
+// saved -- a web that restarts in between -- resumes the Job, finds the
+// ledger's outcome and reads the answer directory once more
+// (reportLedgerOutcome).
 var errExactAnswerUnread = errors.New("the resource command's outcome is recorded, and its answer could not be read")
 
+// How long, and how often, an exact resource command's answer is asked for
+// before its step errors. Variables so specs need not wait them out.
+var (
+	exactAnswerReadBudget     = 30 * time.Second
+	exactAnswerReadBackoff    = 250 * time.Millisecond
+	exactAnswerReadBackoffCap = 4 * time.Second
+)
+
 // exposeExactAnswer hands the step the answer of an exact resource command
-// whose outcome the node and the Run now hold: exposeAnswer, so only a
-// successful command's, and nothing for a task. It is called once on each
-// path that reports an outcome, after the outcome is recorded, so a step sees
-// an answer exactly once and never one the ledger has no outcome for. The
-// cause is kept as text: it may carry the stop budget's deadline, which is
-// not the step's timeout (unresolvedLedgerError).
+// whose outcome the node and the Run now hold: only a successful command's,
+// nothing for a task, and nothing for a step that was stopped (answerWanted).
+// It is called once on each path that reports an outcome, after the outcome is
+// recorded, so a step sees an answer exactly once, whole, and never one the
+// ledger has no outcome for.
+//
+// The outcome is durable by now and the read changes nothing, so a read that
+// fails is repeated, with backoff, for exactAnswerReadBudget under ctx: one
+// artifact daemon restart must not error a step whose command succeeded. An
+// answer directory that answered and holds no answer (errAnswerAbsent) is not
+// asked again. The cause is kept as text: it may carry a budget's deadline,
+// which is not the step's timeout (unresolvedLedgerError).
 func (p *jobProcess) exposeExactAnswer(ctx context.Context, nodeName string, exit int) error {
-	if err := p.exposeAnswer(ctx, nodeName, exit); err != nil {
-		return fmt.Errorf("%w: %v", errExactAnswerUnread, err)
+	if !p.answerWanted(exit) {
+		return nil
 	}
-	return nil
+	deadline := time.Now().Add(exactAnswerReadBudget)
+	delay := exactAnswerReadBackoff
+	for {
+		answer, err := p.readAnswer(ctx, nodeName)
+		if err == nil {
+			if err := p.writeAnswer(answer); err != nil {
+				return fmt.Errorf("%w: %v", errExactAnswerUnread, err)
+			}
+			return nil
+		}
+		if errors.Is(err, errAnswerAbsent) || time.Now().Add(delay).After(deadline) {
+			return fmt.Errorf("%w: %v", errExactAnswerUnread, err)
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("%w: %v (%v)", errExactAnswerUnread, err, ctx.Err())
+		case <-time.After(delay):
+		}
+		delay = min(2*delay, exactAnswerReadBackoffCap)
+	}
+}
+
+// answerWanted reports whether the step is to be handed the answer of a
+// command that exited with exit.
+func (p *jobProcess) answerWanted(exit int) bool {
+	return p.expectsAnswer(exit)
 }
 
 // outcomeClosed reports whether err is one a step ends with after its
