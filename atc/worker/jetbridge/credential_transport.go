@@ -10,8 +10,48 @@ import (
 	"strconv"
 	"time"
 
+	"code.cloudfoundry.org/lager/v3"
 	"github.com/concourse/concourse/hangar/executioncontrol"
 )
+
+// CredentialTransport delivers a Run's credential by the transport the
+// retained start's step runtime has. A step Job's pod has no exec and pulls
+// the credential (PullCredentialTransport); a pause pod is handed it by exec
+// (ExecCredentialTransport). The start says which pod it is, so one web
+// serves Runs started under either runtime.
+//
+// A side this web does not have is refused by name rather than tried the
+// other way: a pause pod's command is not asking, and a step Job's pod runs
+// no helper.
+type CredentialTransport struct {
+	// Logger records why a delivery failed. Its caller answers the owner
+	// with one fixed error, so this line is where the reason is. It never
+	// carries the credential: no transport's error does.
+	Logger lager.Logger
+	Exec   *ExecCredentialTransport
+	Pull   *PullCredentialTransport
+}
+
+func (t CredentialTransport) DeliverCredential(ctx context.Context, node string, start executioncontrol.Acknowledgement, runID int, lifetime time.Duration, credential []byte) error {
+	var err error
+	transport := "exec"
+	if _, pulls := stepJobOfIdentity(start.ProcessIdentity); pulls {
+		transport = "pull"
+		if t.Pull == nil {
+			err = errors.New("the Run's producer is a step Job's pod, which pulls its credential, and this web serves no Run credential pull: it does not run the job step runtime")
+		} else {
+			err = t.Pull.DeliverCredential(ctx, node, start, runID, lifetime, credential)
+		}
+	} else if t.Exec == nil {
+		err = errors.New("the Run's producer is a pause pod, which is handed its credential by exec, and this web has no exec credential transport")
+	} else {
+		err = t.Exec.DeliverCredential(ctx, node, start, runID, lifetime, credential)
+	}
+	if err != nil && t.Logger != nil {
+		t.Logger.Error("run-credential-not-delivered", err, lager.Data{"run": runID, "node": node, "transport": transport})
+	}
+	return err
+}
 
 // ExecCredentialTransport delivers a Run's credential into a pause pod: it
 // execs the worker image's handoff helper in the pod the retained start
