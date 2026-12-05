@@ -194,10 +194,10 @@ the list below its rerun.
   the default; `repeat_on_node_loss: false` is the way out.
 - A rerun is a new build with the same inputs, not a continuation: steps
   that had finished run again.
-- The web UI shows the line under the lost step's own error (a step's later
-  error is appended to its earlier one; a web UI bundle older than this
-  change shows the line in place of the step's error, which is why the line
-  repeats what the build was lost with). It shows neither `interruption`
+- The web UI shows one error for a step, so it shows the line in place of
+  the lost step's own error, which is why the line repeats what the build
+  was lost with. Appending a step's later error to its earlier one is a
+  separate change to the UI. It shows neither `interruption`
   nor `automatic_rerun` as fields of their own. `fly builds` shows them only
   with `--json`.
 - An interrupted step that is not run again waits for its lost run to be
