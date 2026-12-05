@@ -94,15 +94,19 @@ func handshakeError(response *http.Response, dialErr error) error {
 	return fmt.Errorf("%s %w", response.Status, dialErr)
 }
 
-// refusalReason is the plain-text body of a refused handshake, or "" when the
-// server sent none. The websocket dialer keeps only the body's first 1024
-// bytes, which is the most this returns.
+// maxRefusalReason bounds how much of a refused handshake's body is read
+// and printed. The websocket dialer hands over no more than the body's first
+// 1024 bytes today; the bound is fly's own, whatever the dialer does.
+const maxRefusalReason = 1024
+
+// refusalReason is the plain-text body of a refused handshake, cut at
+// maxRefusalReason bytes, or "" when the server sent none.
 func refusalReason(response *http.Response) string {
 	mediaType, _, err := mime.ParseMediaType(response.Header.Get("Content-Type"))
 	if err != nil || mediaType != "text/plain" || response.Body == nil {
 		return ""
 	}
-	body, _ := io.ReadAll(response.Body)
+	body, _ := io.ReadAll(io.LimitReader(response.Body, maxRefusalReason))
 	return strings.TrimSpace(string(body))
 }
 
