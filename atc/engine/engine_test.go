@@ -21,6 +21,7 @@ import (
 	. "github.com/concourse/concourse/atc/engine"
 	"github.com/concourse/concourse/atc/event"
 	"github.com/concourse/concourse/atc/exec"
+	"github.com/concourse/concourse/atc/runtime"
 	"github.com/concourse/concourse/vars"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -713,6 +714,30 @@ var _ = Describe("Engine", func() {
 											ev := recorder.events[0]
 											Expect(ev.EventType()).To(Equal(event.EventTypeError))
 											Expect(ev.(event.Error).Message).To(Equal("nope"))
+										})
+
+										// A check whose pod was lost with its node: the
+										// event the engine emits itself carries what was lost.
+										Context("when the check's pod was lost", func() {
+											lost := runtime.Interruption{Reason: runtime.InterruptionNodeLost, Pod: "check-abc", Node: "spot-1"}
+
+											BeforeEach(func() {
+												fakeStep.RunReturns(false, fmt.Errorf("run check: %w",
+													runtime.NewInterruptionError(lost, errors.New("pod interrupted: node_lost"))))
+											})
+
+											It("errors the build, states the loss and records it on the error event", func() {
+												waitGroup.Wait()
+												Expect(realBuild.Reload()).To(BeTrue())
+												Expect(realBuild.Status()).To(Equal(db.BuildStatusErrored))
+												Expect(recorder.events).To(HaveLen(1))
+												errored := recorder.events[0].(event.Error)
+												Expect(errored.Message).To(Equal(
+													"the step's pod check-abc was lost: node spot-1 was lost; its command had not started (pod interrupted: node_lost)"))
+												Expect(errored.Interruption).To(Equal(&event.Interruption{
+													Reason: "node_lost", Pod: "check-abc", Node: "spot-1",
+												}))
+											})
 										})
 
 										// The engine emits this one itself, so it

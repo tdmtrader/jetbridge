@@ -31,6 +31,9 @@ type BuildStepDelegate interface {
 	Starting(lager.Logger)
 	Finished(lager.Logger, bool)
 	Errored(lager.Logger, string)
+	// Interrupted is Errored for a step whose pod was lost with its node:
+	// the error event also records what was lost.
+	Interrupted(lager.Logger, runtime.Interruption, string)
 
 	BeforeSelectWorker(lager.Logger) error
 	WaitingForWorker(lager.Logger)
