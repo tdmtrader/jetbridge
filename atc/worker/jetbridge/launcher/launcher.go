@@ -378,20 +378,7 @@ func receiveEnvelope(sigs chan os.Signal, tokenFile, url, caFile string, timeout
 			watched <- nil
 		}
 	}()
-	stdin, err := func() ([]byte, error) {
-		token, err := os.ReadFile(tokenFile)
-		if err != nil {
-			return nil, fmt.Errorf("reading token: %w", err)
-		}
-		if err := ctx.Err(); err != nil {
-			return nil, fmt.Errorf("fetching step envelope: %w", err)
-		}
-		stdin, err := fetchEnvelope(ctx, url, strings.TrimSpace(string(token)), caFile, timeout)
-		if err != nil {
-			return nil, fmt.Errorf("fetching step envelope: %w", err)
-		}
-		return stdin, nil
-	}()
+	stdin, err := fetchEnvelope(ctx, url, tokenFile, caFile, timeout)
 	close(done)
 	sig := <-watched
 	if err == nil {
@@ -403,32 +390,64 @@ func receiveEnvelope(sigs chan os.Signal, tokenFile, url, caFile string, timeout
 	return nil, nil, err
 }
 
+// errTokenRefused is the envelope URL answering 401.
+var errTokenRefused = errors.New("the token was refused")
+
 // fetchEnvelope POSTs to url until it answers 200, retrying connection
-// errors and 5xx with exponential backoff for up to timeout, or until ctx
-// ends. Any other status is fatal at once. It returns the decoded stdin bytes.
-func fetchEnvelope(parent context.Context, url, token, caFile string, timeout time.Duration) ([]byte, error) {
-	client, err := newHTTPClient(caFile)
+// errors and 5xx with exponential backoff for up to timeout, or until parent
+// ends. It returns the decoded stdin bytes.
+//
+// The token is read from its file for every attempt. The kubelet rotates the
+// file, and the token in it lives ten minutes, which is also how long the
+// fetch may go on: a token read once would be presented expired by a late
+// retry. A 401 is fatal, as any other status is, unless the file holds
+// another token than the one refused, which is a rotation that landed under
+// the request: that one is tried again with the new token.
+func fetchEnvelope(parent context.Context, url, tokenFile, caFile string, timeout time.Duration) ([]byte, error) {
+	readToken := func() (string, error) {
+		raw, err := os.ReadFile(tokenFile)
+		if err != nil {
+			return "", fmt.Errorf("reading token: %w", err)
+		}
+		return strings.TrimSpace(string(raw)), nil
+	}
+	token, err := readToken()
 	if err != nil {
 		return nil, err
+	}
+	// A signal that arrived during the first read means no request is made.
+	if err := parent.Err(); err != nil {
+		return nil, fmt.Errorf("fetching step envelope: %w", err)
+	}
+	client, err := newHTTPClient(caFile)
+	if err != nil {
+		return nil, fmt.Errorf("fetching step envelope: %w", err)
 	}
 	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 
 	backoff := retryBase
-	var lastErr error
 	for attempt := 1; ; attempt++ {
 		stdin, retry, err := fetchEnvelopeOnce(ctx, client, url, token)
 		if err == nil {
 			return stdin, nil
 		}
-		if !retry {
-			return nil, err
+		if !retry && !errors.Is(err, errTokenRefused) {
+			return nil, fmt.Errorf("fetching step envelope: %w", err)
 		}
-		lastErr = err
-
+		if ctx.Err() == nil {
+			presented := token
+			var readErr error
+			if token, readErr = readToken(); readErr != nil {
+				return nil, readErr
+			}
+			if !retry && token == presented {
+				return nil, fmt.Errorf("fetching step envelope: %w", err)
+			}
+		}
 		select {
 		case <-ctx.Done():
-			return nil, fmt.Errorf("gave up after %s and %d attempt(s): %w", timeout, attempt, lastErr)
+			return nil, fmt.Errorf("fetching step envelope: gave up after %s and %d attempt(s): %w", timeout, attempt, err)
 		case <-time.After(backoff):
 		}
 		backoff *= 2
@@ -439,7 +458,8 @@ func fetchEnvelope(parent context.Context, url, token, caFile string, timeout ti
 }
 
 // fetchEnvelopeOnce makes one request. retry reports whether the failure is
-// one the schedule should retry (connection error or 5xx).
+// one the schedule should retry (connection error or 5xx). A 401 is
+// errTokenRefused.
 func fetchEnvelopeOnce(ctx context.Context, client *http.Client, url, token string) (stdin []byte, retry bool, err error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, strings.NewReader("{}"))
 	if err != nil {
@@ -471,6 +491,9 @@ func fetchEnvelopeOnce(ctx context.Context, client *http.Client, url, token stri
 	case resp.StatusCode >= 500:
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxErrorBody))
 		return nil, true, fmt.Errorf("%s", resp.Status)
+	case resp.StatusCode == http.StatusUnauthorized:
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBody))
+		return nil, false, fmt.Errorf("%s: %s (%w)", resp.Status, strings.TrimSpace(string(body)), errTokenRefused)
 	default:
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBody))
 		return nil, false, fmt.Errorf("%s: %s", resp.Status, strings.TrimSpace(string(body)))
