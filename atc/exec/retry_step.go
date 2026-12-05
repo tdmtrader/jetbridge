@@ -26,7 +26,8 @@ func (step *RetryStep) Run(ctx context.Context, state RunState) (bool, error) {
 	for _, attempt := range step.Attempts {
 		step.LastAttempt = attempt
 
-		attemptOk, attemptErr = attempt.Run(ctx, state)
+		attemptCtx, lostRuns := lostRunsOfAttempt(ctx)
+		attemptOk, attemptErr = attempt.Run(attemptCtx, state)
 		if ctx.Err() != nil {
 			return false, ctx.Err()
 		}
@@ -34,7 +35,9 @@ func (step *RetryStep) Run(ctx context.Context, state RunState) (bool, error) {
 		// An attempt that ended beside a lost run that may still be running
 		// its command is the last: the next attempt would run the command
 		// beside it.
-		if InterruptedRunMayBeAlive(attemptErr) {
+		// The attempt's error says so, or its record does: a step past its
+		// timeout ends with no error at all.
+		if InterruptedRunMayBeAlive(attemptErr) || lostRuns.MayBeAlive() {
 			break
 		}
 
