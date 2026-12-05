@@ -95,6 +95,12 @@ func newLiveWorker(t *testing.T, locator *jetbridge.ArtifactLocator, wrap func(j
 	for _, apply := range configure {
 		apply(cfg, &deps)
 	}
+	// As the web wires it (atccmd: newExecTransport): a worker on the job
+	// step runtime holds no exec transport, so a step that reached for one
+	// here fails as it would in a deployment.
+	if cfg.StepRuntime == jetbridge.StepRuntimeJob {
+		deps.Executor = nil
+	}
 	worker := jetbridge.NewWorker(dbWorker, clientset, *cfg, deps)
 
 	return worker, nil, locator, database
