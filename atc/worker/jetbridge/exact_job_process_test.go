@@ -2058,9 +2058,11 @@ var _ = Describe("An exact execution on the job step runtime", func() {
 		// The exec runtime errors the step there, when it cannot read the
 		// journaled answer of a recorded outcome (exposeJournaledAnswer), and
 		// leaves the outcome as recorded. So does this: neither failed nor
-		// unresolved, no exit status left for Attach, nothing run again, and
-		// the next Wait reads the ledger and the answer.
-		It("errors the step and keeps its recorded outcome when the answer cannot be read, and a later Wait delivers it", func() {
+		// unresolved, no exit status left for Attach, nothing run again.
+		// Nothing asks again for that step; a web that restarts before its
+		// error is saved comes back to the container, and its Run reads the
+		// ledger and the answer.
+		It("errors the step and keeps its recorded outcome when the answer cannot be read, and a web that resumes the Job after is handed it", func() {
 			answers.lose()
 			done := start()
 			Expect(fetch("tok-main")).To(Equal(http.StatusOK))
