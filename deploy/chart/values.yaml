@@ -306,14 +306,17 @@ kubernetes:
   artifactHelperImage: "alpine:3.24.4@sha256:93b41ef40b1677fce8fcc64ff4af09daddfacf5040afde618bc46c1e2d1cc7d4"
 
   # -- Step runtime: how a step's command reaches its pod.
-  # exec: today's pause pod the web execs the command into (needs pods/exec).
+  # exec: today's pause pod the web execs the command into (the Role grants
+  # pods create and pods/exec).
   # job: one suspended batch/v1 Job per step, the command in the pod spec, run
   # under the jb-launcher copied from the jetbridge image; admission control
-  # sees every command. Needs batch/jobs and a tokenreviews grant instead.
+  # sees every command. The Role grants batch/jobs and a tokenreviews grant
+  # instead, and neither pods create nor pods/exec: the web execs into
+  # nothing, so fly intercept is refused and a Run's credential is pulled.
   # The value covers every step, a Run-owned exact execution included. A step
   # in flight when it changes belongs to the runtime that started it and is
-  # refused by the other: drain builds before switching (MIGRATING.md).
-  # pods/exec is granted in both modes.
+  # refused by the other: drain builds before switching (MIGRATING.md, which
+  # also says in what order the image and this Role must be deployed).
   stepRuntime: exec
 
   # -- Image registry pull secret name for resource type image pulls.

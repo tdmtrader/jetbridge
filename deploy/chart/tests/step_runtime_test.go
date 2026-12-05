@@ -16,9 +16,9 @@ import (
 // binary's default, and a flag an older web does not know would refuse to
 // start it (the chart tracks core; the image lags it by one pipeline run).
 // job adds the launcher image and the envelope URL the step pod fetches its
-// request from, and the grants that runtime needs. pods/exec is still granted
-// under both: a web on job from this release uses it for nothing, but a web
-// image from before it does, so the grant is removed in a later change.
+// request from, and the grants that runtime needs. It takes two away: a web
+// on job creates no pod and execs into none, so pods create and pods/exec are
+// the exec runtime's only.
 //
 // batch/jobs list and delete are granted in both modes: a web switched from
 // job back to exec still has step Jobs to collect, and nothing else removes
@@ -42,8 +42,11 @@ func TestTheDefaultStepRuntimeIsExecAndMayOnlyCollectStepJobs(t *testing.T) {
 			t.Errorf("the exec runtime grants batch/jobs %s: %+v", verb, role.Rules)
 		}
 	}
-	if !rulesGrant(role.Rules, "", "pods/exec", "create") {
-		t.Errorf("the exec runtime lacks pods/exec create: %+v", role.Rules)
+	// The exec runtime makes a pause pod per step and execs into it.
+	for _, resource := range []string{"pods", "pods/exec"} {
+		if !rulesGrant(role.Rules, "", resource, "create") {
+			t.Errorf("the exec runtime lacks %s create: %+v", resource, role.Rules)
+		}
 	}
 	if grants(webClusterRole(t, out), "authentication.k8s.io", "tokenreviews", "create") {
 		t.Error("the exec runtime grants tokenreviews create on the web ClusterRole")
@@ -93,8 +96,18 @@ func TestTheJobStepRuntimeRendersItsFlagsAndGrants(t *testing.T) {
 			t.Errorf("the job runtime does not grant batch/jobs %s: %+v", verb, role.Rules)
 		}
 	}
-	if !rulesGrant(role.Rules, "", "pods/exec", "create") {
-		t.Errorf("the job runtime dropped pods/exec create, which a web image from before this release still needs: %+v", role.Rules)
+	// A step's pod is its Job's: the web reads it, patches its deadline to
+	// stop it and deletes what is left, and never creates one.
+	for _, verb := range []string{"get", "list", "watch", "patch", "delete"} {
+		if !rulesGrant(role.Rules, "", "pods", verb) {
+			t.Errorf("the job runtime does not grant pods %s: %+v", verb, role.Rules)
+		}
+	}
+	if rulesGrant(role.Rules, "", "pods", "create") {
+		t.Errorf("the job runtime grants pods create, and a web on job creates no pod: %+v", role.Rules)
+	}
+	if rulesGrant(role.Rules, "", "pods/exec", "create") {
+		t.Errorf("the job runtime grants pods/exec, and a web on job holds no exec transport: %+v", role.Rules)
 	}
 	if !grants(webClusterRole(t, out), "authentication.k8s.io", "tokenreviews", "create") {
 		t.Error("the job runtime does not grant tokenreviews create on the web ClusterRole")
@@ -231,4 +244,79 @@ func renderError(t *testing.T, args ...string) string {
 		t.Fatalf("helm template %v succeeded, want a failure", args)
 	}
 	return string(out)
+}
+
+// execGrants lists every Role and ClusterRole rule in a render that lets its
+// holder exec into a pod, by any spelling: the subresource, a wildcard over
+// pods' subresources, or every resource. It also says how many Roles and
+// ClusterRoles it read, so a caller can tell "none grants it" from "none was
+// rendered".
+func execGrants(t *testing.T, rendered string) (grants []string, read int) {
+	t.Helper()
+	execs := func(rule rbacv1.PolicyRule) bool {
+		return (contains(rule.APIGroups, "") || contains(rule.APIGroups, "*")) &&
+			(contains(rule.Resources, "pods/exec") || contains(rule.Resources, "pods/*") || contains(rule.Resources, "*")) &&
+			(contains(rule.Verbs, "create") || contains(rule.Verbs, "get") || contains(rule.Verbs, "*"))
+	}
+	for _, chunk := range splitDocuments(rendered) {
+		var head renderedObject
+		if err := yaml.Unmarshal([]byte(chunk), &head); err != nil {
+			continue
+		}
+		var rules []rbacv1.PolicyRule
+		switch head.Kind {
+		case "Role":
+			role := &rbacv1.Role{}
+			if err := yaml.UnmarshalStrict([]byte(chunk), role); err != nil {
+				t.Fatalf("Role %s does not decode: %v", head.Metadata.Name, err)
+			}
+			rules = role.Rules
+		case "ClusterRole":
+			role := &rbacv1.ClusterRole{}
+			if err := yaml.UnmarshalStrict([]byte(chunk), role); err != nil {
+				t.Fatalf("ClusterRole %s does not decode: %v", head.Metadata.Name, err)
+			}
+			rules = role.Rules
+		default:
+			continue
+		}
+		read++
+		for _, rule := range rules {
+			if execs(rule) {
+				grants = append(grants, head.Kind+" "+head.Metadata.Name)
+			}
+		}
+	}
+	return grants, read
+}
+
+// Under the job step runtime nothing the chart renders may exec into a pod:
+// not the web's Role, and not any other Role or ClusterRole, with the step
+// namespace split off or not and with the output plane's principals rendered.
+// The same renders under exec do grant it, to the web's Role alone, which is
+// what shows this test can see a grant.
+func TestNoRenderedRoleGrantsExecUnderTheJobStepRuntime(t *testing.T) {
+	for name, sets := range map[string][]string{
+		"one namespace":    nil,
+		"a step namespace": {"kubernetes.namespace=tasks"},
+		"the output plane": outputSets,
+	} {
+		t.Run(name, func(t *testing.T) {
+			job, read := execGrants(t, render(t, append([]string{"kubernetes.stepRuntime=job"}, sets...)...))
+			if read == 0 {
+				t.Fatal("the job render carries no Role or ClusterRole: this test looked at nothing")
+			}
+			if len(job) != 0 {
+				t.Errorf("under job these grant exec into a pod: %v", job)
+			}
+
+			exec, read := execGrants(t, render(t, append([]string{"kubernetes.stepRuntime=exec"}, sets...)...))
+			if read == 0 {
+				t.Fatal("the exec render carries no Role or ClusterRole")
+			}
+			if len(exec) != 1 || exec[0] != "Role jb-concourse-jetbridge-pod-manager" {
+				t.Errorf("under exec the grants of exec into a pod are %v, want the web's pod-manager Role alone", exec)
+			}
+		})
+	}
 }
