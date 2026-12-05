@@ -256,11 +256,18 @@ terminal or gone from the API, which Kubernetes decides and the web never
 does (a missing Node object is not proof). A pod that may still be running
 is never forced away and the step is then not repeated. A step that is not
 repeated shows its last lost run dead the same way before it ends, so that
-no automatic rerun starts beside it. The repeat's pod is
+no automatic rerun starts beside it. What an earlier run left is every pod
+that carries the step's handle, with or without a Job. A step that meets
+such a pod with no repeat in hand (a web that restarted, a check reusing its
+container) makes nothing beside it and ends with that pod's interruption, so
+the run that follows is a repeat. The repeat's pod is
 kept off every node that took an earlier run where another node can take it.
 Each repeat writes a step directory of its own, `steps/<handle>.repeat-<id>`,
 so the outputs a later step resolves are the finished run's and never what an
-interrupted run left under `steps/<handle>`. A step run inside another has
+interrupted run left under `steps/<handle>`; so does any other run that may
+not be the step's first, a check's apart. The repeat's number is a label on
+its Job and pod, and a web that restarted counts on from the number of the
+lost run it found. A step run inside another has
 repeats of its own. A job that sets `repeat_on_node_loss: false` has no step
 repeated. An exact execution is never repeated: the Run is what repeats. Not
 an attempt: `attempts:` counts failed and errored attempts, and a repeat

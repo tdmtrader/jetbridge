@@ -92,13 +92,19 @@ stands.
   web that restarted reads the same from the pod it finds, and from a Job its
   pod failure policy failed whose pod is gone (reported `evicted`: which
   disruption, and the node, went with the pod); it reports the interruption
-  and does not replace the Job.
+  and does not replace the Job. One that finds no Job and a pod of the step
+  still there (an interrupted wait deletes its Job on the way out, and the
+  pod terminates for as long as its node takes) makes no Job beside it: the
+  Job it created suspended is deleted again and the step ends with that
+  pod's interruption.
 - **Exec step runtime.** Before the command starts, a pause pod a watch sees
   deleted is an interruption whose command had not started; one that died is
   replaced once, as below. While the command runs, a watch on the pause pod
   runs beside the exec: a pod that is deleted, being deleted or terminal
   is lost, and the step reports the interruption instead of waiting for the
-  stream to die. The exec is given three seconds to end on its own first,
+  stream to die. A web that restarted runs no command in a pause pod that is
+  being deleted and does not replace one an interruption ended with no exit
+  recorded: both are interruptions. The exec is given three seconds to end on its own first,
   since a pod that is going closes its stream within moments and the stream
   still carries the command's last output and its exit; one that stays open
   is then ended. An exec that ended like a killed command (an
@@ -116,7 +122,9 @@ engine decides it, around the step and inside each attempt of `attempts:`, so
 a repeat spends no attempt; the runtime only does what the repeat needs:
 
 - **The earlier run is known dead first.** The lost run's Job (job step
-  runtime) or pause pod (exec step runtime) is deleted by UID, without force.
+  runtime) and every pod that carries the step's handle label, whichever
+  step runtime made it and whether or not a Job still owns it, are deleted by
+  UID, without force.
   The repeat goes on only when the earlier pod is terminal or has left the
   API. Kubernetes decides both: the kubelet confirms the containers ended,
   or the pod garbage collector removes the pod of a node that no longer
@@ -133,17 +141,31 @@ a repeat spends no attempt; the runtime only does what the repeat needs:
   `concourse.ci/interruption-repeat=<n>` and
   `concourse.ci/interruption-repeat-id=<id>`; the ID is unique to that run in
   that web process, and a repeat replaces any Job or pod without its ID. A
-  step run inside another has its own repeats, not the outer step's.
+  step run inside another has its own repeats, not the outer step's. The
+  number is what a restarted web counts on from: the interruption it reports
+  for a Job or pod it found carries that Job's or pod's number.
+- **A step with no repeat asks what earlier runs left before it makes
+  anything.** A step whose container was found already made (a web before
+  this one had it, or it is a check's) lists the pods that carry its handle
+  once, where it is about to make a Job or a pause pod. A pod of an earlier
+  run that is not terminal, or that an interruption ended with no exit
+  recorded, ends the step with that pod's interruption, at once and with
+  nothing made; the repeat that follows disposes of it as above. A first
+  run's handle is new, so it lists nothing and its pod is unchanged.
 - **The repeat writes a step directory of its own.** A first run's is
   `steps/<handle>`; a repeat's is `steps/<handle>.repeat-<id>`, named on its
-  Job and pod by the annotation `concourse.ci/step-directory`. Its volumes,
+  Job and pod by the annotation `concourse.ci/step-directory`. A run that
+  may not be the first and is not a repeat is named the same way, with an ID
+  the runtime makes: the Job or pod of a container found already made (but
+  not a check's), and the replacement of a pause pod that died before its
+  command. Its volumes,
   its fetched inputs, its answer and its recorded outputs are all under that
   name; the volume keys (`<handle>-output-<name>`) are unchanged and are
   filed, by the run that finished, at the directory it wrote. The lost run's
   directory is a key no step is told to resolve. It is deleted from a lost
   node that still answers and otherwise left to that node's sweeper, which
   spares a directory while a pod that names it is on the node. A web that
-  restarts and finds a repeat's Job or pod reads the directory from the
+  restarts and finds a Job or pod to follow reads the directory from the
   annotation. The Reaper deletes a repeat's directory with the container's.
 - **The repeat keeps off the lost nodes when another node can take it.** Its
   pod carries a required node affinity term, `metadata.name NotIn` each node
