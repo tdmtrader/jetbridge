@@ -176,9 +176,11 @@ func (c *Container) prepareRepeat(ctx context.Context) error {
 		"handle": c.handle, "repeat": repeat.Number, "repeat-id": repeat.ID, "lost-nodes": repeat.LostNodes,
 		"step-directory": repeatStepDirectory(c.handle, repeat.ID),
 	})
+	// Whatever stops the earlier run being disposed of leaves it not known
+	// dead (runtime.ErrEarlierRunMayBeAlive).
 	earlier, err := c.discardInterruptedRun(ctx, logger)
 	if err != nil {
-		return repeatNotStarted(err)
+		return repeatNotStarted(fmt.Errorf("%w: %w", runtime.ErrEarlierRunMayBeAlive, err))
 	}
 	c.removeStaleStepDirs(ctx, logger, earlier)
 	keepOff, err := c.nodesToKeepOff(ctx, logger)

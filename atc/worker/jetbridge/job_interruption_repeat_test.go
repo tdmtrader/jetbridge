@@ -514,6 +514,10 @@ func TestARepeatRunsOnlyWhenTheEarlierRunIsKnownDead(t *testing.T) {
 		if !errors.Is(err, runtime.ErrRepeatNotStarted) {
 			t.Fatalf("prepareRepeat = %v, want an error that is runtime.ErrRepeatNotStarted", err)
 		}
+		// Whatever reruns the build has to know the command may be alive.
+		if !errors.Is(err, runtime.ErrEarlierRunMayBeAlive) {
+			t.Errorf("prepareRepeat = %v, want an error that is runtime.ErrEarlierRunMayBeAlive", err)
+		}
 		for _, want := range []string{"node-1", "has not left the API", "may still be running"} {
 			if !strings.Contains(err.Error(), want) {
 				t.Errorf("the refusal %q does not say %q", err, want)
@@ -539,6 +543,10 @@ func TestARepeatThatCannotBePreparedSaysItWasNotStarted(t *testing.T) {
 	err := container.prepareRepeat(context.Background())
 	if !errors.Is(err, runtime.ErrRepeatNotStarted) || !strings.Contains(err.Error(), "the API server is away") {
 		t.Fatalf("prepareRepeat = %v, want runtime.ErrRepeatNotStarted carrying the cause", err)
+	}
+	// The earlier run could not be disposed of, so it is not known dead.
+	if !errors.Is(err, runtime.ErrEarlierRunMayBeAlive) {
+		t.Errorf("prepareRepeat = %v, want an error that is runtime.ErrEarlierRunMayBeAlive", err)
 	}
 }
 
@@ -735,6 +743,11 @@ func TestWhereARepeatMayRun(t *testing.T) {
 			if test.refused != "" {
 				if !errors.Is(err, runtime.ErrRepeatNotStarted) || !strings.Contains(err.Error(), test.refused) {
 					t.Fatalf("prepareRepeat = %v, want runtime.ErrRepeatNotStarted saying %q", err, test.refused)
+				}
+				// The earlier run was disposed of: no node taking the
+				// repeat leaves nothing alive.
+				if errors.Is(err, runtime.ErrEarlierRunMayBeAlive) {
+					t.Errorf("prepareRepeat = %v, which says the earlier run may be alive", err)
 				}
 				if waited := time.Since(started); waited > 5*time.Second {
 					t.Errorf("the refusal took %s", waited)

@@ -63,3 +63,10 @@ var ErrNeverRepeated = errors.New("an exact execution is never run again in plac
 // Nothing of the repeat ran. The step ends with the interruption that asked
 // for the repeat still its cause.
 var ErrRepeatNotStarted = errors.New("the step could not be run again")
+
+// ErrEarlierRunMayBeAlive is in the chain of an ErrRepeatNotStarted when the
+// repeat was not started because the earlier run could not be shown to be
+// dead: its pod had not ended, or what it left could not be removed. The
+// node may still be running the command. Nothing is run beside it: not the
+// repeat, and not a rerun of the build either.
+var ErrEarlierRunMayBeAlive = errors.New("the earlier run may still be running")
