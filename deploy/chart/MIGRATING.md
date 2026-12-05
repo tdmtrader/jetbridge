@@ -734,8 +734,13 @@ Two things can stop a web from this step starting, both by name:
 **Before step 2, check that every web pod serves the listener.** Each web
 pod logs one line when it does:
 
-    kubectl -n <release namespace> logs -l app.kubernetes.io/component=web --tail=-1 \
+    kubectl -n <release namespace> logs -l app.kubernetes.io/component=web \
+      --tail=-1 --prefix --max-log-requests=<at least web.replicas> \
       | grep step-channel-listening
+
+`--prefix` puts the pod's name before each line, so the output shows which
+pods logged it; `--max-log-requests` is needed with more than five web pods,
+which is as many as `kubectl logs` reads by default.
 
 Every running web pod must have logged it, and every line must carry the
 same `anchor_sha256`: that is the SHA-256 of the trust anchor, and replicas
@@ -746,8 +751,12 @@ check the Service has the web's pods behind it:
     kubectl -n <release namespace> get endpointslices \
       -l kubernetes.io/service-name=<fullname>-web-step
 
-A web pod that did not log the line runs an image from before step 1. Do not
-take step 2 until none does.
+A web pod that did not log the line runs an image from before step 1, or
+logged `step-channel-not-listening` instead, with the cause: on a plain-HTTP
+step envelope URL a web that cannot make the listener's certificate (no
+session signing key, or a host no certificate can name) starts without the
+listener. Do not take step 2 until every web pod has logged
+`step-channel-listening`.
 
 **Step 2: the chart sends step pods to the listener.** Not in this chart
 yet. It will render the step envelope URL as
