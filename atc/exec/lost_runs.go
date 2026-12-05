@@ -251,9 +251,11 @@ func (l *LostRuns) BuildWasRunBefore(ask EarlierPods) {
 // build, or of the steps of the plans under when it is not nil, and says why
 // when one is not known dead or could not be asked about.
 //
-// It is asked when a build that an interruption ended is about to be rerun,
-// and when an attempt of `attempts:` is about to be followed by another. It
-// asks about the pods and not about what the plan did, because a plan that
+// It is asked when an attempt of `attempts:` is about to be followed by
+// another, which would run a command beside the pods: there, a question
+// nobody answered counts as a pod that may be alive, and no further attempt
+// is made. The build's own finish asks through AskEarlierPods, and keeps the
+// two apart. It asks about the pods and not about what the plan did, because a plan that
 // is run again from the top does not reach every step it reached before: a
 // fail-fast in_parallel that stops scheduling, a sequence that ends at an
 // earlier step, a hook that is not due, an attempt that is replayed, a step
@@ -428,6 +430,37 @@ func (c *childReadmissions) earlier(plan atc.PlanID) []atc.PlanID {
 		}
 	}
 	return append(earlier, same[:min(c.index, len(same))]...)
+}
+
+// later is the plans of the step of plan in the attempts after this one: the
+// calls the step makes once this attempt is over. For an `attempts:` inside
+// an attempt of another, they include every attempt of it in the outer
+// one's later attempts. It is nil for a step that is not under `attempts:`,
+// in a last attempt, or of a plan the attempt was not told of.
+func (c *childReadmissions) later(plan atc.PlanID) []atc.PlanID {
+	if c == nil {
+		return nil
+	}
+	place, after, known := c.placeOf(plan)
+	if !known {
+		return nil
+	}
+	var same []atc.PlanID
+	for _, attempt := range c.attempts {
+		if place < len(attempt) {
+			same = append(same, atc.PlanID(string(attempt[place])+after))
+		}
+	}
+	var later []atc.PlanID
+	if c.index+1 < len(same) {
+		later = append(later, same[c.index+1:]...)
+	}
+	if c.outer != nil {
+		for _, plan := range same {
+			later = append(later, c.outer.later(plan)...)
+		}
+	}
+	return later
 }
 
 // spent is how many Runs the step of plan admitted in place of interrupted
