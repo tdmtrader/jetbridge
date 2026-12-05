@@ -147,7 +147,7 @@ func (ordered *orderedOutputControl) RecordOutcome(ctx context.Context, id execu
 
 // servedRecorder logs the moment the envelope's bytes leave the web.
 type servedRecorder struct {
-	*httptest.ResponseRecorder
+	*connRecorder
 	log    *eventLog
 	logged bool
 }
@@ -157,7 +157,7 @@ func (served *servedRecorder) Write(body []byte) (int, error) {
 		served.logged = true
 		served.log.add("envelope-served")
 	}
-	return served.ResponseRecorder.Write(body)
+	return served.connRecorder.Write(body)
 }
 
 var _ = Describe("An exact execution on the job step runtime", func() {
@@ -221,7 +221,7 @@ var _ = Describe("An exact execution on the job step runtime", func() {
 	fetch := func(token string) int {
 		request := httptest.NewRequest(http.MethodPost, StepEnvelopePath, strings.NewReader("{}"))
 		request.Header.Set("Authorization", "Bearer "+token)
-		recorder := &servedRecorder{ResponseRecorder: httptest.NewRecorder(), log: events}
+		recorder := &servedRecorder{connRecorder: newConnRecorder(), log: events}
 		handler.ServeHTTP(recorder, request)
 		return recorder.Code
 	}
