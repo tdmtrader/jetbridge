@@ -26,6 +26,9 @@ concourse_builds_duration_seconds histogram
   help: Build time in seconds
   labels: cluster invalid_label job pipeline team
   buckets: 1 60 180 300 600 900 1200 1800 2700 3600 7200 18000 36000 +Inf
+concourse_builds_earlier_pods_questions_total counter
+  help: Times a build that was run before was asked about its pods before something was run beside them (its automatic rerun, or the next attempt of attempts:), by the answer: every pod known dead, one not known dead, or the pods could not be asked about
+  labels: answer before cluster invalid_label
 concourse_builds_errored_total counter
   help: Total number of Concourse builds errored.
   labels: cluster invalid_label
@@ -38,6 +41,12 @@ concourse_builds_finished counter
 concourse_builds_finished_total counter
   help: Total number of Concourse builds finished.
   labels: cluster invalid_label
+concourse_builds_interruption_reruns_refused_total counter
+  help: Builds that ended by an interruption and were not rerun automatically, by why
+  labels: cluster invalid_label why
+concourse_builds_interruption_reruns_total counter
+  help: Builds rerun automatically after ending by an interruption, by the interruption's reason
+  labels: cluster invalid_label reason
 concourse_builds_latest_completed_build_status gauge
   help: Status of Latest Completed Build. 0=Success, 1=Failed, 2=Aborted, 3=Errored.
   labels: cluster invalid_label jobName pipelineName teamName
@@ -191,6 +200,15 @@ concourse_lidar_checks_started_total counter
 concourse_locks_held gauge
   help: Database locks held
   labels: cluster invalid_label type
+concourse_steps_interruption_outcomes_total counter
+  help: How a step that lost a run to an interruption ended: recovered by a repeat, its repeats spent, a repeat not started and why, repeats turned off, or ended some other way
+  labels: cluster invalid_label outcome
+concourse_steps_interruption_repeats_total counter
+  help: Repeats started: a step run again in place after an interruption, by the interruption's reason and the step's type
+  labels: cluster invalid_label reason type
+concourse_steps_interruptions_total counter
+  help: Runs of a step that ended by an interruption: the loss of the step's pod independent of its command, by reason and by whether the command had started
+  labels: cluster command_started invalid_label reason
 concourse_steps_wait_duration histogram
   help: Elapsed time waiting for execution
   labels: cluster invalid_label platform teamId teamName type workerTags

@@ -68,7 +68,7 @@ func (step *RetryStep) Run(ctx context.Context, state RunState) (bool, error) {
 		if i < len(step.plans) {
 			plans = step.plans[i]
 		}
-		why, alive := lostRuns.EarlierPodMayBeAlive(ctx, plans)
+		why, alive := lostRuns.EarlierPodMayBeAliveBeforeAttempt(ctx, plans)
 		if ctx.Err() != nil {
 			return false, ctx.Err()
 		}

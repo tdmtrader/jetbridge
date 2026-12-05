@@ -424,7 +424,7 @@ func (b *inMemoryCheckBuild) AcquireTrackingLock(logger lager.Logger, interval t
 // to record the interruption on and is never rerun: it runs again on its
 // interval.
 func (b *inMemoryCheckBuild) FinishInterrupted(InterruptedBuild) (InterruptionRerun, error) {
-	return InterruptionRerun{}, b.Finish(BuildStatusErrored)
+	return InterruptionRerun{Refusal: RerunRefusedNoJob}, b.Finish(BuildStatusErrored)
 }
 
 func (b *inMemoryCheckBuild) Finish(status BuildStatus) error {

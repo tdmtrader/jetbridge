@@ -116,6 +116,16 @@ var (
 	hangarOutputSweepPasses    = prometheus.NewCounter(prometheus.CounterOpts{Namespace: "concourse", Subsystem: "hangar_output", Name: "orphan_sweep_passes_total", Help: "Completed orphan sweeps; a counter that stops moving is a sweep that stopped"})
 	hangarOutputSweepFailures  = prometheus.NewCounter(prometheus.CounterOpts{Namespace: "concourse", Subsystem: "hangar_output", Name: "orphan_sweep_failures_total", Help: "Orphan sweeps that stopped on an error: a list, a judgement or a delete"})
 
+	// What the loss of a step's pod with its node cost, and what was done
+	// about it (ADR-0015, ADR-0016). Every label is a closed set: a reason, a
+	// step type, an outcome. None names a pod, a node, a build or a job.
+	stepInterruptions          = prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: "concourse", Subsystem: "steps", Name: "interruptions_total", Help: "Runs of a step that ended by an interruption: the loss of the step's pod independent of its command, by reason and by whether the command had started"}, []string{"reason", "command_started"})
+	stepInterruptionRepeats    = prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: "concourse", Subsystem: "steps", Name: "interruption_repeats_total", Help: "Repeats started: a step run again in place after an interruption, by the interruption's reason and the step's type"}, []string{"reason", "type"})
+	stepInterruptionOutcomes   = prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: "concourse", Subsystem: "steps", Name: "interruption_outcomes_total", Help: "How a step that lost a run to an interruption ended: recovered by a repeat, its repeats spent, a repeat not started and why, repeats turned off, or ended some other way"}, []string{"outcome"})
+	buildInterruptionReruns    = prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: "concourse", Subsystem: "builds", Name: "interruption_reruns_total", Help: "Builds rerun automatically after ending by an interruption, by the interruption's reason"}, []string{"reason"})
+	buildInterruptionRerunsNot = prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: "concourse", Subsystem: "builds", Name: "interruption_reruns_refused_total", Help: "Builds that ended by an interruption and were not rerun automatically, by why"}, []string{"why"})
+	buildEarlierPodsQuestions  = prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: "concourse", Subsystem: "builds", Name: "earlier_pods_questions_total", Help: "Times a build that was run before was asked about its pods before something was run beside them (its automatic rerun, or the next attempt of attempts:), by the answer: every pod known dead, one not known dead, or the pods could not be asked about"}, []string{"before", "answer"})
+
 	getStepCacheHits = prometheus.NewCounter(prometheus.CounterOpts{Namespace: "concourse", Subsystem: "caches", Name: "get_step_cache_hits", Help: "Total number of get steps that hit caches"})
 )
 
@@ -140,6 +150,8 @@ var collectors = []prometheus.Collector{
 	hangarOutputEnabled, hangarOutputAtRisk, hangarOutputViolations, hangarOutputPlaneInventory,
 	hangarOutputReclaimed, hangarOutputSweepObjects, hangarOutputSweepPasses, hangarOutputSweepFailures,
 	pipelineRunReclaimDuration, getStepCacheHits,
+	stepInterruptions, stepInterruptionRepeats, stepInterruptionOutcomes,
+	buildInterruptionReruns, buildInterruptionRerunsNot, buildEarlierPodsQuestions,
 }
 
 // Register registers every Concourse collector with reg, each carrying

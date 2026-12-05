@@ -27,6 +27,45 @@ type InterruptionRerun struct {
 	// that is never rerun here and is told nothing: a build with no job, a
 	// Run's build, a build its user aborted.
 	NotRerun string
+	// Refusal is why no rerun was created, as one of a closed set of
+	// classes: what the refusals are counted by. It is empty when a rerun
+	// was created, and when the build had already been finished.
+	Refusal InterruptionRerunRefusal
+}
+
+// InterruptionRerunRefusal is the class of reason a build that ended by an
+// interruption was not rerun automatically.
+type InterruptionRerunRefusal string
+
+const (
+	// The build is one that is never rerun here and is told nothing.
+	RerunRefusedNoJob    InterruptionRerunRefusal = "no_job"
+	RerunRefusedRunBuild InterruptionRerunRefusal = "run_build"
+	RerunRefusedAborted  InterruptionRerunRefusal = "aborted"
+	// A step's lost run could not be shown to have ended.
+	RerunRefusedLostRunMayBeAlive InterruptionRerunRefusal = "lost_run_may_be_alive"
+	// A pod of a build that was run before is not known dead, or the
+	// build's pods could not be asked about.
+	RerunRefusedEarlierPods      InterruptionRerunRefusal = "earlier_pods"
+	RerunRefusedConfigUnreadable InterruptionRerunRefusal = "config_unreadable"
+	// The job says repeat_on_node_loss: false.
+	RerunRefusedOptedOut         InterruptionRerunRefusal = "opted_out"
+	RerunRefusedJobRemoved       InterruptionRerunRefusal = "job_removed"
+	RerunRefusedPipelineArchived InterruptionRerunRefusal = "pipeline_archived"
+	RerunRefusedPipelinePaused   InterruptionRerunRefusal = "pipeline_paused"
+	RerunRefusedJobPaused        InterruptionRerunRefusal = "job_paused"
+	// InterruptionReruns automatic reruns of the original already exist.
+	RerunRefusedBudgetSpent InterruptionRerunRefusal = "budget_spent"
+)
+
+// InterruptionRerunRefusals is every class of refusal.
+func InterruptionRerunRefusals() []InterruptionRerunRefusal {
+	return []InterruptionRerunRefusal{
+		RerunRefusedNoJob, RerunRefusedRunBuild, RerunRefusedAborted,
+		RerunRefusedLostRunMayBeAlive, RerunRefusedEarlierPods, RerunRefusedConfigUnreadable,
+		RerunRefusedOptedOut, RerunRefusedJobRemoved, RerunRefusedPipelineArchived,
+		RerunRefusedPipelinePaused, RerunRefusedJobPaused, RerunRefusedBudgetSpent,
+	}
 }
 
 // InterruptedBuild is how a build ended by an interruption is finished.
@@ -120,6 +159,7 @@ func (b *build) FinishInterrupted(ended InterruptedBuild) (InterruptionRerun, er
 // while it counts the reruns already made and adds one.
 func (b *build) rerunInterrupted(tx Tx, lost *interruptedFinish) error {
 	if b.jobID == 0 {
+		lost.outcome.Refusal = RerunRefusedNoJob
 		return nil
 	}
 
@@ -146,32 +186,38 @@ func (b *build) rerunInterrupted(tx Tx, lost *interruptedFinish) error {
 		return err
 	}
 
-	if aborted || buildRunID.Valid || payloadRunID.Valid {
+	if aborted {
+		lost.outcome.Refusal = RerunRefusedAborted
+		return nil
+	}
+	if buildRunID.Valid || payloadRunID.Valid {
+		lost.outcome.Refusal = RerunRefusedRunBuild
 		return nil
 	}
 
-	refuse := func(why string) error {
+	refuse := func(class InterruptionRerunRefusal, why string) error {
+		lost.outcome.Refusal = class
 		lost.outcome.NotRerun = "this build was " + lostWith(lost.Interruption) + "; it is not rerun automatically: " + why
 		return b.saveInterruptionRerunEvent(tx, lost.outcome.NotRerun)
 	}
 
 	switch {
 	case lost.CommandMayBeAlive:
-		return refuse("a step's lost run could not be shown to have ended, and nothing is run beside a command that may still be running")
+		return refuse(RerunRefusedLostRunMayBeAlive, "a step's lost run could not be shown to have ended, and nothing is run beside a command that may still be running")
 	case lost.EarlierPodMayBeAlive != "":
-		return refuse(lost.EarlierPodMayBeAlive + ", and nothing is run beside a command that may still be running")
+		return refuse(RerunRefusedEarlierPods, lost.EarlierPodMayBeAlive+", and nothing is run beside a command that may still be running")
 	case lost.unreadable != nil:
-		return refuse("its job's config could not be read (" + lost.unreadable.Error() + ")")
+		return refuse(RerunRefusedConfigUnreadable, "its job's config could not be read ("+lost.unreadable.Error()+")")
 	case lost.optedOut:
-		return refuse("its job says repeat_on_node_loss: false")
+		return refuse(RerunRefusedOptedOut, "its job says repeat_on_node_loss: false")
 	case !jobActive:
-		return refuse("its job is no longer in the pipeline")
+		return refuse(RerunRefusedJobRemoved, "its job is no longer in the pipeline")
 	case pipelineArchived:
-		return refuse("its pipeline is archived")
+		return refuse(RerunRefusedPipelineArchived, "its pipeline is archived")
 	case pipelinePaused:
-		return refuse("its pipeline is paused")
+		return refuse(RerunRefusedPipelinePaused, "its pipeline is paused")
 	case jobPaused:
-		return refuse("its job is paused")
+		return refuse(RerunRefusedJobPaused, "its job is paused")
 	}
 
 	var automatic int
@@ -187,7 +233,7 @@ func (b *build) rerunInterrupted(tx Tx, lost *interruptedFinish) error {
 		if err != nil {
 			return err
 		}
-		return refuse(fmt.Sprintf("build %s was already rerun automatically %d times, and its runs were lost with %s",
+		return refuse(RerunRefusedBudgetSpent, fmt.Sprintf("build %s was already rerun automatically %d times, and its runs were lost with %s",
 			originalName, automatic, chain))
 	}
 

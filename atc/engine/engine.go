@@ -593,8 +593,9 @@ func (b *engineBuild) finishBuild(logger lager.Logger, status atc.BuildStatus, e
 		logger.Info("rerun-for-interruption", lager.Data{
 			"interruption": ended.Interruption, "rerun": rerun.Build.Name(), "rerun_id": rerun.Build.ID(),
 		})
-		metric.RecordBuildInterruptionRerun(context.Background(), ended.Interruption.Reason)
+		metric.BuildInterruptionRerun(ended.Interruption.Reason)
 	} else {
+		metric.BuildInterruptionRerunRefused(rerun.Refusal)
 		logger.Info("not-rerun-for-interruption", lager.Data{"interruption": ended.Interruption, "reason": rerun.NotRerun})
 	}
 	return nil

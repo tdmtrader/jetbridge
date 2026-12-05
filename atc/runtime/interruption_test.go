@@ -78,3 +78,23 @@ func TestInterruptionStatesPlainlyWhatHappened(t *testing.T) {
 		t.Errorf("Error() = %q, want %q", err.Error(), want)
 	}
 }
+
+// A repeat that no node took is still a repeat that was not started, says
+// what it said, and can be told from the other reasons one is not started.
+func TestNoNodeForRepeatMarksAnErrorAndAddsNothingToWhatItSays(t *testing.T) {
+	refused := fmt.Errorf("%w: no node is ready", ErrRepeatNotStarted)
+	err := fmt.Errorf("find or create container: %w", NoNodeForRepeat(refused))
+
+	if !errors.Is(err, ErrNoNodeForRepeat) || !errors.Is(err, ErrRepeatNotStarted) {
+		t.Fatalf("err = %v, want it to be ErrNoNodeForRepeat and ErrRepeatNotStarted", err)
+	}
+	if got, want := err.Error(), "find or create container: the step could not be run again: no node is ready"; got != want {
+		t.Fatalf("err says %q, want %q", got, want)
+	}
+	if errors.Is(refused, ErrNoNodeForRepeat) {
+		t.Fatal("an unmarked refusal says no node took the repeat")
+	}
+	if NoNodeForRepeat(nil) != nil {
+		t.Fatal("NoNodeForRepeat(nil) is an error")
+	}
+}

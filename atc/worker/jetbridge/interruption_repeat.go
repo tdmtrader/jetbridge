@@ -706,7 +706,7 @@ func (c *Container) nodesToKeepOff(ctx context.Context, logger lager.Logger) ([]
 	if required != nil {
 		which = fmt.Sprintf("no node labelled %s=%s is ready and schedulable with a ready artifact daemon", required.Key, required.Value)
 	}
-	return nil, fmt.Errorf("%w: %s, so its pod would never be scheduled", runtime.ErrRepeatNotStarted, which)
+	return nil, runtime.NoNodeForRepeat(fmt.Errorf("%w: %s, so its pod would never be scheduled", runtime.ErrRepeatNotStarted, which))
 }
 
 func nodeReady(node *corev1.Node) bool {
@@ -732,7 +732,7 @@ func (c *Container) repeatUnschedulable(err error) error {
 	if len(c.excludedNodes) > 0 {
 		kept = strings.Join(c.excludedNodes, ", ")
 	}
-	return fmt.Errorf("%w: its pod, kept off %s, was not scheduled: %w", runtime.ErrRepeatNotStarted, kept, err)
+	return runtime.NoNodeForRepeat(fmt.Errorf("%w: its pod, kept off %s, was not scheduled: %w", runtime.ErrRepeatNotStarted, kept, err))
 }
 
 // inputLostOnRepeat marks err, the failure of a repeat's pod to start, as an
