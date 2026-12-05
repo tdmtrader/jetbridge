@@ -60,7 +60,7 @@ func TestPodStatusPolicy(t *testing.T) {
 			pod := &corev1.Pod{Spec: corev1.PodSpec{NodeName: tc.node}, Status: corev1.PodStatus{
 				Phase: tc.phase, Reason: tc.reason, Message: tc.message, ContainerStatuses: tc.statuses,
 			}}
-			got := podStateFor(pod)
+			got := podStateFor(pod, false)
 			if got.complete != tc.complete || got.result.ExitStatus != 0 || got.failureReason != tc.failure {
 				t.Fatalf("state=%+v; want complete=%t exit=0 failure=%q", got, tc.complete, tc.failure)
 			}

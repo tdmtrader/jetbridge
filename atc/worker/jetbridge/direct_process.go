@@ -182,7 +182,7 @@ func (p *Process) pollUntilDone(ctx context.Context) (runtime.ProcessResult, err
 		// Terminal failure states are checked before the exit code, OOM
 		// first (pod_status.go): "OOMKilled" is more actionable than the
 		// generic "CrashLoopBackOff" that often wraps it.
-		state := podStateFor(pod)
+		state := podStateFor(pod, commandMayHaveStarted(pod))
 		if err := reportPodFailure(ctx, p.clientset, pod, p.processIO.Stderr, state); err != nil {
 			return runtime.ProcessResult{}, err
 		}

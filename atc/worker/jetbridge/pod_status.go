@@ -22,7 +22,11 @@ type podState struct {
 // podStateFor is the shared policy for reported status, including incomplete
 // combinations that need not be manufactured on a running Kubernetes cluster.
 // Failure priority precedes exit-code fallback on both runtime paths.
-func podStateFor(pod *corev1.Pod) podState {
+//
+// commandStarted is whether the step's command had started in this pod, which
+// an interruption carries. The caller says: main is the command on the job
+// runtime and the pause process on the exec runtime.
+func podStateFor(pod *corev1.Pod, commandStarted bool) podState {
 	if name, oom := isPodOOMKilled(pod); oom {
 		return podState{failureReason: "OOMKilled",
 			err: fmt.Errorf("pod failed: OOMKilled: container %q exceeded memory limit", name)}
@@ -30,7 +34,7 @@ func podStateFor(pod *corev1.Pod) podState {
 	if reason, message, failed := isPodFailedFast(pod); failed {
 		return podState{failureReason: reason, err: fmt.Errorf("pod failed: %s: %s", reason, message)}
 	}
-	if interruption := interruptionErrorForPod(pod, false, nil); interruption != nil {
+	if interruption := interruptionErrorForPod(pod, false, commandStarted, nil); interruption != nil {
 		return podState{failureReason: string(interruption.InterruptionReason()), err: interruption}
 	}
 	exit, done := podExitCode(pod)

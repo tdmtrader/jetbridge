@@ -31,37 +31,104 @@ const (
 	InterruptionPreempted  InterruptionReason = "preempted"
 )
 
-// InterruptionError identifies a retryable runtime interruption and preserves
-// the underlying Kubernetes observation for diagnostics.
+// Interruption is what the runtime knows about an execution environment that
+// was lost independently of the command it was running: why, which pod, on
+// which node, and whether the command had started.
+type Interruption struct {
+	Reason InterruptionReason `json:"reason"`
+	// Pod and Node name what was lost. Either may be empty when the runtime
+	// never learned it (a pod that was never scheduled has no node).
+	Pod  string `json:"pod,omitempty"`
+	Node string `json:"node,omitempty"`
+	// CommandStarted is false only when the runtime has evidence that nothing
+	// of the step's command ran. A command that may have run is started: it
+	// may have had effects, so only a policy that knows the step can decide
+	// to run it again.
+	CommandStarted bool `json:"command_started"`
+}
+
+// String states the interruption in one plain sentence for the build log.
+func (i Interruption) String() string {
+	pod := "the step's pod"
+	if i.Pod != "" {
+		pod += " " + i.Pod
+	}
+	node := func(preposition string) string {
+		if i.Node == "" {
+			return ""
+		}
+		return " " + preposition + " node " + i.Node
+	}
+	var what string
+	switch i.Reason {
+	case InterruptionPreempted:
+		what = "it was preempted" + node("on")
+	case InterruptionEvicted:
+		what = "it was evicted" + node("from")
+	case InterruptionNodeLost:
+		what = "its node was lost"
+		if i.Node != "" {
+			what = "node " + i.Node + " was lost"
+		}
+	case InterruptionPodDeleted:
+		what = "it was deleted" + node("on")
+	default:
+		what = "it was interrupted (" + string(i.Reason) + ")" + node("on")
+	}
+	started := "its command had not started"
+	if i.CommandStarted {
+		started = "its command had started"
+	}
+	return pod + " was lost: " + what + "; " + started
+}
+
+// InterruptionError is the typed cause of a step that ended because its
+// execution environment was lost. It preserves the underlying Kubernetes
+// observation for diagnostics. It says what happened, never what to do about
+// it: IsRetryable reports only that nothing of the command ran.
 type InterruptionError interface {
 	error
 	InterruptionReason() InterruptionReason
+	Interruption() Interruption
 	RetryableError
 }
 
 type interruptionError struct {
-	reason InterruptionReason
-	cause  error
+	interruption Interruption
+	cause        error
 }
 
-func NewInterruptionError(reason InterruptionReason, cause error) InterruptionError {
-	if cause == nil {
-		cause = errors.New("execution environment interrupted")
+func NewInterruptionError(interruption Interruption, cause error) InterruptionError {
+	return &interruptionError{interruption: interruption, cause: cause}
+}
+
+// InterruptionOf reads the interruption out of an error chain.
+func InterruptionOf(err error) (Interruption, bool) {
+	var interruption InterruptionError
+	if !errors.As(err, &interruption) {
+		return Interruption{}, false
 	}
-	return &interruptionError{reason: reason, cause: cause}
+	return interruption.Interruption(), true
 }
 
-func (e *interruptionError) Error() string { return e.cause.Error() }
+func (e *interruptionError) Error() string {
+	if e.cause == nil {
+		return e.interruption.String()
+	}
+	return e.interruption.String() + " (" + e.cause.Error() + ")"
+}
 
 func (e *interruptionError) Unwrap() error { return e.cause }
 
-func (e *interruptionError) InterruptionReason() InterruptionReason { return e.reason }
+func (e *interruptionError) InterruptionReason() InterruptionReason { return e.interruption.Reason }
 
-func (e *interruptionError) IsRetryable() bool { return true }
+func (e *interruptionError) Interruption() Interruption { return e.interruption }
+
+func (e *interruptionError) IsRetryable() bool { return !e.interruption.CommandStarted }
 
 // RetryableError is implemented by errors from runtime backends that represent
-// transient failures (e.g. API server unavailable, rate limiting). The exec
-// layer checks for this interface to decide whether to retry a step.
+// transient failures (e.g. API server unavailable, rate limiting). Nothing
+// reads it today: no step is retried on it.
 type RetryableError interface {
 	error
 	IsRetryable() bool

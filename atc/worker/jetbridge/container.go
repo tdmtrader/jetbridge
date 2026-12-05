@@ -385,7 +385,11 @@ func (c *Container) Run(ctx context.Context, spec runtime.ProcessSpec, io runtim
 		}
 		metric.Metrics.ContainersCreated.Inc()
 		c.bindVolumesToPod(podName)
-		return newExecProcess(processID, podName, c.clientset, c.config, c, c.executor, spec, io, c.storageBackend), nil
+		process := newExecProcess(processID, podName, c.clientset, c.config, c, c.executor, spec, io, c.storageBackend)
+		// A pod this Run found rather than made may already hold the step's
+		// command, started by a web before this one.
+		process.foundPod = !needsCreate
+		return process, nil
 	}
 
 	if c.lookedUp {

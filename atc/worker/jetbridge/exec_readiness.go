@@ -226,7 +226,7 @@ func (p *execProcess) waitForRunning(ctx context.Context) error {
 			secretRecheck = left
 			continue
 		}
-		state := podStateFor(pod)
+		state := podStateFor(pod, p.commandMayHaveStarted())
 		if err := reportPodFailure(ctx, p.clientset, pod, p.processIO.Stderr, state); err != nil {
 			return err
 		}

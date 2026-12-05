@@ -63,6 +63,10 @@ type execProcess struct {
 	// that has talked.
 	execAccepted atomic.Bool
 
+	// foundPod records that Run found this pause pod already there and live,
+	// so a web before this one may have started the step's command in it.
+	foundPod bool
+
 	// runningNodeName is retained from readiness, before teardown can remove
 	// the Pod whose hostPath holds a cancelled command's partial outputs.
 	runningNodeName string
@@ -134,6 +138,14 @@ func newExecProcess(
 
 func (p *execProcess) ID() string {
 	return p.id
+}
+
+// commandMayHaveStarted reports whether the step's command may have run in
+// this pause pod. It is false only when this process made the pod and the
+// kubelet has not accepted its exec; a pod found already live may hold a
+// command a web before this one started.
+func (p *execProcess) commandMayHaveStarted() bool {
+	return p.foundPod || p.execAccepted.Load() || p.execTransportLive.Load()
 }
 
 // supervised reports whether this process should run under the in-pod task
