@@ -24,12 +24,14 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
 	"code.cloudfoundry.org/lager/v3"
 	"code.cloudfoundry.org/lager/v3/lagerctx"
 	"github.com/concourse/concourse/artifactwire"
+	"github.com/concourse/concourse/atc/db"
 	"github.com/concourse/concourse/atc/runtime"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -264,12 +266,72 @@ func (c *Container) lostRun(err error) error {
 // step has been set up: the repeat's Job or pod then stands under that name.
 // A repeat's setup says when it has disposed of the earlier runs
 // (runtime.LostRunsDisposed), and the step asks about none of them after.
+//
+// The step keeps to that, and this does not rely on it. The run asked about
+// is this container's, and it is bound to that run by its number: a Job or
+// pod that carries a later repeat's number is a later run's, and nothing of a
+// later run is touched (laterRun). One found there is also the proof that
+// this run is dead: a repeat makes nothing until its setup has disposed of
+// every run before it. Without the binding, an old interruption asked about
+// after its repeat succeeded would delete the repeat's Job or pod and the
+// exit it holds, and a web that restarted would run a finished command
+// again.
 func (c *Container) confirmLostRunDead(ctx context.Context) error {
 	logger := lagerctx.FromContext(ctx).Session("confirm-lost-run-dead", lager.Data{"handle": c.handle})
+	later, err := c.laterRunMade(ctx)
+	if err != nil {
+		return fmt.Errorf("%w: %w", runtime.ErrEarlierRunMayBeAlive, err)
+	}
+	if later {
+		logger.Info("a-later-run-of-the-step-disposed-of-this-one")
+		return nil
+	}
 	if _, err := c.discardInterruptedRun(ctx, logger, true); err != nil {
 		return fmt.Errorf("%w: %w", runtime.ErrEarlierRunMayBeAlive, err)
 	}
 	return nil
+}
+
+// laterRun reports whether a Job or pod carrying labels was made by a run of
+// the step later than this container's: it carries a repeat number greater
+// than the number of this container's run (lostRunRepeat). Within one web the
+// numbers only go up, and a web that restarted counts on from the number it
+// finds.
+//
+// A check is bound to nothing: it reuses its container, and the number on a
+// pod it finds is that of a check before it (noteRunFound), which says
+// nothing of which run is later.
+func (c *Container) laterRun(labels map[string]string) bool {
+	if c.containerSpec.Type == db.ContainerTypeCheck || c.metadata.Type == db.ContainerTypeCheck {
+		return false
+	}
+	number, err := strconv.Atoi(labels[repeatLabelKey])
+	return err == nil && number > c.lostRunRepeat()
+}
+
+// laterRunMade reports whether a later run of the step left a Job or pod:
+// the step's Job on the job step runtime, or any pod that carries the step's
+// handle.
+func (c *Container) laterRunMade(ctx context.Context) (bool, error) {
+	if c.jobRuntime() {
+		job, err := c.clientset.BatchV1().Jobs(c.config.Namespace).Get(ctx, c.podName, metav1.GetOptions{})
+		if err != nil && !apierrors.IsNotFound(err) {
+			return false, fmt.Errorf("reading the step job: %w", err)
+		}
+		if err == nil && c.laterRun(job.Labels) {
+			return true, nil
+		}
+	}
+	pods, err := c.stepPods(ctx)
+	if err != nil {
+		return false, fmt.Errorf("listing the step's pods: %w", err)
+	}
+	for i := range pods {
+		if c.laterRun(pods[i].Labels) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // discardInterruptedRun deletes what the step's earlier runs left, by an
@@ -282,8 +344,13 @@ func (c *Container) confirmLostRunDead(ctx context.Context) error {
 // A repeat's setup leaves what the repeat itself made. With own set, what
 // this container's own run made is disposed of as well: the run is over, and
 // nothing follows it.
+//
+// Either way nothing of a later run is touched (laterRun): a later repeat may
+// have been made between the look that found none and this.
 func (c *Container) discardInterruptedRun(ctx context.Context, logger lager.Logger, own bool) ([]string, error) {
-	spared := func(labels map[string]string) bool { return !own && c.ownRepeat(labels) }
+	spared := func(labels map[string]string) bool {
+		return (!own && c.ownRepeat(labels)) || (own && c.laterRun(labels))
+	}
 	var earlier []string
 	noteDirectory := func(annotations map[string]string) {
 		if directory := annotations[stepDirectoryAnnotation]; isRepeatStepDirectory(c.handle, directory) {

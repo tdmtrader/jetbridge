@@ -40,6 +40,12 @@ func (step *RetryStep) Run(ctx context.Context, state RunState) (bool, error) {
 		if InterruptedRunMayBeAlive(attemptErr) || lostRuns.MayBeAlive() {
 			break
 		}
+		// So is an attempt one of whose steps ended before the pod a web
+		// before this one made for it was looked for: the next attempt has a
+		// container of its own, and would run the command beside that pod.
+		if lostRuns.EarlierRunNotAsked() {
+			break
+		}
 
 		if attemptErr != nil {
 			continue
