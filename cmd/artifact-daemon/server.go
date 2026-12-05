@@ -291,6 +291,15 @@ func (s *Server) Handler(opts ...HandlerOption) http.Handler {
 	return mux
 }
 
+// UseMetrics replaces the server's collectors with ones made before it: the
+// notice handling starts first and counts on the same page. Call it before
+// Handler or MetricsHandler.
+func (s *Server) UseMetrics(m *metrics) {
+	if m != nil {
+		s.metrics = m
+	}
+}
+
 // MetricsHandler serves /metrics and nothing else. It is the handler for the
 // plain-HTTP listener --metrics-port opens: a Prometheus scraper holds no
 // client certificate and no CA for the daemon's TLS port, and a listener that

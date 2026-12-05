@@ -111,6 +111,9 @@ func main() {
 			os.Exit(1)
 		}
 	}
+	// The collectors are made here, before the server that serves them: the
+	// notice handling below starts first and counts on the same page.
+	daemonMetrics := newMetrics()
 	var notice *PreemptionNotice
 	if *nodeName != "" {
 		labeler = NewNodeLabeler(logger, k8sClient, *nodeName, *labelKey)
@@ -121,6 +124,7 @@ func main() {
 		var err error
 		notice, err = StartPreemptionNotice(ctx, PreemptionNoticeConfig{
 			Logger: logger, Client: k8sClient, Node: *nodeName, Labeler: labeler, GCEMode: *gcePreemptionNotice,
+			Metrics: daemonMetrics,
 		})
 		cancel()
 		if err != nil {
@@ -153,6 +157,7 @@ func main() {
 		cleanupCancel()
 		os.Exit(1)
 	}
+	server.UseMetrics(daemonMetrics)
 	closePlane := func() error { return nil }
 
 	// Set up alias persistence so volume-handle mappings survive restarts.
@@ -298,6 +303,7 @@ func main() {
 				Logger:         logger.Session("mirror"),
 				Guard:          server.Guard(),
 				Root:           server.Root(),
+				Metrics:        daemonMetrics,
 			})
 			server.SetMirrorTrigger(mirror.Trigger)
 			logger.Info("mirror-configured", lager.Data{
