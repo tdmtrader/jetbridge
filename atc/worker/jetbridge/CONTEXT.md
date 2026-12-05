@@ -232,8 +232,8 @@ _Avoid_: rescheduling, pod migration (a pod is never moved; it is replaced)
 **Interruption**:
 The loss of a step's pod independently of the command it was running. Four
 reasons: `pod_deleted`, `evicted`, `preempted` (the scheduler preempted the
-pod, or the pod carries a preemption notice) and `node_lost` (the node shut
-down or went, taking the pod). The runtime reports it as the step's typed
+pod, or the pod's node carries a **Preemption notice**) and `node_lost` (the
+node shut down or went, taking the pod). The runtime reports it as the step's typed
 error, with the reason, the pod, the node and whether the command had
 started. It is never the command's own exit: a 143 or 137 left by the signal
 that killed the command, beside a sign the pod was being taken, is the
@@ -246,6 +246,20 @@ outcome instead. Not an abort, whose log line reads "interrupted", and not a
 Run interrupting an exact execution's command.
 _Avoid_: retryable error (an interruption says what happened; whether the step
 is run again is the job's `repeat_on_node_loss`, not a property of the error)
+
+**Preemption notice**:
+Word on a Node object that its machine is being taken (ADR-0017): the
+annotation `concourse-ci.org/preemption-notice`, written by the node's
+artifact daemon with the time it was told, or a termination taint put there
+by the cloud. The daemon learns from its own Node's taint and, where one
+answers, from the Compute Engine metadata server. On notice the daemon takes
+its node's ready label off, so no step pod is placed there, and runs an
+**Evacuation**. The web reads the notice when a step pod is lost on the node,
+which makes the interruption `preempted`, and when it places a repeat, which
+is kept off the node. The web watches no node and starts no repeat on a
+notice: a repeat still waits for the earlier run to be known dead.
+_Avoid_: preemption watcher (the removed daemon feature and its chart
+values), drain (nothing is evicted)
 
 **Repeat**:
 A second or third run of a step, in place, after an **Interruption** took the
@@ -392,6 +406,14 @@ of it, node to node.
 **Mirror**:
 Replicating a streamed-in artifact to a deterministic subset of peer
 daemons.
+
+**Evacuation**:
+The daemon sending at once every output it was asked to **Mirror** and has
+not: what its queue still holds and what failed before. It runs on a
+**Preemption notice** and when the daemon is told to stop, for as long as it
+is given. It knows only what the web asked to be mirrored, which is the
+outputs of steps that have ended.
+_Avoid_: drain, flush
 
 **Peer**:
 Another node's artifact daemon.

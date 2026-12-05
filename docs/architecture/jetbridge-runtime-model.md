@@ -80,8 +80,10 @@ interruption: a typed error carrying the reason (`pod_deleted`, `evicted`,
 started. The reason is read from structured pod state only: the pod's status
 reason (`Evicted`; `Terminated`, `Shutdown`, `NodeShutdown` and `NodeLost`
 for a node that shut down or went), its `DisruptionTarget` condition, its
-deletion, and the preemption notice annotation, which turns any of those into
-`preempted`. An exit of 143 or 137 beside one of those signs is the signal's,
+deletion, and a preemption notice, which turns any of those into
+`preempted`: the web reads the lost pod's Node once, and a Node that carries
+its daemon's notice annotation or the cloud's termination taint is one that
+was being taken (below). An exit of 143 or 137 beside one of those signs is the signal's,
 not the command's, whatever phase the pod reports. With none of them the exit
 stands.
 
@@ -227,6 +229,31 @@ above (the error of an interrupted run carries the way to ask,
 `runtime.ConfirmLostRunDead`), and so can hold its build's end for up to two
 minutes; an aborted build does not wait. Reruns are counted by
 `concourse.builds.interruption_reruns` (`interruption.reason`).
+
+### Preemption notice
+
+A node says when it is being taken, on its Node object (ADR-0017). The
+node's artifact daemon learns of it from a termination taint on its own Node
+(`cloud.google.com/impending-node-termination`, read every five seconds) and,
+where a metadata server answers as Google's, from Compute Engine's
+`instance/preempted` and `instance/maintenance-event`. Off Compute Engine it
+watches no metadata. On the first notice it does two things in parallel:
+
+- one patch to its Node removes the artifact-cache ready label, which every
+  step pod requires, and writes `concourse-ci.org/preemption-notice` with the
+  time;
+- it evacuates its mirror: every output it was asked to mirror and has not is
+  sent to peers at once, for up to 30 seconds. It does the same when it is
+  told to stop.
+
+The web reads the notice in two places and watches nothing. A step pod lost
+on a node that carries notice (the annotation, not older than 15 minutes, or
+the taint) is `preempted`. A repeat is kept off every node that carries
+notice or a taint of a node Kubernetes has lost. No repeat starts on a
+notice: the earlier run must be known dead, as above, and on a node that is
+shutting down the kubelet ends the pod at the moment of the notice. A job
+with `repeat_on_node_loss: false` gets the same reason and the same
+evacuation, and nothing of it is run again.
 
 Not detected: a node that stops answering while its pod still reads Running.
 Nothing watches nodes. On the job step runtime the step waits until
