@@ -236,7 +236,9 @@ of step pods with their nodes) as its cause: every build that decided its
 status as errored was ended by one, and none was aborted (ADR-0017). Its
 terminal publication records what it was lost with, in which job, and why
 no run may be admitted in its place when one may not. It is never continued
-and its builds are never rerun.
+and its builds are never rerun. A run whose exact execution was lost with
+its node is one: the execution is closed as lost (the runtime glossary's
+**Lost outcome**), which lets its build end by the interruption.
 _Avoid_: lost run (that is one run of a step, the runtime's), retried run
 
 **Re-admission**:
@@ -245,7 +247,10 @@ admitted that one and waits on it: a landing queue's gate, or a waited
 `run_pipeline` step. At most two for one gate of one candidate or one step
 of one build, and never beside a lost run that may still be running its
 command, nor for a template job or a calling job that says
-`repeat_on_node_loss: false`. A run nobody waits on is not re-admitted.
+`repeat_on_node_loss: false`. A run nobody waits on is not re-admitted. A
+landing queue composes an entry again in place of an interrupted compose
+Run, at most twice for the entry, and admits nothing in place of an
+interrupted land Run: that pauses the queue.
 _Avoid_: rerun (a build's), repeat (a step's), retry
 
 **Terminal run**:
@@ -424,8 +429,9 @@ gate Run is admitted is moved: the entry is composed again.
 _Avoid_: flake (for no verdict), result (for the verdict)
 
 **Paused queue**:
-A landing queue held on a gate that gave no verdict twice in a row, or whose
-interrupted Run left a lost run possibly alive: it admits
+A landing queue held on a gate that gave no verdict twice in a row, on a
+gate or compose Run whose interruption left a lost run possibly alive, or on
+an interrupted land Run, which may have pushed the trunk: it admits
 and settles nothing until `fly resume-landing-queue` clears it, which gives
 that gate a fresh Run and its retry and re-admissions back, or until the held entry is ejected
 by hand, when no other open candidate holds it.
