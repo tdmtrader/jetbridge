@@ -322,6 +322,23 @@ func (p *Platform) RefuseDelivery(team string) {
 	p.refusedTeams[team] = true
 }
 
+// ProducerUnready makes the producers of team's Runs not ready, or ready
+// again, for a credential: the transport's look before a Run's claim is spent
+// fails, and so would a delivery.
+func (p *Platform) ProducerUnready(team string, unready bool) {
+	p.refusedMu.Lock()
+	defer p.refusedMu.Unlock()
+	p.unreadyTeams[team] = unready
+}
+
+// Preflights is how often the transport looked at a Run's producer before
+// the Run's claim was spent.
+func (p *Platform) Preflights(runID int) int {
+	p.node.mu.Lock()
+	defer p.node.mu.Unlock()
+	return p.node.preflights[runID]
+}
+
 // WatchDeliveries calls watch inside every credential delivery, until the
 // test ends, with the credential exactly as the transport was handed it: the
 // same slice, so a test can see what becomes of it once the handoff returns.
@@ -337,6 +354,16 @@ func (p *Platform) WatchDeliveries(t testing.TB, watch func(runID int, credentia
 }
 
 func (p *Platform) deliveryRefused(runID int) bool {
+	return p.teamOfRun(runID, p.refusedTeams)
+}
+
+func (p *Platform) producerUnready(runID int) bool {
+	return p.teamOfRun(runID, p.unreadyTeams)
+}
+
+// teamOfRun reports whether the team of runID is marked in teams. A Run
+// whose team cannot be read counts as marked.
+func (p *Platform) teamOfRun(runID int, teams map[string]bool) bool {
 	var team string
 	if err := p.conn.QueryRow(`SELECT t.name FROM pipeline_runs r JOIN pipelines p ON p.id=r.template_pipeline_id
  JOIN teams t ON t.id=p.team_id WHERE r.id=$1`, runID).Scan(&team); err != nil {
@@ -344,7 +371,7 @@ func (p *Platform) deliveryRefused(runID int) bool {
 	}
 	p.refusedMu.Lock()
 	defer p.refusedMu.Unlock()
-	return p.refusedTeams[team]
+	return teams[team]
 }
 
 // Input materializes the sealed input a Run bound under name through the

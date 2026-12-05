@@ -75,6 +75,10 @@ const Pin = "registry.example/jb-review-worker@sha256:0123456789abcdef0123456789
 // User is the local user every test acts as.
 const User = "owner"
 
+// Colleague is a second user, with the same standing on a team once Join has
+// added them: another principal, who owns none of the user's Runs.
+const Colleague = "colleague"
+
 const password = "atctest-password"
 
 var (
@@ -140,7 +144,7 @@ type Platform struct {
 	node    *node
 	teamSeq atomic.Int64
 	tokenMu sync.Mutex
-	token   string
+	tokens  map[string]string
 	// producers holds each started producer by Run ID and result, so the
 	// runtime never starts one twice.
 	producers sync.Map
@@ -148,6 +152,7 @@ type Platform struct {
 
 	refusedMu    sync.Mutex
 	refusedTeams map[string]bool
+	unreadyTeams map[string]bool
 }
 
 func start(postmaster *postgresrunner.Runner) (p *Platform, stop func(), err error) {
@@ -184,7 +189,7 @@ func start(postmaster *postgresrunner.Runner) (p *Platform, stop func(), err err
 	db.CleanupBaseResourceTypesCache()
 
 	p = &Platform{conn: conn, locks: locks, teams: db.NewTeamFactory(conn, locks),
-		runs: db.NewPipelineRunFactory(conn, locks), builds: db.NewBuildFactory(conn, locks, 0, time.Hour), refusedTeams: map[string]bool{}}
+		runs: db.NewPipelineRunFactory(conn, locks), builds: db.NewBuildFactory(conn, locks, 0, time.Hour), refusedTeams: map[string]bool{}, unreadyTeams: map[string]bool{}}
 
 	p.node, err = startNode(conn)
 	if err != nil {
@@ -192,6 +197,7 @@ func start(postmaster *postgresrunner.Runner) (p *Platform, stop func(), err err
 	}
 	cleanups = append(cleanups, p.node.stop)
 	p.node.refused = p.deliveryRefused
+	p.node.unready = p.producerUnready
 
 	server := httptest.NewUnstartedServer(nil)
 	p.URL = "http://" + server.Listener.Addr().String()
@@ -221,7 +227,7 @@ func (p *Platform) web(logger lager.Logger, postmaster *postgresrunner.Runner) (
 	}
 	fail := func(err error) (http.Handler, func(), error) { _ = store.Close(); return nil, nil, err }
 	dex, err := dexserver.NewDexServer(&dexserver.DexConfig{
-		Logger: logger.Session("dex"), PasswordConnector: "local", Users: map[string]string{User: password},
+		Logger: logger.Session("dex"), PasswordConnector: "local", Users: map[string]string{User: password, Colleague: password},
 		Clients: map[string]string{"fly": "Zmx5"}, Expiration: 24 * time.Hour,
 		IssuerURL: p.URL + "/sky/issuer", RedirectURL: p.URL + "/sky/callback", SigningKey: key, Storage: store,
 		RefreshTokenIdleTimeout: time.Hour, RefreshTokenAbsoluteTimeout: 24 * time.Hour, RefreshTokenReuseInterval: time.Second,
@@ -344,33 +350,60 @@ func (p *Platform) Install(t testing.TB, team, name string, config atc.Config) {
 	}
 }
 
+// Join makes the colleague an owner of team, beside the user.
+func (p *Platform) Join(t testing.TB, team string) {
+	t.Helper()
+	found, ok, err := p.teams.FindTeam(team)
+	if err != nil || !ok {
+		t.Fatalf("team %s: %v", team, err)
+	}
+	if err := found.UpdateProviderAuth(atc.TeamAuth{"owner": {"users": {"local:" + User, "local:" + Colleague}}}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // Token is the user's token from a password grant, as fly login obtains it.
 func (p *Platform) Token(t testing.TB) string {
 	t.Helper()
+	return p.tokenOf(t, User)
+}
+
+func (p *Platform) tokenOf(t testing.TB, user string) string {
+	t.Helper()
 	p.tokenMu.Lock()
 	defer p.tokenMu.Unlock()
-	if p.token != "" {
-		return p.token
+	if p.tokens[user] != "" {
+		return p.tokens[user]
 	}
 	config := oauth2.Config{ClientID: "fly", ClientSecret: "Zmx5", Endpoint: oauth2.Endpoint{TokenURL: p.URL + "/sky/issuer/token"},
 		Scopes: []string{"openid", "profile", "email", "federated:id", "groups", "offline_access"}}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	granted, err := config.PasswordCredentialsToken(ctx, User, password)
+	granted, err := config.PasswordCredentialsToken(ctx, user, password)
 	if err != nil {
 		t.Fatalf("password grant: %v", err)
 	}
-	p.token, _ = granted.Extra("id_token").(string)
-	if p.token == "" {
-		p.token = granted.AccessToken
+	token, _ := granted.Extra("id_token").(string)
+	if token == "" {
+		token = granted.AccessToken
 	}
-	return p.token
+	if p.tokens == nil {
+		p.tokens = map[string]string{}
+	}
+	p.tokens[user] = token
+	return token
 }
 
 // Client is an HTTP client presenting the user's token.
 func (p *Platform) Client(t testing.TB) *http.Client {
 	t.Helper()
 	return &http.Client{Timeout: 5 * time.Minute, Transport: bearer{token: p.Token(t), next: http.DefaultTransport}}
+}
+
+// ColleagueClient is an HTTP client presenting the colleague's token.
+func (p *Platform) ColleagueClient(t testing.TB) *http.Client {
+	t.Helper()
+	return &http.Client{Timeout: 5 * time.Minute, Transport: bearer{token: p.tokenOf(t, Colleague), next: http.DefaultTransport}}
 }
 
 type bearer struct {
