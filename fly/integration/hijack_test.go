@@ -1029,6 +1029,37 @@ var _ = Describe("hijack", func() {
 					Expect(sess.Err).To(gbytes.Say("error: 403 Forbidden websocket: bad handshake"))
 				})
 			})
+
+			// A web on the job step runtime refuses the intercept before any
+			// session, as an HTTP answer whose plain-text body says why and what
+			// to do instead. That body is all the user has to go on.
+			Context("when the web refuses the intercept and says why", func() {
+				const refusal = "intercept refused for container \"container-id\": this web runs steps under the job step runtime.\n" +
+					"To debug the step, exec into its pod:\n" +
+					"  kubectl -n concourse get pods -l concourse.ci/handle=container-id"
+
+				JustBeforeEach(func() {
+					atcServer.AppendHandlers(
+						ghttp.CombineHandlers(
+							ghttp.VerifyRequest("GET", fmt.Sprintf("/api/v1/teams/main/containers/%s/hijack", id)),
+							func(w http.ResponseWriter, r *http.Request) {
+								http.Error(w, refusal, http.StatusConflict)
+							},
+						),
+					)
+				})
+
+				It("prints the refusal as the web wrote it and exits 1, without starting a session", func() {
+					flyCmd := exec.Command(flyPath, "-t", targetName, "hijack", "--handle", "container-id")
+					sess, err := gexec.Start(flyCmd, GinkgoWriter, GinkgoWriter)
+					Expect(err).NotTo(HaveOccurred())
+
+					Eventually(sess).Should(gexec.Exit(1))
+
+					Expect(string(sess.Err.Contents())).To(ContainSubstring("error: 409 Conflict: " + refusal + "\n"))
+					Expect(string(sess.Err.Contents())).NotTo(ContainSubstring("bad handshake"))
+				})
+			})
 		})
 
 		Context("when container does not exist", func() {

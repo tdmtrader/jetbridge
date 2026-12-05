@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"os"
 	"strings"
@@ -57,7 +58,7 @@ func (h *Hijacker) Hijack(ctx context.Context, teamName, handle string, spec atc
 	}
 	conn, response, err := dialer.Dial(url, header)
 	if err != nil {
-		return -1, false, fmt.Errorf("%s %w", response.Status, err)
+		return -1, false, handshakeError(response, err)
 	}
 
 	defer conn.Close()
@@ -76,6 +77,33 @@ func (h *Hijacker) Hijack(ctx context.Context, teamName, handle string, spec atc
 	exitStatus, exeNotFound := h.handleOutput(conn, pio)
 
 	return exitStatus, exeNotFound, nil
+}
+
+// handshakeError is what a hijack that never became a session failed with.
+// A server that refused in plain text said why, and that is what the user
+// needs to read (the job step runtime's refusal says what to do instead); any
+// other answer is reported by its status. No answer at all is the dial's own
+// error.
+func handshakeError(response *http.Response, dialErr error) error {
+	if response == nil {
+		return dialErr
+	}
+	if reason := refusalReason(response); reason != "" {
+		return fmt.Errorf("%s: %s", response.Status, reason)
+	}
+	return fmt.Errorf("%s %w", response.Status, dialErr)
+}
+
+// refusalReason is the plain-text body of a refused handshake, or "" when the
+// server sent none. The websocket dialer keeps only the body's first 1024
+// bytes, which is the most this returns.
+func refusalReason(response *http.Response) string {
+	mediaType, _, err := mime.ParseMediaType(response.Header.Get("Content-Type"))
+	if err != nil || mediaType != "text/plain" || response.Body == nil {
+		return ""
+	}
+	body, _ := io.ReadAll(response.Body)
+	return strings.TrimSpace(string(body))
 }
 
 func (h *Hijacker) hijackRequestParts(teamName, handle string) (string, http.Header, error) {

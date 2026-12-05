@@ -105,4 +105,43 @@ var _ = Describe("Hijacker", func() {
 			Eventually(didGetPing).Should(BeClosed())
 		})
 	})
+
+	Describe("a hijack that never becomes a session", func() {
+		hijack := func(target string) error {
+			h := hijacker.New(&tls.Config{InsecureSkipVerify: true}, rata.NewRequestGenerator(target, atc.Routes), nil)
+			_, _, err := h.Hijack(context.Background(), "some-team", "hello", atc.HijackProcessSpec{Path: "sh"}, hijacker.ProcessIO{
+				In:  make(chan atc.HijackInput, 1),
+				Out: gbytes.NewBuffer(),
+				Err: gbytes.NewBuffer(),
+			})
+			return err
+		}
+
+		It("reports a plain-text refusal as the server wrote it", func() {
+			server.AppendHandlers(func(w http.ResponseWriter, r *http.Request) {
+				http.Error(w, "intercept refused:\n  do this instead", http.StatusConflict)
+			})
+
+			Expect(hijack(server.URL())).To(MatchError("409 Conflict: intercept refused:\n  do this instead"))
+		})
+
+		It("reports only the status of a refusal that is not plain text", func() {
+			server.AppendHandlers(ghttp.RespondWith(http.StatusBadGateway, "<html>a proxy's page</html>", http.Header{"Content-Type": {"text/html"}}))
+
+			Expect(hijack(server.URL())).To(MatchError("502 Bad Gateway websocket: bad handshake"))
+		})
+
+		It("reports only the status of a refusal with no body", func() {
+			server.AppendHandlers(ghttp.RespondWith(http.StatusNotFound, nil))
+
+			Expect(hijack(server.URL())).To(MatchError("404 Not Found websocket: bad handshake"))
+		})
+
+		It("reports the dial's own error when nothing answers", func() {
+			unreachable := server.URL()
+			server.Close()
+
+			Expect(hijack(unreachable)).To(MatchError(ContainSubstring("connection refused")))
+		})
+	})
 })
