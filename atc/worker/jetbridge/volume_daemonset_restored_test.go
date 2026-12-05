@@ -23,6 +23,7 @@ package jetbridge
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -33,6 +34,7 @@ import (
 	"time"
 
 	"code.cloudfoundry.org/lager/v3/lagertest"
+	"github.com/concourse/concourse/atc/runtime"
 	discoveryv1 "k8s.io/api/discovery/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
@@ -164,6 +166,12 @@ func TestDaemonSetVolume_StreamOut_FallsBack_PreservesNotFoundOnProbeMiss(t *tes
 	// the producer attempt.
 	if strings.Contains(err.Error(), "connection refused") {
 		t.Errorf("error should not be raw connection-refused after fallback; got: %v", err)
+	}
+	// And it says the artifact is lost, in a way a caller can tell from any
+	// other failure: a step run again after its node was lost ends on it
+	// instead of being run a third time.
+	if !errors.Is(err, runtime.ErrInputLost) {
+		t.Errorf("an artifact on no node and no peer = %v, want an error that is runtime.ErrInputLost", err)
 	}
 }
 
