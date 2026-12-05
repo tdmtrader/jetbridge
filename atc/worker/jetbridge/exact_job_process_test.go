@@ -2161,37 +2161,6 @@ var _ = Describe("An exact execution on the job step runtime", func() {
 			ask(container)
 			Expect(classifier.nodes).To(Equal([]string{"node-9"}), "the ledger was asked on no node, which production refuses")
 		})
-
-		// fly intercept reaches a step with a handle and no spec, so the
-		// capture's step directory is read off the pod: the Job's pod.
-		It("is asked about the capture's step directory by an intercept, read from the Job's pod", func() {
-			webStep = func(spec *runtime.ContainerSpec, config *Config) {
-				spec.Outputs = runtime.OutputPaths{"result": "/tmp/build/result"}
-				Expect(spec.ExecutionControl.SelectCapture(runtime.DurableOutputCapture{
-					Version: runtime.DurableOutputCaptureVersion, Identity: identity, Output: "result",
-					SourceControlGrant: "source-control-grant", CaptureDeadline: time.Now().Add(time.Hour),
-					Node: "node-1", NodeUID: executioncontrol.NodeUID(harnessNodeUID),
-				})).To(Succeed())
-				config.ArtifactDaemonResolveCapabilityKey = capKey()
-				config.ArtifactHelperImage = "busybox:latest"
-				config.ArtifactDaemonPort = 7780
-				config.OutputPlaneEnabled = true
-			}
-			webBackend = func(config Config) StorageBackend { return NewDaemonSetBackend(config, nil, nil, nil) }
-			container = newWeb()
-			podFor = templatePod
-			run()
-
-			intercept := &Container{
-				handle: container.handle, podName: jobName, metadata: container.metadata,
-				clientset: clientset, config: container.config, properties: map[string]string{},
-				lookedUp: true,
-			}
-			ask(intercept)
-			Expect(classifier.asked).To(Equal([]string{container.containerSpec.ExecutionControl.Capture.Directory()}),
-				"the intercept asked about the handle, a sibling of the directory the hold protects")
-			Expect(classifier.nodes).To(Equal([]string{"node-1"}))
-		})
 	})
 
 	Describe("a pod its node took after the start", func() {

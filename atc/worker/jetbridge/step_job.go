@@ -637,11 +637,7 @@ func (c *Container) awaitJobPod(ctx context.Context) (*corev1.Pod, error) {
 
 // resolvePodName is the name of the pod this container's step runs in. Under
 // the exec runtime that is the pod the container named; under the job
-// runtime it is the Job's pod, found once and remembered. A looked-up
-// container on a job-runtime worker may name either: a Job's pod when one
-// exists, else a pause pod the exec runtime left. It reads and writes that
-// pod's annotations as its properties; it execs nothing into it
-// (Container.InterceptRefusal).
+// runtime it is the Job's pod, found once and remembered.
 func (c *Container) resolvePodName(ctx context.Context) (string, error) {
 	c.mu.RLock()
 	name := c.jobPodName
@@ -649,14 +645,11 @@ func (c *Container) resolvePodName(ctx context.Context) (string, error) {
 	if name != "" {
 		return name, nil
 	}
-	if !c.jobRuntime() && !(c.lookedUp && c.config.StepRuntime == StepRuntimeJob) {
+	if !c.jobRuntime() {
 		return c.podName, nil
 	}
 	pod, err := c.findJobPod(ctx)
 	if err != nil {
-		if c.lookedUp && errors.Is(err, errJobPodNotFound) {
-			return c.podName, nil
-		}
 		return "", err
 	}
 	c.mu.Lock()

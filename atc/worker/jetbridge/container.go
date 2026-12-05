@@ -78,9 +78,8 @@ type Container struct {
 	storageBackend  StorageBackend
 	// lookedUp is true when the Container was built by LookupContainer
 	// (fly hijack/intercept). Such a Container has no ContainerSpec -- it can
-	// only attach to a pod some step already created, never build one. Its
-	// Run starts nothing InterceptRefusal refuses, so under the job step
-	// runtime it execs nothing.
+	// only attach to a pod some step already created, never build one, and
+	// its Run first asks InterceptRefusal whether it may attach at all.
 	lookedUp bool
 	// reused is true when FindOrCreateContainer found an existing container
 	// in the DB (crash-recovery path). In DaemonSet mode this means the
@@ -231,10 +230,7 @@ func newContainer(
 // runtime no intercept is exec'd into a step's pod, whichever runtime made the
 // pod (a step Job's, a pause pod left from before a switch to job, a Run-owned
 // exact execution's pause pod) and whether or not this web holds an exec
-// transport. The operator debugs with kubectl exec instead. The API asks
-// it before it opens an intercept session; Run asks it of a looked-up
-// container before anything else, so no looked-up container reaches an exec
-// the configuration refuses.
+// transport. The operator debugs with kubectl exec instead.
 func (c *Container) InterceptRefusal() error {
 	if c.config.StepRuntime == StepRuntimeJob {
 		return runtime.InterceptRefusedError{Message: fmt.Sprintf(

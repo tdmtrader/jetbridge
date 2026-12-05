@@ -707,7 +707,9 @@ func (c *Container) captureStepDirectoryOf(ctx context.Context) string {
 		return ""
 	}
 
-	pod, err := c.stepPod(ctx)
+	// A looked-up container is taken only on the exec step runtime
+	// (InterceptRefusal), so its pod is the pause pod of its name.
+	pod, err := c.clientset.CoreV1().Pods(c.config.Namespace).Get(ctx, c.podName, metav1.GetOptions{})
 	if err != nil {
 		return ""
 	}
