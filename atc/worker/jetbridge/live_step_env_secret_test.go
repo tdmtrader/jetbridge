@@ -157,7 +157,7 @@ func TestLiveATaskParamIsReadFromTheStepsOwnSecret(t *testing.T) {
 
 func TestLiveJobRuntimeTaskParamIsReadFromTheStepsOwnSecret(t *testing.T) {
 	handle := "live-job-step-env-" + time.Now().Format("150405")
-	worker, clientset, cfg := jobRuntimeWorker(t, nil, "")
+	worker, clientset, cfg := jobRuntimeWorker(t, nil, liveStepChannel{})
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 	metadata := db.ContainerMetadata{Type: db.ContainerTypeTask, StepName: "job-step-env"}
