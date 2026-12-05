@@ -110,13 +110,13 @@ var _ = Describe("a Run credential pulled by its producer", func() {
 	post := func(path, body string) *httptest.ResponseRecorder {
 		request := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body)).WithContext(ctx)
 		request.Header.Set("Authorization", "Bearer tok-producer")
-		recorder := httptest.NewRecorder()
+		recorder := newConnRecorder()
 		if path == RunCredentialReadyPath {
 			routes.ServeReady(recorder, request)
 		} else {
 			routes.ServePoll(recorder, request)
 		}
-		return recorder
+		return recorder.ResponseRecorder
 	}
 	// produce plays the producer: it asks for askedRun's credential until it
 	// is answered something other than "ask again", runs staged, and

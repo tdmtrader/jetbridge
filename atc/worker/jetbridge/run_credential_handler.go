@@ -52,6 +52,13 @@ const (
 	// runCredentialVerdictWait is how long an acknowledgement waits for the
 	// delivery's check of the pod before it is answered 503.
 	runCredentialVerdictWait = 10 * time.Second
+	// runCredentialRequestBudget is how long either request may take from
+	// the moment its handler starts: reading its body, the token's review,
+	// the hold or the wait, and writing its answer. Past it the connection's
+	// reads and writes fail and the request is over, whoever was slow. The
+	// web's server sets no timeout of its own, and a caller here holds a
+	// rendezvous wait and, on a poll's 200, a copy of the credential.
+	runCredentialRequestBudget = time.Minute
 )
 
 // RunCredentialHandler serves the Run credential pull's two routes from one
@@ -62,9 +69,10 @@ type RunCredentialHandler struct {
 	Namespace   string
 	Credentials *RunCredentials
 
-	// pollHold and verdictWait replace runCredentialPollHold and
-	// runCredentialVerdictWait when set. Only a test sets them.
-	pollHold, verdictWait time.Duration
+	// pollHold, verdictWait and requestBudget replace runCredentialPollHold,
+	// runCredentialVerdictWait and runCredentialRequestBudget when set. Only
+	// a test sets them.
+	pollHold, verdictWait, requestBudget time.Duration
 }
 
 // runCredentialRequest is the body of both requests; a poll sends no delivery.
@@ -88,7 +96,8 @@ type runCredentialReady struct {
 //	403  the pod is not an exact execution's step Job pod
 //	409  the pod asked for another Run than the offer's; the offer is failed
 //	410  the pod's offer here is acknowledged or closed
-//	503  the token or the pod could not be read, or the web is shutting down
+//	503  the token or the pod could not be read, the web is shutting down, or
+//	     the request's connection cannot be held to a deadline
 func (h *RunCredentialHandler) ServePoll(w http.ResponseWriter, r *http.Request) {
 	pod, request, ok := h.admit(w, r, false)
 	if !ok {
@@ -138,6 +147,8 @@ func (h *RunCredentialHandler) ServePoll(w http.ResponseWriter, r *http.Request)
 	clear(taken.credential)
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Content-Length", fmt.Sprint(len(body)))
+	// The write is bounded by the request's budget: a pod that does not read
+	// its answer does not hold these bytes here.
 	if _, err := w.Write(body); err != nil {
 		// The pod may have all, some or none of it, and may ask again.
 		h.Logger.Info("run-credential-answer-not-written", lager.Data{"pod": pod.Name, "run": taken.runID, "reason": err.Error()})
@@ -157,8 +168,9 @@ func (h *RunCredentialHandler) ServePoll(w http.ResponseWriter, r *http.Request)
 //	404  this web holds no such delivery for the pod
 //	409  the delivery failed after the acknowledgement
 //	410  the delivery had given up before the acknowledgement
-//	503  no verdict yet, the token or the pod could not be read, or the web
-//	     is shutting down; asking again is safe
+//	503  no verdict yet, the token or the pod could not be read, the web is
+//	     shutting down, or the request's connection cannot be held to a
+//	     deadline; asking again is safe
 func (h *RunCredentialHandler) ServeReady(w http.ResponseWriter, r *http.Request) {
 	pod, request, ok := h.admit(w, r, true)
 	if !ok {
@@ -191,14 +203,29 @@ func (h *RunCredentialHandler) ServeReady(w http.ResponseWriter, r *http.Request
 }
 
 // admit is what both routes do first: it marks the response uncacheable and
-// its connection one-use, authenticates the pod, requires an exact
-// execution's step Job pod, and reads the request. It has answered the
-// request when it reports false.
+// its connection one-use, holds the connection to the request's budget,
+// authenticates the pod, requires an exact execution's step Job pod, and
+// reads the request. It has answered the request when it reports false.
 func (h *RunCredentialHandler) admit(w http.ResponseWriter, r *http.Request, acknowledgement bool) (*corev1.Pod, runCredentialRequest, bool) {
 	w.Header().Set("Cache-Control", "private, no-store")
 	// The next request is balanced afresh across the web's replicas, whatever
 	// the client would have done.
 	w.Header().Set("Connection", "close")
+	// Both deadlines are set before anything is read or decided, and a
+	// connection that cannot take them is not served: these routes sit
+	// outside the web's own auth, and nothing else bounds a caller that
+	// sends its body, or reads its answer, a byte at a time.
+	budget := h.requestBudget
+	if budget == 0 {
+		budget = runCredentialRequestBudget
+	}
+	deadline := time.Now().Add(budget)
+	controller := http.NewResponseController(w)
+	if err := errors.Join(controller.SetReadDeadline(deadline), controller.SetWriteDeadline(deadline)); err != nil {
+		h.Logger.Error("run-credential-connection-unbounded", err)
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return nil, runCredentialRequest{}, false
+	}
 	if r.Method != http.MethodPost {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return nil, runCredentialRequest{}, false
