@@ -437,21 +437,112 @@ delete the privileged pods it lists beyond a grant (or abort their builds)
 before reading the audit as the gate's. To back out, set `any` (or remove the
 value) and sync.
 
-## Switching the step runtime (2026-12-05)
+## The `job` step runtime without exec (2026-12-05)
 
-`kubernetes.stepRuntime` now covers every step, a Run's exact executions
-included: under `job` each is a step Job, and under `exec` each is a pause
-pod, as before. Nothing else in the values changes, and the Role is the same
-as before for each value.
+For an operator moving a deployment to `kubernetes.stepRuntime: job`, or
+upgrading one that already runs `job`. A deployment on `exec`, the default,
+has nothing to drain and nothing to change; two things reach it, both marked
+below (a credential handoff can answer 409, and its web lists step Jobs).
 
-**Drain builds before changing the value, in either direction.** A step
-belongs to the step runtime that started it. A web that finds a step whose
-pause pod (the web now runs `job`) or step Job (the web now runs `exec`) the
+From this release a web on `job` execs into no pod:
+
+- every step it runs is a step Job, a Run's exact executions included
+  ([ADR-0018](../../docs/adr/0018-under-the-job-step-runtime-an-exact-execution-is-a-step-job.md));
+- `fly intercept` is refused;
+- a Run's credential is pulled by its result producer
+  ([ADR-0017](../../docs/adr/0017-a-step-jobs-producer-pulls-its-run-credential.md));
+- the web constructs no exec transport at all, so it cannot reach anything
+  the `exec` runtime left in a pause pod.
+
+**None of this has run on a cluster.** It is covered by unit and component
+tests (a fake API server, a real node ledger, and for a Run's cancellation a
+real database). Make the first move to it on a deployment you can drain and
+switch back.
+
+### What is different under `job`
+
+**`fly intercept` is refused.** The web answers 409 with the reason before a
+session starts, for every container, and `fly intercept` prints it. To debug
+a step, exec into its pod under your own Kubernetes permissions while the
+step runs (a step Job's pod ends with its command):
+
+    kubectl -n <step namespace> get pods -l concourse.ci/handle=<handle>
+    kubectl -n <step namespace> exec -it <pod> -c main -- sh
+
+The refusal names the namespace and the handle. To intercept through `fly`,
+the deployment has to run `exec`.
+
+**A Run's result producers need a worker image that pulls.** Under `job`
+every producer is in a step Job's pod, which cannot be handed its credential
+by exec, so its worker asks the web for it. The web serves
+`/runtime/v1/run-credential` and `/runtime/v1/run-credential/ready` to step
+pods, on the port and under the NetworkPolicy rules the step envelope route
+already has, and gives an exact task's container the URL and its step token
+file (`JETBRIDGE_RUN_CREDENTIAL_URL`, `JETBRIDGE_STEP_TOKEN_FILE`; a task
+param of either name is refused). A `jb-review-worker` image built before
+this release never asks: the handoff is refused after 30 seconds, before the
+Run's one-use claim is spent, the submission reports that nothing was
+claimed, and the web logs `run-credential-not-ready` with the reason.
+Repeating it fails the same way on that image. Build the worker image from
+this release and replace the digest in `web.runCredentialWorkerImages`
+before the deployment runs `job` on this release. The templates need no edit,
+and the new image works under `exec` unchanged, so pinning it early is safe.
+
+**The step channel is plain in-cluster HTTP, and the credential now crosses
+it.** The pull is served where the step envelope is, at
+`--kubernetes-step-envelope-url`, which the chart sets to the web's Service
+over HTTP; exec carried the credential over verified TLS. Two things are
+lost. Confidentiality: the credential and the pod's step token cross the pod
+network in clear, and a token read there can be replayed, for as long as the
+pod lives, to ask the web for that pod's credential. Integrity: nothing
+proves the web to the worker, so whatever can answer in the web's place on
+that network can hand the worker a credential of its own and tell it ready;
+the worker then opens a provider session under that account and sends the
+Run's inputs there, while the web records no readiness. Serving the step
+envelope URL over https, verified against a CA given to the pod, is the
+follow-up that closes both. Until then, run Runs under `job` only where the
+pod network between step pods and the web is trusted.
+
+**With several web replicas a handoff can miss.** The credential waits for
+its pod in the memory of the one web replica that took the owner's request.
+The handoff succeeds with high probability, not certainty; one that misses
+is refused or fails, says so, and is made or submitted again.
+
+**The launcher takes no proxy from the step's environment.** Its envelope
+fetch, and the worker's pull, go to the envelope URL directly. Step pods that
+could reach the web only through `HTTP_PROXY`/`HTTPS_PROXY` set in the step's
+environment cannot start under `job`.
+
+**A credential handoff can answer 409, under either step runtime.** The web
+looks at the producer before it claims the Run's one delivery. A producer
+that is not there to receive (its execution ended, its pod is gone, or under
+`job` its pod is not asking this web) is refused with 409 and nothing is
+claimed, where the handoff used to claim and then fail with 503. `jb review`
+and `jb implement` say so and the same command retries. A client of the API
+that treats every non-200 from `POST .../runs/N/credentials/RESULT` as final
+should treat 409 as "not claimed, may be made again".
+
+### Drain before the upgrade, and before any change of the value
+
+A step belongs to the step runtime that started it. A web that finds a step
+whose pause pod (the web runs `job`) or step Job (the web runs `exec`) the
 other runtime made does not run it again, does not follow it, and deletes
 nothing. Before this release such a step was silently run a second time
 beside the first pod.
 
-What the web does with such a step depends on whether it had finished:
+**Upgrading a deployment that already runs `job` is such a change for its
+Runs.** Before this release a Run's exact executions ran on pause pods under
+either value, so the ones in flight when the new image starts are, to the new
+web, steps the `exec` runtime started, and the new web cannot exec into
+them. Ordinary builds on a `job` deployment are unaffected by the upgrade.
+
+To drain: pause the pipelines, the landing queue and anything else that
+admits Runs; wait for `fly builds --count 200` to show nothing `started`, and
+for `kubectl -n <step namespace> get pods,jobs -l concourse.ci/handle` to
+show no running step; then move the image or change the value, and sync. For
+the upgrade of a `job` deployment it is enough that no Run is in flight.
+
+### A step caught in flight anyway
 
 - **A step that had finished is reported as it finished**, wherever its
   result is on record outside the pod's process: the exit status noted on an
@@ -467,104 +558,56 @@ What the web does with such a step depends on whether it had finished:
 
 A Run's build with an exact execution still open does not finish by
 erroring: the build stays unfinished, and the Run `running`, until the
-execution is closed. There are two ways to close it, and which one works
-depends on which runtime started the execution.
+execution is closed. Which web can close it depends on which runtime started
+the execution.
 
 - **Started under `job`, the web now on `exec`.** Abort the build. Stopping
   a step Job's command and reading how it ended are Kubernetes API calls, so
-  the web closes the execution on either runtime. Or switch back to `job`,
+  a web on either runtime closes the execution. Or switch back to `job`,
   where the build picks its Job up again.
 - **Started under `exec`, the web now on `job`.** Stopping the command and
-  reading its exit are an exec into the pause pod, so only a web that holds
-  the exec transport can close it. A web on `exec` always holds it; in this
-  release a web on `job` holds it too, so aborting the build closes the
-  execution there. A web that does not hold it leaves the execution open and
-  logs `execution-needs-the-exec-step-runtime` with the execution, its node
-  and this remedy: switch back to `exec` and abort the build, or let it
-  finish, there.
-- **Either way, an execution whose command never started** is closed by
-  aborting its build, on either runtime.
+  reading its exit are an exec into the pause pod, and a web on `job` holds
+  no exec transport: aborting the build there does not close the execution.
+  The web leaves it open and logs `execution-needs-the-exec-step-runtime`
+  with the execution, its node and the remedy. Set
+  `kubernetes.stepRuntime: exec` (on this release's image), and there abort
+  the build or let it finish; then drain and switch to `job` again.
+- **An execution the node recorded no start for** is closed by aborting its
+  build, on either runtime. One whose start was recorded and then never
+  delivered into its pause pod counts as started under `exec`: closing it is
+  an exec too.
 
-**A pause pod can be read for 24 hours.** Its container is `sleep 86400`.
-An execution the `exec` runtime started must be closed, by its own web or by
-an abort on a web that holds the exec transport, within 24 hours of its pause
-pod's creation. After that the pod has exited, the exit journal in it cannot
-be read by anyone, and the execution cannot be closed: its Run stays
-`running`. Nothing records a closure that was not observed. Do not leave a
-Run caught by a switch overnight.
+**The limit is 24 hours.** A pause pod's container is `sleep 86400`. An
+execution the `exec` runtime started must be closed by a web on `exec`
+within 24 hours of its pause pod's creation. After that the pod has exited,
+the exit journal in it cannot be read by anyone, and the execution cannot be
+closed: its Run stays `running`. Nothing records a closure that was not
+observed. Do not leave a Run caught by a switch overnight.
+
+**A finished pause pod the `exec` runtime left is not ended early.** A Run's
+finished task on a pause pod is owed an early end of its pause container, so
+that it reserves nothing ([ADR-0014](../../docs/adr/0014-a-finished-step-reserves-nothing.md));
+when the web that owed it is gone, the reaper of a web on `exec` pays it. The
+reaper of a web on `job` cannot: such a pod keeps its requests reserved
+until its build ends, when the reaper deletes it as it deletes any pod.
+
+### Going back to `exec`
+
+Drain as above, set `kubernetes.stepRuntime: exec` (or remove the value) and
+sync. Nothing else is undone by hand: the web holds the exec transport
+again, `fly intercept` works, credentials are handed over by exec, and the
+worker image pinned for the pull serves `exec` unchanged.
 
 **The `exec` web lists step Jobs.** To find a step the `job` runtime left, a
 web on `exec` lists `batch/jobs` by the step's name before it makes a pause
-pod. The chart's Role grants that in both modes. A hand-written Role without
-it is tolerated: the web logs `step-jobs-not-listed` once and does not look
-again until it restarts, so on that deployment a step the `job` runtime left
-is not found and a pause pod is made beside its Job. Any other failure of
-that list fails the step.
+pod, and its reaper collects the step Jobs left behind. The chart's Role
+grants that under both step runtimes. A hand-written Role without it is tolerated: the
+web logs `step-jobs-not-listed` once and does not look again until it
+restarts, so on that deployment a step the `job` runtime left is not found
+and a pause pod is made beside its Job. Any other failure of that list fails
+the step.
 
-**Upgrading a deployment that already runs `job` is such a switch for its
-Runs.** Before this release a Run's exact executions ran on pause pods under
-either value, so the ones in flight when the new image starts are, to the new
-web, steps the `exec` runtime started. Let Runs finish before the image
-moves: pause the landing queue and anything else that admits Runs, and wait
-for their builds to end. A Run caught mid-execution anyway is closed as
-above: abort its build within 24 hours of the step's start, or run the new
-image with `kubernetes.stepRuntime: exec` until it ends and then switch back
-to `job` with nothing in flight. Ordinary builds on a `job` deployment are
-unaffected by the upgrade, and a deployment on `exec` has nothing to drain
-for it.
-
-To drain: pause the pipelines and the landing queue, wait for
-`fly builds --count 200` to show nothing `started`, and for
-`kubectl -n <step namespace> get pods,jobs -l concourse.ci/handle` to show no
-running step, then change the value and sync.
-
-## The Run credential pull (2026-12-04)
-
-Nothing in the chart changes: no value, no Role rule, no NetworkPolicy rule.
-Under `kubernetes.stepRuntime: job` the web additionally serves
-`/runtime/v1/run-credential` and `/runtime/v1/run-credential/ready` to step
-pods, on the port and under the rules the step envelope route already has.
-
-**Pin a worker image that has the pull wherever Run producers run as step
-Jobs.** A Run's result producer in a step Job's pod cannot be exec'd into, so
-there its worker asks the web for the owner's credential
-([ADR-0017](../../docs/adr/0017-a-step-jobs-producer-pulls-its-run-credential.md)).
-A `jb-review-worker` image built before this never asks: the handoff is
-refused after 30 seconds, before the Run's one-use claim is spent, the
-submission reports that nothing was claimed and the web logs
-`run-credential-not-ready` with the reason. Repeating it fails the same way
-on that image. Build the worker image from this release or later and replace
-the digest in `web.runCredentialWorkerImages`; the templates need no edit,
-and the new image works under `exec` unchanged. The new pin is needed
-wherever a Run's producers run as step Jobs; pinning it before that is safe.
-
-**A credential handoff can now answer 409.** Under either step runtime the
-web looks at the producer before it claims the Run's one delivery. A
-producer that is not there to receive (its execution ended, its pod is gone,
-or under the pull its pod is not asking this web) is refused with 409 and
-nothing is claimed, where the handoff used to claim and then fail with 503.
-`jb review` and `jb implement` say so and the same command retries. A client
-of the API that treats every non-200 from
-`POST .../runs/N/credentials/RESULT` as final should treat 409 as "not
-claimed, may be made again".
-
-Three things to know before relying on the pull. The route is plain
-in-cluster HTTP, as the step envelope's is, where exec carried the credential
-over verified TLS. That loses confidentiality: the credential and the pod's
-step token cross the pod network in clear, and a token read there can be
-replayed, for as long as the pod lives, to ask the web for that pod's
-credential. It also loses integrity: nothing proves the web to the worker,
-so whatever can answer in the web's place on that network can hand the worker
-a credential of its own and tell it ready, and the worker then opens a
-provider session under that account and sends the Run's inputs there, while
-the web records no readiness. Serving the step envelope URL over https,
-verified against a CA given to the pod, is the follow-up that closes both.
-And the credential waits for its pod in the memory of the one web replica
-that took the owner's request: with several web replicas the handoff
-succeeds with high probability rather than certainty, and one that misses
-is refused or fails and is made or submitted again.
-
-**The launcher no longer honours a proxy from the step's environment.** Its
-envelope fetch goes to `--kubernetes-step-envelope-url` directly. Step pods
-that could reach the web only through `HTTP_PROXY`/`HTTPS_PROXY` set in the
-step's environment cannot start under `job`.
+**Going back to an older image is a change of runtime for Runs too.** An
+image from before this release, on `job`, runs a Run's exact executions on
+pause pods and has no rule for a step the other runtime started: it makes a
+second pod beside a step Job it finds. Drain before rolling the image back.

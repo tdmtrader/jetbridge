@@ -121,17 +121,22 @@ pause pod's journal.
 ## Consequences
 
 - Under `job` the web runs, follows, stops and recovers every step without
-  the exec transport. What can still exec is three things, each listed with
-  its reason beside the code (`execSitesUnderJobRuntime`): `fly intercept`
-  into a looked-up container; the Run credential handoff; and reads and stops
-  of a start whose process identity is the exec runtime's, which only a step
-  left over from a runtime switch has. `pods/exec` therefore stays in the
-  chart's Role; removing it is its own change.
+  the exec transport, and constructs none. Three things used to exec there,
+  and each now stops on purpose, listed with its reason beside the code
+  (`execSitesUnderJobRuntime`): `fly intercept` into a looked-up container
+  is refused; a Run's credential is pulled
+  ([ADR-0017](0017-a-step-jobs-producer-pulls-its-run-credential.md)); and
+  reads and stops of a start whose process identity is the exec runtime's,
+  which only a step left over from a runtime switch has, are left to a web
+  on `exec`. A web on `job` therefore uses no `pods/exec`. Taking the grant
+  out of the chart's Role is its own change, to land after the image.
 - A finished exact step reserves nothing by construction, since its pod is
   terminal. ADR-0014's mechanism -- the exit status and owed mark in one
   patch, the signal to the pause shell, the reaper's retry -- is the `exec`
-  runtime's only; a `job` web writes no owed mark for a step of its own. Its
-  reaper still ends a pause pod the `exec` runtime left owed its end.
+  runtime's only; a `job` web writes no owed mark for a step of its own, and
+  its reaper, with no exec transport, ends no pause pod the `exec` runtime
+  left owed its end: that pod reserves its requests until its build ends and
+  the reaper deletes it.
 - A capture-selected execution's pod ends by itself, which is what the seal
   waits for. Nothing deletes it to make it terminal, and the reaper's capture
   release leaves a Job-owned pod alone.
@@ -139,7 +144,7 @@ pause pod's journal.
   exits, without waiting for them; the kubelet killing one is not a failed
   init container.
 - A stopped command that trapped the signal and exited 0 is recorded as
-  stopped here, where the `exec` runtime's task supervisor journals the
+  stopped here, where the `exec` runtime's supervisor journals the
   command's own status. The two runtimes differ on purpose; the job rule is
   the stricter one.
 - After a web restart the pod, while it exists, still says whether its
@@ -156,9 +161,9 @@ pause pod's journal.
   does not finish until the execution is closed: by switching back, or by
   aborting its build where the cancellation can reach a witness. A step
   Job's witness is the API, on either runtime. A pause pod's is an exec, so
-  it needs a web that holds the exec transport, and the pause container's 24
-  hours; a web that holds none says so in its log. `deploy/chart/MIGRATING.md`
-  says to drain first.
+  it needs a web on `exec`, and the pause container's 24 hours; a web on
+  `job` holds no exec transport and says so in its log.
+  `deploy/chart/MIGRATING.md` says to drain first.
 - Upgrading a deployment that already runs `job` is a runtime switch for its
   Runs: their exact executions in flight are on pause pods, which the new web
   refuses. Runs are drained before that upgrade, or finished afterwards under

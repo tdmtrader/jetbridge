@@ -38,7 +38,7 @@ A looked-up container is what `fly intercept` is served from. On the exec
 step runtime the web execs the intercept's command into the step's live pause
 pod. On the job step runtime the web takes no intercept: the container's
 runtime refuses it from the web's configuration alone, whichever runtime made
-the pod and whether or not the web holds an exec transport, so the API answers
+the pod (a web on `job` holds no exec transport), so the API answers
 409 with the refusal before it opens a session, and a looked-up container's
 `Run` returns the same refusal without reading the pod. The refusal names the
 step namespace and the `concourse.ci/handle` label for `kubectl exec`.
@@ -71,7 +71,9 @@ acknowledge the outcome writes the exit status and
 `concourse.ci/pause-finish-owed` in one patch and, only if that patch
 succeeded, signals the pause shell, whose trap exits 0: the pod is Succeeded
 and its requests stop counting. The pod object stays until the build ends.
-The reaper signals a retained pod still running with the owed mark. A
+The reaper of a web on `exec` signals a retained pod still running with the
+owed mark; a web on `job` holds no exec transport, and such a pod left by a
+runtime switch reserves its requests until its build ends. A
 pod carrying both is answered from its exit status, by Attach and by Run,
 whatever its phase, and never replaced. A capture-selected task's pod is deleted gracefully
 instead; every other pause pod runs until its build ends.
@@ -167,10 +169,10 @@ runtime (`output_source.go`).
 | The start is | Stop and outcome are | Aborting the build closes it |
 |---|---|---|
 | a step Job's (`job-v1:`) | Kubernetes API calls | on a web of either runtime |
-| a pause pod's (`supervisor-v1:`, `resource-v1:`) | an exec into the pause pod | only on a web that holds the exec transport, and only while the pause container lives: 24 hours from the pod's creation |
+| a pause pod's (`supervisor-v1:`, `resource-v1:`) | an exec into the pause pod | only on a web on `exec`, and only while the pause container lives: 24 hours from the pod's creation |
 
-A web on `exec` always holds the exec transport. A web that holds none
-leaves a pause pod's execution unresolved and logs
+Only a web on `exec` holds an exec transport. A web on `job` constructs
+none: it leaves a pause pod's execution unresolved and logs
 `execution-needs-the-exec-step-runtime`, at most once per execution every ten
 minutes, with the execution, its node and the remedy. Past the pause
 container's 24 hours the journal cannot be read by anyone and the execution
@@ -352,11 +354,14 @@ no pod is patched) and without having read the credential. A producer that
 fails the look is refused with the claim unspent and the handoff can be made
 again. The look grants nothing: the delivery makes every check itself.
 
-The start's process identity picks the transport. Into a pause pod the web
-execs the worker image's handoff helper with the credential on its stdin. A
-step Job's pod has no exec, so its producer pulls
-([ADR-0017](../adr/0017-a-step-jobs-producer-pulls-its-run-credential.md)): it
-polls the web with the pod's step token, the look and the delivery each wait
+A web delivers by its step runtime's transport and checks it against the
+start's process identity. A web on `exec` execs the worker image's handoff
+helper into the pause pod with the credential on its stdin. A web on `job`
+holds no exec transport and a step Job's pod has no exec, so its producer
+pulls
+([ADR-0017](../adr/0017-a-step-jobs-producer-pulls-its-run-credential.md)).
+The runtime names the URL and the step token file in an exact task's main
+container; the producer polls the web with the pod's step token, the look and the delivery each wait
 for the pod to be asking before anything is patched, the delivery offers the
 credential to the pod's next poll, and answers the producer's acknowledgement
 with the second check's verdict. The offer lives in the memory of the web that
@@ -365,8 +370,9 @@ requests reaches it only with probability; a miss refuses or fails the
 handoff, which says so, and never misdelivers. The route is the step
 envelope's plain HTTP: the credential and the step token are readable on the
 pod network and nothing proves the web to the producer, so an answer can be
-substituted there (ADR-0017 says what that costs and what closes it). A web
-without the side a start needs refuses by name.
+substituted there (ADR-0017 says what that costs and what closes it). A
+start the other step runtime made, met after a runtime switch, is refused by
+name.
 
 A session deadline and a stop are the same field. A stop still cuts a pod
 that carries a session deadline, and a pod the deadline ended is Failed with

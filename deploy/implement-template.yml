@@ -8,8 +8,9 @@
 # admitted Run.
 #
 # --auth-socket serves both step runtimes: the author's worker listens on the
-# socket in a pause pod (exec), and in a step Job's pod (job) that is given a
-# Run credential URL it pulls the credential from the web (ADR-0017).
+# socket in a pause pod (exec), and in a step Job's pod (job), where the
+# runtime names a Run credential URL in the task's environment, it pulls the
+# credential from the web (ADR-0017).
 #
 # validate_image must provide /bin/sh, git, sha256sum, cp, tail, tr and sed,
 # and run as root: Hangar reserves task outputs as root-owned directories.
