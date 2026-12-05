@@ -8,10 +8,13 @@ import (
 	otelmetric "go.opentelemetry.io/otel/metric"
 )
 
-var stepInterruptionRepeatsCounter otelmetric.Float64Counter
+var (
+	stepInterruptionRepeatsCounter otelmetric.Float64Counter
+	buildInterruptionRerunsCounter otelmetric.Float64Counter
+)
 
-// InitOTelStepInterruption creates the OTel instrument for steps run again
-// after an interruption.
+// InitOTelStepInterruption creates the OTel instruments for steps run again
+// in place, and builds rerun, after an interruption.
 func InitOTelStepInterruption() {
 	meter := otel.Meter("concourse")
 
@@ -22,6 +25,25 @@ func InitOTelStepInterruption() {
 	if err == nil {
 		stepInterruptionRepeatsCounter = c
 	}
+
+	c, err = meter.Float64Counter(
+		"concourse.builds.interruption_reruns",
+		otelmetric.WithDescription("Builds rerun automatically after ending by the loss of a step's pod"),
+	)
+	if err == nil {
+		buildInterruptionRerunsCounter = c
+	}
+}
+
+// RecordBuildInterruptionRerun counts one build rerun automatically after it
+// ended by an interruption of the given reason.
+func RecordBuildInterruptionRerun(ctx context.Context, reason string) {
+	if buildInterruptionRerunsCounter == nil {
+		return
+	}
+	buildInterruptionRerunsCounter.Add(ctx, 1,
+		otelmetric.WithAttributes(attribute.String("interruption.reason", reason)),
+	)
 }
 
 // RecordStepInterruptionRepeat counts one step run again in place after an
