@@ -16,6 +16,10 @@ import (
 	"time"
 
 	"code.cloudfoundry.org/lager/v3/lagertest"
+	corev1 "k8s.io/api/core/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes/fake"
 )
 
 type evacuationPeer struct {
@@ -251,4 +255,161 @@ func TestMirrorStop_WaitsForAnEvacuationInFlight(t *testing.T) {
 	if result := <-evacuated; result.Mirrored != 1 {
 		t.Errorf("result = %+v, want the output mirrored", result)
 	}
+}
+
+// evacuationCluster is peers behind EndpointSlice endpoints, each on a node.
+type evacuationCluster struct {
+	client *fake.Clientset
+	routes map[string]string
+	peers  map[string]*evacuationPeer
+}
+
+func newEvacuationCluster(t *testing.T) *evacuationCluster {
+	t.Helper()
+	return &evacuationCluster{client: fake.NewSimpleClientset(), routes: map[string]string{}, peers: map[string]*evacuationPeer{}}
+}
+
+// add puts a peer daemon at ip on node, with the endpoint conditions given.
+func (c *evacuationCluster) add(t *testing.T, ip string, node *corev1.Node, ready, terminating bool) *evacuationPeer {
+	t.Helper()
+	ctx := context.Background()
+	peer := newEvacuationPeer(t)
+	c.peers[ip] = peer
+	c.routes[ip+":7780"] = peer.URL
+	if _, err := c.client.CoreV1().Nodes().Create(ctx, node, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	nodeName := node.Name
+	_, err := c.client.DiscoveryV1().EndpointSlices("ns").Create(ctx, &discoveryv1.EndpointSlice{
+		ObjectMeta:  metav1.ObjectMeta{Name: "slice-" + nodeName, Namespace: "ns", Labels: map[string]string{discoveryv1.LabelServiceName: "artifact-daemon"}},
+		AddressType: discoveryv1.AddressTypeIPv4,
+		Endpoints: []discoveryv1.Endpoint{{
+			Addresses: []string{ip}, NodeName: &nodeName,
+			Conditions: discoveryv1.EndpointConditions{Ready: &ready, Terminating: &terminating},
+		}},
+	}, metav1.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return peer
+}
+
+func (c *evacuationCluster) mirror(t *testing.T, keys ...string) *Mirror {
+	t.Helper()
+	mirror := newEvacuationMirror(t, newEvacuationPeer(t), 1, keys...)
+	mirror.client = &http.Client{Transport: &mirrorRoutingTransport{routes: c.routes}}
+	mirror.peers = NewPeerResolver(lagertest.NewTestLogger("peers"), c.client, "ns", "artifact-daemon", 7780, "10.0.0.99", nil)
+	return mirror
+}
+
+func stayingNode(name string) *corev1.Node {
+	return &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: name}}
+}
+
+func noticedPeerNode(name string) *corev1.Node {
+	return &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: name,
+		Annotations: map[string]string{PreemptionNoticeAnnotation: time.Now().UTC().Format(time.RFC3339)}}}
+}
+
+// queueBehindABusyWorker triggers keys with the pool's one worker held, so
+// that all of them are still queued when the test evacuates.
+func queueBehindABusyWorker(mirror *Mirror, keys ...string) (release func()) {
+	block := make(chan struct{})
+	mirror.pool.Submit(func() { <-block })
+	for _, key := range keys {
+		mirror.Trigger(context.Background(), key)
+	}
+	return func() { close(block) }
+}
+
+var evacuationKeys = []string{"h-1/out", "h-2/out", "h-3/out", "h-4/out", "h-5/out", "h-6/out", "h-7/out", "h-8/out"}
+
+// A whole pool can be preempted at once. A copy sent to a peer that is going
+// too is no copy.
+func TestMirrorEvacuate_SendsToAPeerThatIsStayingWhenTheHashedOneIsGoing(t *testing.T) {
+	cluster := newEvacuationCluster(t)
+	going := cluster.add(t, "10.0.0.2", noticedPeerNode("node-a"), true, false)
+	tainted := cluster.add(t, "10.0.0.3", &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-b"},
+		Spec: corev1.NodeSpec{Taints: []corev1.Taint{{Key: "cloud.google.com/impending-node-termination", Effect: corev1.TaintEffectNoSchedule}}}}, true, false)
+	stopping := cluster.add(t, "10.0.0.4", stayingNode("node-c"), false, true)
+	staying := cluster.add(t, "10.0.0.5", stayingNode("node-d"), true, false)
+	mirror := cluster.mirror(t, evacuationKeys...)
+	release := queueBehindABusyWorker(mirror, evacuationKeys...)
+
+	result := mirror.Evacuate(context.Background())
+	release()
+	mirror.Stop()
+
+	for _, key := range evacuationKeys {
+		if staying.got(key) != 1 {
+			t.Errorf("%s reached the peer that is staying %d times, want once", key, staying.got(key))
+		}
+		if n := going.got(key) + tainted.got(key) + stopping.got(key); n != 0 {
+			t.Errorf("%s was sent %d times to a peer that is going or not ready", key, n)
+		}
+	}
+	if result.Mirrored != len(evacuationKeys) || result.Failed != 0 {
+		t.Errorf("result = %+v, want all %d mirrored", result, len(evacuationKeys))
+	}
+}
+
+func TestMirrorEvacuate_AKeyWithOnlyPeersThatAreGoingIsNotMirrored(t *testing.T) {
+	cluster := newEvacuationCluster(t)
+	going := cluster.add(t, "10.0.0.2", noticedPeerNode("node-a"), true, false)
+	mirror := cluster.mirror(t, "h-1/out")
+	release := queueBehindABusyWorker(mirror, "h-1/out")
+
+	result := mirror.Evacuate(context.Background())
+	release()
+	mirror.Stop()
+
+	if result.Mirrored != 0 || result.Failed != 1 {
+		t.Errorf("result = %+v, want the key not mirrored", result)
+	}
+	if mirror.unmirroredCount() != 1 {
+		t.Errorf("unmirrored = %d, want the key still remembered", mirror.unmirroredCount())
+	}
+	if going.got("h-1/out") != 0 {
+		t.Error("the key was sent to a peer whose node is going")
+	}
+}
+
+// A key asked for while the daemon has no peer is not forgotten: it is sent
+// when there is one.
+func TestMirror_AKeyWithNoPeerStaysUnmirroredUntilThereIsOne(t *testing.T) {
+	cluster := newEvacuationCluster(t)
+	mirror := cluster.mirror(t, "h-1/out")
+	mirror.Trigger(context.Background(), "h-1/out")
+	deadline := time.Now().Add(5 * time.Second)
+	for !mirrorFailed(mirror, "h-1/out") {
+		if time.Now().After(deadline) {
+			t.Fatalf("the key with no peer was forgotten or never settled (unmirrored = %d)", mirror.unmirroredCount())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	peer := cluster.add(t, "10.0.0.2", stayingNode("node-a"), true, false)
+	mirror.client = &http.Client{Transport: &mirrorRoutingTransport{routes: cluster.routes}}
+	if result := mirror.Evacuate(context.Background()); result.Mirrored != 1 || peer.got("h-1/out") != 1 {
+		t.Errorf("result = %+v, peer got it %d times; want it mirrored once a peer exists", result, peer.got("h-1/out"))
+	}
+	mirror.Stop()
+}
+
+func TestMirror_AnEndpointThatIsNotReadyIsNoPeerToMirrorTo(t *testing.T) {
+	cluster := newEvacuationCluster(t)
+	unready := cluster.add(t, "10.0.0.2", stayingNode("node-a"), false, false)
+	mirror := cluster.mirror(t, "h-1/out")
+	mirror.Trigger(context.Background(), "h-1/out")
+	deadline := time.Now().Add(5 * time.Second)
+	for !mirrorFailed(mirror, "h-1/out") {
+		if time.Now().After(deadline) {
+			t.Fatalf("the key was counted mirrored (unmirrored = %d, peer got %d)", mirror.unmirroredCount(), unready.got("h-1/out"))
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if unready.got("h-1/out") != 0 {
+		t.Error("the key was sent to an endpoint that is not ready")
+	}
+	mirror.Stop()
 }

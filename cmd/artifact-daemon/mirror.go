@@ -140,12 +140,25 @@ func (peerSelector) Select(key string, peers []string, replicas int) []string {
 		return sorted
 	}
 
+	return peerSelector{}.order(key, peers)[:want]
+}
+
+// order is every peer, in the order the key's hash walks them: the first is
+// the one Select chooses first.
+func (peerSelector) order(key string, peers []string) []string {
+	if len(peers) == 0 {
+		return nil
+	}
+	sorted := make([]string, len(peers))
+	copy(sorted, peers)
+	sort.Strings(sorted)
+
 	h := fnv.New64a()
 	h.Write([]byte(key))
 	start := int(h.Sum64() % uint64(len(sorted)))
 
-	out := make([]string, 0, want)
-	for i := 0; i < want; i++ {
+	out := make([]string, 0, len(sorted))
+	for i := range sorted {
 		out = append(out, sorted[(start+i)%len(sorted)])
 	}
 	return out
@@ -292,6 +305,8 @@ type Mirror struct {
 	// evacuations counts the evacuations still sending; Stop waits for them.
 	evacuations int
 	idle        sync.Cond
+	// going is what the Nodes of peers last said of themselves (peerGoing).
+	going map[string]peerGoingAnswer
 }
 
 // mirrorWork is what is outstanding for one key.
@@ -383,7 +398,7 @@ func (m *Mirror) Trigger(ctx context.Context, key string) {
 		if !m.start(key) {
 			return
 		}
-		m.settle(key, m.run(context.Background(), key))
+		m.settle(key, m.run(context.Background(), key, false))
 	}) {
 		m.logger.Debug("mirror-pool-stopped", lager.Data{"key": key})
 	}
@@ -489,7 +504,7 @@ func (m *Mirror) Evacuate(ctx context.Context) EvacuationResult {
 			mirrored := false
 			select {
 			case slots <- struct{}{}:
-				mirrored = m.run(ctx, key)
+				mirrored = m.run(ctx, key, true)
 				<-slots
 			case <-ctx.Done():
 			}
@@ -514,10 +529,20 @@ func (m *Mirror) unmirroredCount() int {
 	return len(m.unmirrored)
 }
 
-// run mirrors key to the peers chosen for it and reports whether it is
-// mirrored: every chosen peer took it, or there was nothing to send (no such
-// output, no peer to choose).
-func (m *Mirror) run(ctx context.Context, key string) bool {
+// run mirrors key and reports whether it is mirrored.
+//
+// Mirrored is: every peer chosen for the key took it; or there is nothing to
+// send (no such output) and nowhere it is meant to go (a replication of one).
+// A key for which no peer could be chosen is not mirrored: it stays
+// outstanding and is sent when there is a peer.
+//
+// A peer is an endpoint that is ready and not terminating. The pool sends to
+// the peers the key hashes to. An evacuation walks the same hashed order and
+// passes over a peer whose node carries notice that it is going too, and one
+// that does not take the key, until as many peers have it as replication
+// asks: on a pool preempted together, a copy left with a peer that is going
+// is no copy.
+func (m *Mirror) run(ctx context.Context, key string, evacuating bool) bool {
 	// Routed through the same guard as every other join. This got the lexical
 	// key check at the handler but no symlink resolution, so a link planted
 	// under steps/ let POST /mirror tar a tree from outside the root and PUT it
@@ -536,32 +561,33 @@ func (m *Mirror) run(ctx context.Context, key string) bool {
 		})
 		return true
 	}
+	if m.replicas == 1 {
+		// Local only: no peer is meant to have it.
+		return true
+	}
 
 	if m.peers == nil {
 		m.logger.Debug("mirror-no-peer-resolver", lager.Data{"key": key})
-		return true
+		return false
 	}
-	peerIPs, err := m.peers.peerIPs(ctx)
+	endpoints, err := m.peers.peerEndpoints(ctx)
 	if err != nil {
 		m.logger.Error("mirror-peer-discovery-failed", err, lager.Data{"key": key})
 		return false
 	}
-
-	chosen := peerSelector{}.Select(key, peerIPs, m.replicas)
-	if len(chosen) == 0 {
-		m.logger.Debug("mirror-no-peers-selected", lager.Data{
-			"key":         key,
-			"peers_total": len(peerIPs),
-			"replicas":    m.replicas,
-		})
-		return true
+	var ready []string
+	nodeOf := map[string]string{}
+	for _, endpoint := range endpoints {
+		if endpoint.Ready {
+			ready = append(ready, endpoint.IP)
+			nodeOf[endpoint.IP] = endpoint.Node
+		}
 	}
 
 	job := &mirrorJob{
 		key:            key,
 		root:           m.root,
 		loc:            RelKey(path.Join("steps", key)),
-		peers:          chosen,
 		port:           m.port,
 		scheme:         m.scheme,
 		client:         m.client,
@@ -569,15 +595,89 @@ func (m *Mirror) run(ctx context.Context, key string) bool {
 		perPeerTimeout: m.perPeerTimeout,
 		guard:          m.guard,
 	}
-	outcomes := job.Run(ctx)
 
-	m.logger.Info("mirror-complete", lager.Data{"key": key, "outcomes": outcomes})
+	if !evacuating {
+		job.peers = peerSelector{}.Select(key, ready, m.replicas)
+		if len(job.peers) == 0 {
+			m.logger.Debug("mirror-no-peers-selected", lager.Data{
+				"key":         key,
+				"peers_total": len(endpoints),
+				"peers_ready": len(ready),
+				"replicas":    m.replicas,
+			})
+			return false
+		}
+		outcomes := job.Run(ctx)
+		m.logger.Info("mirror-complete", lager.Data{"key": key, "outcomes": outcomes})
+		for _, outcome := range outcomes {
+			if outcome.Status != "ok" {
+				return false
+			}
+		}
+		return true
+	}
+
+	want := m.replicas - 1
+	if m.replicas < 0 {
+		want = len(ready)
+	}
+	var outcomes []mirrorPeerOutcome
+	sent, going := 0, 0
+	for _, peer := range (peerSelector{}).order(key, ready) {
+		if sent >= want || ctx.Err() != nil {
+			break
+		}
+		if m.peerGoing(ctx, nodeOf[peer]) {
+			going++
+			continue
+		}
+		outcome := job.putToPeer(ctx, peer)
+		outcomes = append(outcomes, outcome)
+		if outcome.Status == "ok" {
+			sent++
+		}
+	}
+	m.logger.Info("evacuation-complete", lager.Data{
+		"key": key, "outcomes": outcomes, "peers_ready": len(ready), "peers_going": going, "sent": sent, "wanted": want,
+	})
+	// With fewer staying peers than replication asks, what could be sent
+	// was: the key is mirrored if every peer tried took it and one did.
+	if sent == 0 {
+		return false
+	}
 	for _, outcome := range outcomes {
 		if outcome.Status != "ok" {
-			return false
+			return sent >= want
 		}
 	}
 	return true
+}
+
+// peerGoing reports whether the peer on node carries notice that its node is
+// being taken, asked of the Node once per node within a few seconds.
+func (m *Mirror) peerGoing(ctx context.Context, node string) bool {
+	if node == "" || m.peers == nil {
+		return false
+	}
+	m.mu.Lock()
+	if m.going == nil {
+		m.going = map[string]peerGoingAnswer{}
+	}
+	answer, known := m.going[node]
+	m.mu.Unlock()
+	if known && time.Since(answer.at) < 5*time.Second {
+		return answer.going
+	}
+	answer = peerGoingAnswer{going: m.peers.nodeGoing(ctx, node), at: time.Now()}
+	m.mu.Lock()
+	m.going[node] = answer
+	m.mu.Unlock()
+	return answer.going
+}
+
+type peerGoingAnswer struct {
+	going bool
+	at    time.Time
 }
 
 // Stop drains in-flight mirror jobs and prevents new ones, and waits for an
