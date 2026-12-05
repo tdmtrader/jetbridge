@@ -452,7 +452,10 @@ var _ = Describe("a build finished by an interruption", func() {
 
 			reload(build)
 			Expect(build.Status()).To(Equal(db.BuildStatusErrored))
-			Expect(build.Interruption()).To(Equal(&spot1))
+			// The build's record says when its job turned repeats off.
+			recorded := spot1
+			recorded.RepeatOff = why == "its job says repeat_on_node_loss: false"
+			Expect(build.Interruption()).To(Equal(&recorded))
 
 			if why == "" {
 				Expect(outcome.NotRerun).To(BeEmpty())
@@ -483,7 +486,9 @@ var _ = Describe("a build finished by an interruption", func() {
 				"a step's lost run could not be shown to have ended, and nothing is run beside a command that may still be running"))
 			Expect(outcome.Refusal).To(Equal(db.RerunRefusedLostRunMayBeAlive))
 			Expect(automaticReruns()).To(BeZero())
-			Expect(reload(build).Interruption()).To(Equal(&spot1))
+			recorded := spot1
+			recorded.LostRunMayBeAlive = true
+			Expect(reload(build).Interruption()).To(Equal(&recorded))
 			Expect(errorEvents(build)[0].Message).To(Equal(outcome.NotRerun))
 		})
 
