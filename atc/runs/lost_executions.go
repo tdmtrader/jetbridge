@@ -47,10 +47,12 @@ const LostExecutionGrace = 2 * time.Minute
 //   - Its pod is known dead. Then the ledger of its node is asked. An outcome
 //     there is the execution's outcome and is retained: it is not lost. No
 //     outcome there, after what the dead pod left was read, is lost. A ledger
-//     that cannot be asked because its node is gone is lost. A ledger that
-//     does not answer on a node that still exists is asked again until the
-//     grace has passed, and is then lost: the command is dead either way, and
-//     an outcome that node delivers later is refused by the closure.
+//     whose node Kubernetes shows gone is lost. A ledger that does not answer
+//     on a node that still exists -- whatever it says instead, the node
+//     plane's not-found and its refusal of an identity included, which a node
+//     that is there also answers about other things -- is asked again until
+//     the grace has passed, and is then lost: the command is dead either way,
+//     and an outcome that node delivers later is refused by the closure.
 //   - Its node says it never started: it is not lost. Closing a start that
 //     never happened is the cancellation worker's, by the node's stop fence.
 type LostExecutions struct {
@@ -67,6 +69,8 @@ type ClosedLostExecutions = db.ClosedLostRunExecutions
 
 // CloseLost closes every open execution of the build that is lost, retains
 // the outcome of every one whose node still holds it, and says what is left.
+// The lost closures it answers are all the build's, read back: a web that
+// restarted between two of them answers the earlier one too.
 func (s *LostExecutions) CloseLost(ctx context.Context, buildID int) (ClosedLostExecutions, error) {
 	var closed ClosedLostExecutions
 	if s == nil || s.Conn == nil || s.Factory == nil || s.Source == nil {
@@ -87,12 +91,18 @@ func (s *LostExecutions) CloseLost(ctx context.Context, buildID int) (ClosedLost
 		}
 		switch {
 		case lost != nil:
-			closed.Lost = append(closed.Lost, *lost)
-		case !resolved:
+		case resolved:
+			closed.Retained++
+		default:
 			closed.Open++
 		}
 	}
-	return closed, nil
+	err := inTransaction(ctx, s.Conn, func(tx db.Tx) error {
+		var err error
+		closed.Lost, err = s.Factory.LostRunExecutions(ctx, tx, buildID)
+		return err
+	})
+	return closed, err
 }
 
 // close decides one execution. lost is the closure that stands when it was
@@ -168,8 +178,6 @@ func (s *LostExecutions) close(ctx context.Context, e db.OpenRunExecution) (lost
 
 		outcome, answer, err := s.askLedger(ctx, e)
 		switch {
-		case err != nil && nodeIsGone(err):
-			return record(pods, true, "node "+a.NodeName+" is gone, and its ledger with it")
 		case err != nil:
 			if time.Now().After(deadline) {
 				return record(pods, true, fmt.Sprintf("the ledger on node %s did not answer for %s: %v", a.NodeName, grace, err))
@@ -255,8 +263,12 @@ func (s *LostExecutions) retain(ctx context.Context, e db.OpenRunExecution, outc
 	})
 }
 
-// nodeIsGone is the node plane's answer that the node no longer exists, or
-// that its name now belongs to another node.
+// nodeIsGone is the node plane's answer, to a step that is being run again
+// and asks for its node, that the node no longer exists or that its name now
+// belongs to another node. It ends that step and decides nothing more: the
+// node plane answers the same two errors about other things, so whether the
+// execution is lost is decided only by what Kubernetes shows
+// (LostExecutions).
 func nodeIsGone(err error) bool {
 	return errors.Is(err, output.ErrNotFound) || errors.Is(err, output.ErrInvalidIdentity)
 }
