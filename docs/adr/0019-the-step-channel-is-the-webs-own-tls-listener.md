@@ -54,17 +54,25 @@ pod created by one web accepts any of them. The encoding of the key names
 the key and not its file: PKCS#1 and PKCS#8, and either order of the primes,
 give the same anchor.
 
-The anchor vouches for one name. It carries a critical name constraint
-permitting the host of `--kubernetes-step-envelope-url` and nothing else (a
-DNS host excludes every IP address; an IP host excludes every DNS name), so
-a certificate issued under it for any other name is not accepted. The CA's
-key depends on the session signing key alone; the host changes only the
-certificate.
+The anchor vouches for one host. It carries a critical name constraint
+permitting the host of `--kubernetes-step-envelope-url` (a DNS host excludes
+every IP address; an IP host excludes every DNS name), so a certificate
+issued under it for a name outside that host is not accepted. By X.509's
+rule a permitted DNS name covers the names under it as well, so the anchor
+would also accept a certificate for a subdomain of the host. That is
+harmless here: only the web can issue under the anchor, it issues for the
+host alone, and a step pod's client requires the certificate to name the
+exact host it called. The CA's key depends on the session signing key alone;
+the host changes only the certificate.
 
 **The leaf is per process.** Each web process makes a random ECDSA P-256
 key, kept in memory only, and issues itself a certificate for the host: 30
 days, backdated an hour, replaced through `GetCertificate` once half its
-life has passed. The CA key is derived again for each issue and not kept. A
+life has passed. The CA key is derived again for each issue and not
+retained: the web overwrites its own copies afterwards, which is best
+effort (the libraries that sign make copies of their own) and protects
+nothing from a reader of the process's memory, where the session signing
+key stays. A
 web that cannot replace its leaf serves the old one until an hour before it
 expires.
 
@@ -122,10 +130,11 @@ the key's rotation now reaches steps.
 
 **Rotation is "drain, then rotate".** A step pod holds the anchor of the key
 its web had when the pod was created. After the key changes, the web's
-certificate is issued under another anchor and that pod refuses it: a step
-that has not yet fetched its envelope fails at once, by name, and a Run's
-producer that has not yet pulled its credential fails its handoff the same
-way. Steps already running their command are unaffected. So: drain builds
+certificate is issued under another anchor and that pod refuses it. A step
+that has not yet fetched its envelope fails at once, by name. A Run's
+producer that has not yet pulled its credential does not fail at once: its
+worker asks again until `--handoff-timeout` and then fails the handoff,
+naming the certificate. Steps already running their command are unaffected. So: drain builds
 and Runs, rotate the Secret, restart the web.
 
 **Changing the step envelope URL's host is the same kind of change.** The

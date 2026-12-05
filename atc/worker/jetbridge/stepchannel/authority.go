@@ -10,8 +10,12 @@
 // trust anchor) is stamped into each step Job for the pod to verify against
 // (docs/adr/0019).
 //
-// The authority's private key is never stored: it is derived when a leaf is
-// signed and cleared after. What an Authority holds is the pointer to the
+// The authority's private key is never stored and not retained: it is
+// derived when a leaf is signed, and this package overwrites its own copies
+// afterwards. That is best effort, since the libraries that derive and sign
+// make copies of their own, and it hides nothing from whoever can read the
+// process's memory, where the session signing key it is derived from stays.
+// What an Authority holds is the pointer to the
 // session signing key its caller already holds, the trust anchor (a public
 // certificate), and the current leaf with its own key, which is random per
 // process and lives only in memory.
@@ -286,8 +290,9 @@ func (a *Authority) issue(authorityKey ed25519.PrivateKey, now time.Time) (*issu
 //	seed = HKDF-SHA256(secret = sessionKeyMaterial, salt = none, info = authorityKeyInfo), 32 bytes
 //	key  = Ed25519 from seed
 //
-// The caller clears it once it has signed. The seed and the key material are
-// cleared here.
+// The caller overwrites it once it has signed. The seed and the key material
+// are overwritten here. Neither is more than not keeping what need not be
+// kept (see the package comment).
 func (a *Authority) deriveKey() ed25519.PrivateKey {
 	material := sessionKeyMaterial(a.sessionKey)
 	defer clear(material)
