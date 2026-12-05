@@ -1056,3 +1056,53 @@ var _ = Describe("A step whose repeat the runtime set up", func() {
 		Expect(confirmed).To(Equal([]string{"spot-2"}))
 	})
 })
+
+// A step past its timeout ends as a timeout whatever its error was, and
+// waits on no pod. A run lost as the timeout expired was not shown dead; the
+// build is told before the error is dropped.
+var _ = Describe("A step that loses its pod as its timeout expires", func() {
+	lostAtTimeout := func() *scriptedStep {
+		inner := new(scriptedStep)
+		inner.RunStub = func(ctx context.Context, _ RunState) (bool, error) {
+			<-ctx.Done()
+			return false, &confirmableLoss{
+				error: fmt.Errorf("run task: %w", runtime.NewInterruptionError(runtime.Interruption{
+					Reason: runtime.InterruptionPreempted, Pod: "task", Node: "spot-1", CommandStarted: true,
+				}, ctx.Err())),
+				confirm: func(context.Context) error {
+					defer GinkgoRecover()
+					Fail("a step past its timeout waited on a pod")
+					return nil
+				},
+			}
+		}
+		return inner
+	}
+	factory := buildStepDelegateFactory(func(RunState) BuildStepDelegate { return unannouncedRepeats{} })
+
+	for name, wrap := range map[string]func(Step) Step{
+		"a step that is repeated":      func(step Step) Step { return RepeatInterrupted(step, "task", factory) },
+		"a step whose repeats are off": WithoutInterruptionRepeats,
+	} {
+		It("ends as a timeout and tells the build its lost run may be alive: "+name, func() {
+			ctx, lostRuns := WithLostRuns(context.Background())
+			ok, err := Timeout(wrap(lostAtTimeout()), "20ms").Run(ctx, NewRunState(noopStepper, vars.StaticVariables{}))
+			Expect(ok).To(BeFalse())
+			Expect(err).NotTo(HaveOccurred())
+			Expect(lostRuns.MayBeAlive()).To(BeTrue())
+		})
+	}
+
+	It("tells the build nothing of a step that timed out with its pod where it was", func() {
+		inner := new(scriptedStep)
+		inner.RunStub = func(ctx context.Context, _ RunState) (bool, error) {
+			<-ctx.Done()
+			return false, ctx.Err()
+		}
+		ctx, lostRuns := WithLostRuns(context.Background())
+		ok, err := Timeout(RepeatInterrupted(inner, "task", factory), "20ms").Run(ctx, NewRunState(noopStepper, vars.StaticVariables{}))
+		Expect(ok).To(BeFalse())
+		Expect(err).NotTo(HaveOccurred())
+		Expect(lostRuns.MayBeAlive()).To(BeFalse())
+	})
+})

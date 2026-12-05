@@ -708,6 +708,33 @@ var _ = Describe("CheckStep", func() {
 					})
 				})
 
+				// A check that loses its pod as its timeout expires ends as a
+				// timeout, with no error, and waits on no pod. Nothing showed
+				// the lost run dead, so the build is told: a sibling's
+				// interruption must not rerun the build beside it.
+				Context("when the check's pod is lost as its timeout expires", func() {
+					var lostRuns *exec.LostRuns
+
+					BeforeEach(func() {
+						checkPlan.Timeout = "1ms"
+						ctx, lostRuns = exec.WithLostRuns(ctx)
+
+						chosenContainer.ProcessDefs[0].Stub.Do = func(ctx context.Context, _ *runtimetest.Process) error {
+							<-ctx.Done()
+							return runtime.NewInterruptionError(runtime.Interruption{
+								Reason: runtime.InterruptionPreempted, Pod: "check-pod", Node: "spot-1", CommandStarted: true,
+							}, ctx.Err())
+						}
+					})
+
+					It("ends as a timeout, and tells the build its lost run may still be alive", func() {
+						Expect(stepOk).To(BeFalse())
+						Expect(stepErr).To(BeNil())
+						Expect(execBuildErrorMessages(fixture, realBuild)).To(Equal([]string{exec.TimeoutLogMessage}))
+						Expect(lostRuns.MayBeAlive()).To(BeTrue())
+					})
+				})
+
 				// A deadline that is not the step's own -- a ledger or witness budget
 				// that stalled underneath the process -- is not the step timing out. A
 				// step that failed on it would decide an outcome nobody proved.

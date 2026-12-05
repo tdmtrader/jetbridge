@@ -232,6 +232,7 @@ func (step *GetStep) run(ctx context.Context, state RunState, delegate GetDelega
 	)
 	if err != nil {
 		if isStepTimeout(err) {
+			noteLostRunNotShownDead(ctx, err)
 			trace.SpanFromContext(ctx).AddEvent("step.errored")
 			delegate.Errored(logger, TimeoutLogMessage)
 			return false, nil
