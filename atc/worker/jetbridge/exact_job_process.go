@@ -479,12 +479,7 @@ var errNoLauncherRecord = errors.New("the step job's pod has no launcher record 
 // the outcome is the stopped exit, which is the step's result
 // (undeliveredStartNote).
 func jobPodExit(pod *corev1.Pod) (exit int, undelivered bool, err error) {
-	var terminated *corev1.ContainerStateTerminated
-	for _, status := range pod.Status.ContainerStatuses {
-		if status.Name == mainContainerName {
-			terminated = status.State.Terminated
-		}
-	}
+	terminated := mainTerminated(pod)
 	if terminated == nil {
 		return 0, false, errMainNotTerminated
 	}
@@ -505,4 +500,59 @@ func jobPodExit(pod *corev1.Pod) (exit int, undelivered bool, err error) {
 		return exactStoppedExit(stepJobPodAnswers(pod)), true, nil
 	}
 	return stoppedCommandExit(*record.Exit, record.StoppedBy), false, nil
+}
+
+// mainTerminated is the terminated status of the command's container in a
+// step Job's pod, or nil while it has none.
+func mainTerminated(pod *corev1.Pod) *corev1.ContainerStateTerminated {
+	for _, status := range pod.Status.ContainerStatuses {
+		if status.Name == mainContainerName {
+			return status.State.Terminated
+		}
+	}
+	return nil
+}
+
+// stoppedWithItsPod is the interruption of a started exact command that
+// Kubernetes ended with its pod: a node shutdown, an eviction, a preemption,
+// a deletion. It is nil for a command that ended by itself and for one that
+// never ran.
+//
+// Two things are true of such a command, and neither is given up for the
+// other. Its outcome is proven -- the launcher's record outlived it -- so it
+// is recorded at the node and in the Run, as the exit of a command that was
+// stopped (stoppedCommandExit), and the execution is closed. And its step did
+// not fail by itself: the pod was taken, which every other step reports as an
+// interruption (interruptionErrorForPod; ADR-0015), so the step's error is the
+// interruption and its build ends errored with that as the cause, not failed
+// with an exit of 143. An exact execution is never repeated in place
+// (prepareRepeat), so the interruption is for whatever reruns the Run.
+//
+// Which came first, the command's own end or the pod's, is known only inside
+// the pod, and the launcher's record says it: stopped_by is the signal it
+// forwarded before it collected the exit. Without it the command ended by
+// itself, and its exit is its result even if the pod was taken afterwards: an
+// exact command runs at most once, so a finish that happened is not thrown
+// away for an interruption nothing can repeat. Beside it, the pod's lifecycle
+// state must still show what took it, as for any step; a stop with no such
+// sign is this web's own (stopExactJob) or one nobody can name, and reports
+// the recorded exit.
+//
+// A web that resumes the Job while its pod is still there reads the same
+// record and says the same (reconcileReattached). Once the pod is gone the
+// ledger's outcome is an exit and nothing more, and that exit is the result
+// (reportOutcomeWithoutPod), as for an undelivered start.
+func stoppedWithItsPod(pod *corev1.Pod) runtime.InterruptionError {
+	terminated := mainTerminated(pod)
+	if terminated == nil {
+		return nil
+	}
+	var record launcherExitRecord
+	if err := json.Unmarshal([]byte(terminated.Message), &record); err != nil || record.Exit == nil {
+		return nil
+	}
+	if record.EnvelopeNeverReceived || record.StoppedBy == 0 {
+		return nil
+	}
+	return interruptionErrorForPod(pod, false, true, nil)
 }
