@@ -67,11 +67,29 @@ func TestACredentialIsDeliveredByTheTransportOfItsStartsRuntime(t *testing.T) {
 		if logged := string(logger.Buffer().Contents()); !strings.Contains(logged, "run-credential-not-delivered") || !strings.Contains(logged, tc.logged) {
 			t.Errorf("%s: the failure was logged as %q", tc.name, logged)
 		}
+
+		// The preflight goes the same way, and is refused the same way. No
+		// lifetime: each side answers ErrIncomplete before anything else.
+		logger = lagertest.NewTestLogger("dispatch")
+		tc.transport.Logger = logger
+		err = tc.transport.PreflightCredential(context.Background(), "node-1", tc.start, 7, 0)
+		switch {
+		case tc.reached && !errors.Is(err, output.ErrIncomplete):
+			t.Errorf("%s: preflight %v, want its transport's own refusal", tc.name, err)
+		case !tc.reached && (err == nil || !strings.Contains(err.Error(), tc.refusal)):
+			t.Errorf("%s: preflight %v, want a refusal naming the missing side", tc.name, err)
+		}
+		if logged := string(logger.Buffer().Contents()); !strings.Contains(logged, "run-credential-not-ready") || !strings.Contains(logged, tc.logged) {
+			t.Errorf("%s: the preflight's failure was logged as %q", tc.name, logged)
+		}
 	}
 
 	// A dispatcher with no logger still delivers and still refuses.
 	if err := (CredentialTransport{}).DeliverCredential(context.Background(), "node-1", jobStart, 7, time.Minute, nil); err == nil {
 		t.Error("a dispatcher with neither side delivered")
+	}
+	if err := (CredentialTransport{}).PreflightCredential(context.Background(), "node-1", jobStart, 7, time.Minute); err == nil {
+		t.Error("a dispatcher with neither side passed a preflight")
 	}
 }
 

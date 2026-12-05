@@ -78,6 +78,45 @@ func (s *OutputSource) ExecBoundSession(ctx context.Context, node string, start 
 	return s.checkBoundSession(ctx, pod.Name, node, start, containerID, seconds, deadline)
 }
 
+// InspectBoundSession reads everything ExecBoundSession refuses before it
+// writes, and writes nothing: no start is replayed, no pod patched, nothing
+// exec'd. The node's ledger holds the execution as executing under this very
+// start (read, where ExecBoundSession replays it); the start's pod is on the
+// node with its first main running; and lifetime from the pod's start is not
+// already spent. Its caller has not yet spent the session's one use, and
+// asks so that a target that is plainly gone does not cost it.
+//
+// nil promises nothing about what follows: ExecBoundSession makes every one
+// of these checks itself.
+func (s *OutputSource) InspectBoundSession(ctx context.Context, node string, start executioncontrol.Acknowledgement, lifetime time.Duration) error {
+	if s.executor == nil || lifetime <= 0 {
+		return output.ErrIncomplete
+	}
+	if err := start.Validate(); err != nil {
+		return err
+	}
+	if start.Kind != executioncontrol.AcknowledgementStart {
+		return output.ErrInvalidIdentity
+	}
+	// Nothing in this reading is particular to a step Job's start.
+	_, classified, err := s.executingJobStart(ctx, node, start)
+	if err != nil {
+		return err
+	}
+	if classified.Classification != executioncontrol.ClassificationExecuting {
+		return fmt.Errorf("%w: session execution is not running", output.ErrConflict)
+	}
+	pod, err := s.sessionPod(ctx, node, start)
+	if err != nil {
+		return err
+	}
+	if _, err := liveSessionContainer(pod); err != nil {
+		return err
+	}
+	_, _, err = sessionDeadline(pod, lifetime)
+	return err
+}
+
 // sessionPod is the pod the start names, read on the start's node.
 func (s *OutputSource) sessionPod(ctx context.Context, node string, start executioncontrol.Acknowledgement) (*corev1.Pod, error) {
 	pods, err := s.client.CoreV1().Pods(s.controls.config.Namespace).List(ctx, metav1.ListOptions{FieldSelector: "spec.nodeName=" + node})

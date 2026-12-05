@@ -54,6 +54,27 @@ func NewPullCredentialTransport(source *OutputSource, credentials *RunCredential
 	return &PullCredentialTransport{source: source, credentials: credentials}, nil
 }
 
+// PreflightCredential reads what DeliverCredential refuses before it writes
+// anything, and writes nothing: no pod is patched and nothing is offered. It
+// waits, as a delivery does, up to the grace for the pod to ask this web. Its
+// caller has not yet spent the Run's one-use claim, and asks so that a pod
+// that is gone, or is not asking here, does not cost it.
+//
+// nil promises nothing about what follows: DeliverCredential makes every one
+// of these checks itself.
+func (t *PullCredentialTransport) PreflightCredential(ctx context.Context, node string, start executioncontrol.Acknowledgement, runID int, lifetime time.Duration) error {
+	job, err := pulledBy(start, runID, lifetime)
+	if err != nil {
+		return err
+	}
+	pod, _, err := t.askingSession(ctx, node, start, job)
+	if err != nil {
+		return err
+	}
+	_, _, err = sessionDeadline(pod, lifetime)
+	return err
+}
+
 // DeliverCredential returns nil only when the start's pod took the
 // credential, acknowledged having staged it, and was still the start's pod
 // afterwards. Nothing is patched and no byte is offered until the pod has
