@@ -548,6 +548,12 @@ func (cmd *RunCommand) validateK8sRuntime() error {
 		if cmd.Kubernetes.StepEnvelopeURL == "" {
 			return errors.New("--kubernetes-step-envelope-url is required with --kubernetes-step-runtime=job: a resource step's pod fetches its request there")
 		}
+		// The Run credential URL is derived from it where an exact task's
+		// step Job is built. A URL it cannot be derived from would start the
+		// web and then fail every task of a Run.
+		if _, err := (jetbridge.Config{StepEnvelopeURL: cmd.Kubernetes.StepEnvelopeURL}).RunCredentialURL(); err != nil {
+			return fmt.Errorf("--kubernetes-step-envelope-url: %w", err)
+		}
 	}
 	if cmd.Kubernetes.ArtifactDaemonResolveCapabilityKey == "" {
 		return errors.New("--kubernetes-artifact-daemon-resolve-capability-key is required when --kubernetes-namespace is set: " +

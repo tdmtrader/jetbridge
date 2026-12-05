@@ -49,9 +49,10 @@ func TestARunCredentialIsPulledOnlyUnderTheJobStepRuntime(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The exec transport is reached, and turns the empty start away itself.
-	if err := deliver(transport, pausePodStart); err == nil || strings.Contains(err.Error(), "this web holds no exec transport") {
-		t.Errorf("exec runtime, a pause pod's start: %v, want the exec transport's answer", err)
+	// The exec transport is reached: its bound session judges the start, and
+	// this bare one names no protocol version.
+	if err := deliver(transport, pausePodStart); !errors.Is(err, executioncontrol.ErrUnsupportedProtocol) {
+		t.Errorf("exec runtime, a pause pod's start: %v, want the exec transport's own judgement of the start", err)
 	}
 	if err := deliver(transport, stepJobStart); err == nil || !strings.Contains(err.Error(), "this web serves no Run credential pull") {
 		t.Errorf("exec runtime, a step Job's start: %v, want a refusal naming the missing pull", err)
