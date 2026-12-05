@@ -1012,6 +1012,49 @@ var _ = Describe("An exact execution on the job step runtime", func() {
 		return NewOutputSource(clientset, config, harness.Signer)
 	}
 
+	// A Run caught by a switch from the job step runtime to exec: the web
+	// that started the step is gone, and the web that is there runs the exec
+	// runtime. Its Run's cancellation is the real one, over a real database;
+	// the node plane dispatches on the start's process identity, and a step
+	// Job's stop and outcome are API calls, so it closes with no exec
+	// transport and whatever the web's runtime.
+	DescribeTable("left started by a web that is gone, is closed by aborting its build on a web of the exec step runtime",
+		func(kind db.ContainerType) {
+			setUp(kind)
+			caught := newAbortedRunBuild(ctx, kind, "node-1", harnessNodeUID)
+			fixtureIdentity := identity
+			identity = caught.admission.Identity
+			DeferCleanup(func() { identity = fixtureIdentity })
+			container = newWeb()
+			container.recordWitness = caught.retain
+
+			// No step follows the pod: the web that made it died after its
+			// command started.
+			first := run()
+			first.exact.admit(ctx, mainPod)
+			Expect(first.exact.awaitAdmission(ctx)).To(Succeed())
+			Expect(fetch("tok-main")).To(Equal(http.StatusOK))
+
+			source := outputSource()
+			source.controls.config.StepRuntime = StepRuntimeExec
+			Expect(source.executor).To(BeNil(), "the source has an exec transport; the spec would not show that none is needed")
+
+			caught.abort()
+			caught.cancel(ctx, source)
+			Expect(caught.executionClosed()).To(BeFalse(), "a stop that was only asked for was recorded as a closure")
+			Expect(caught.buildAborted()).To(BeFalse())
+
+			kubeletEndsOnDeadlineUnfollowed(mainPod, 143)
+			caught.closes(ctx, source)
+			closed := classify()
+			Expect(closed.Classification).To(Equal(executioncontrol.ClassificationAuthoritativeFinish))
+			Expect(closed.Acknowledgement.Outcome.ExitCode).To(Equal(143))
+			Expect(jobExists()).To(BeTrue(), "the cancellation deleted the Job that witnesses the outcome")
+		},
+		Entry("task", db.ContainerTypeTask),
+		Entry("get", db.ContainerTypeGet),
+	)
+
 	// Under the job step runtime the web is to run with no exec transport at
 	// all. Every spec in this file has none, and these say so: the step's
 	// container and the Run's view of the node both hold a nil executor, so

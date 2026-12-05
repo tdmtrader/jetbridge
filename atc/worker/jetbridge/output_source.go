@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 
+	"code.cloudfoundry.org/lager/v3"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 
 	"github.com/concourse/concourse/atc/hangaroutput"
@@ -21,7 +22,13 @@ import (
 type OutputSource struct {
 	client   kubernetes.Interface
 	controls *nodeOutputControls
+	// executor is the exec transport. Only an execution the exec step
+	// runtime started needs it; a web without one leaves such an execution
+	// open (requireExecTransport).
 	executor PodExecutor
+
+	logger     lager.Logger
+	execStarts execStartNotices
 }
 
 func (s *OutputSource) SetExecutor(executor PodExecutor) { s.executor = executor }
@@ -59,6 +66,9 @@ func (s *OutputSource) RecoverExecutionOutcome(ctx context.Context, name string,
 	}
 	if classified.Classification != executioncontrol.ClassificationExecuting {
 		return classified, nil
+	}
+	if err := s.requireExecTransport(ctx, name, start); err != nil {
+		return executioncontrol.ClassifyResult{}, err
 	}
 	// Start already exists. Replay against its node refuses any other Pod or
 	// process locator and cannot create a new execution.

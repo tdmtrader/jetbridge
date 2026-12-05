@@ -331,6 +331,7 @@ func (cmd *RunCommand) workerFactory(logger lager.Logger, dbConn db.DbConn, lock
 				cmd.hangarSigner)
 			source := jetbridge.NewOutputSource(k8sClientset, k8sCfg, cmd.hangarSigner)
 			source.SetExecutor(factory.K8sExecutor)
+			source.SetLogger(logger.Session("output-source"))
 			cmd.runCancellationSource = source
 			if err := cmd.configureOutputReads(dbConn, source); err != nil {
 				return worker.DefaultFactory{}, worker.DB{}, err

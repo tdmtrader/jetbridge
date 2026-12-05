@@ -50,6 +50,9 @@ func (s *OutputSource) InterruptExecution(ctx context.Context, node string, star
 	if classified.Classification != executioncontrol.ClassificationExecuting {
 		return nil
 	}
+	if err := s.requireExecTransport(ctx, node, start); err != nil {
+		return err
+	}
 	original, err := client.RecordStart(ctx, start.Identity, start.PodUID, start.ProcessIdentity)
 	if err != nil {
 		return err
