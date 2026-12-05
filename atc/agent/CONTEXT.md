@@ -114,7 +114,9 @@ _Avoid_: receipt (alone; Hangar has the materialization receipt)
 **Provider session**:
 One run of the pinned model provider inside a worker, in a private
 memory-backed runtime that holds the owner's credential and is destroyed
-before anything is published.
+before anything is published. In a Run the credential reaches it by one
+handoff from the web after the worker has started, and the session opens only
+once the web has confirmed the handoff.
 
 **Snapshot**:
 The sealed input of an implement Run: a base commit's tree, a brief and,

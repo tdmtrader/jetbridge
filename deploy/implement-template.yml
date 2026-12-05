@@ -7,6 +7,10 @@
 # must not lose the change it tested. The ATC fills run_id separately for each
 # admitted Run.
 #
+# --auth-socket serves both step runtimes: the author's worker listens on the
+# socket in a pause pod (exec) and pulls the credential from the web in a step
+# Job's pod (job), where the runtime names a Run credential URL (ADR-0017).
+#
 # validate_image must provide /bin/sh, git, sha256sum, cp, tail, tr and sed,
 # and run as root: Hangar reserves task outputs as root-owned directories.
 # validate_command runs with /bin/sh -c in a fresh copy of the snapshot's base

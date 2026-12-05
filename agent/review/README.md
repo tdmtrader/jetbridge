@@ -315,6 +315,22 @@ overall timeout still bounds the session. The transport does not authorize a
 remote caller: the platform endpoint verifies the original invocation owner,
 current roles, Run and the node-acknowledged execution/Pod before claiming a single handoff.
 
+Under the web's `job` step runtime a producer's pod cannot be exec'd into, so
+there is no helper to run. The runtime sets `JETBRIDGE_RUN_CREDENTIAL_URL` and
+`JETBRIDGE_STEP_TOKEN_FILE` on the task's container, and a worker started with
+the same `--auth-socket` command line then pulls the credential instead of
+listening: it asks that URL, presenting the pod's step token, until the web
+offers it, stages it, verifies its installed Codex version, and acknowledges.
+It opens the session only if the web answers that the pod was still the Run's
+pod; on any other answer it destroys what it staged and exits. `--handoff-timeout`
+bounds the wait for the credential, and the error names what the web last
+said. The template is the same for both runtimes. **A worker image built
+before the pull never asks**: in a step Job's pod its handoff fails after 30
+seconds and the submission must be repeated on an image that has it, so a
+deployment that runs producers as step Jobs pins such an image. In-cluster the
+route is plain HTTP, so the credential crosses the pod network in clear
+([ADR-0017](../../docs/adr/0017-a-step-jobs-producer-pulls-its-run-credential.md)).
+
 ## Inspection and findings
 
 The default operator profile is `review-profile.md`; `--profile` can select another
