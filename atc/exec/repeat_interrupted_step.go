@@ -93,7 +93,7 @@ func repeatInterruptedRuns(
 	}()
 	ctx = runtime.WithoutRepeat(ctx)
 	if interruptionRepeatsOff(ctx) {
-		return run(ctx)
+		return askedAboutEarlierRuns(ctx, run)
 	}
 	logger := lagerctx.FromContext(ctx)
 
@@ -131,7 +131,16 @@ func repeatInterruptedRuns(
 		// of there. None of them is asked about again: the repeat's pod now
 		// stands under the step's name.
 		runCtx, disposal := runtime.WithLostRunsDisposal(runCtx)
-		ok, err := run(runCtx)
+		// The first run is the step run from the top, which is how a web
+		// that restarted runs a step a web before it had: the build is told
+		// when it ends before its runtime looked for that web's pod. A
+		// repeat's earlier run is the one this step lost, which the repeat's
+		// setup or the step's end shows dead.
+		thisRun := run
+		if len(lost) == 0 {
+			thisRun = func(ctx context.Context) (bool, error) { return askedAboutEarlierRuns(ctx, run) }
+		}
+		ok, err := thisRun(runCtx)
 		if disposal.Disposed() {
 			unsettled, lastErr = nil, nil
 		}
@@ -196,10 +205,20 @@ func repeatInterruptedRuns(
 			repeat = spent
 		}
 		if repeat >= InterruptionRepeats {
-			nodes := nodeList(lost)
+			// The step says what this run of it saw. Every loss counted here
+			// is one it saw when it ran the step each time itself; when the
+			// count came from a pod (a web before this one made the earlier
+			// runs), it says that, and claims no run it did not see.
+			outcome := fmt.Sprintf("the step was run %d times and lost its pod each time (%s); it is not run again",
+				repeat+1, nodeList(lost))
 			if len(lost) <= repeat {
-				nodes = fmt.Sprintf("the last %d on %s; the web restarted and does not know the nodes of the runs before them",
-					len(lost), nodeList(lost))
+				seen := "once"
+				if len(lost) > 1 {
+					seen = fmt.Sprintf("%d times", len(lost))
+				}
+				outcome = fmt.Sprintf("the pod lost was that of the step's repeat %d of %d, counted on from the repeat the pod of an earlier run carries; "+
+					"this web saw the step's pod lost %s (%s); it is not run again",
+					repeat, InterruptionRepeats, seen, nodeList(lost))
 			}
 			// No repeat follows to show this last run dead.
 			alive := runtime.ConfirmLostRunDead(ctx, err)
@@ -208,9 +227,8 @@ func repeatInterruptedRuns(
 			}
 			return ok, &InterruptedStepError{
 				interruption: last,
-				outcome: fmt.Sprintf("the step was run %d times and lost its pod each time (%s); it is not run again",
-					repeat+1, nodes),
-				cause: alive,
+				outcome:      outcome,
+				cause:        alive,
 			}
 		}
 		unsettled = append(unsettled, err)
@@ -248,7 +266,9 @@ func WithoutInterruptionRepeats(step Step) Step {
 }
 
 func (step WithoutInterruptionRepeatsStep) Run(ctx context.Context, state RunState) (bool, error) {
-	ok, err := step.Step.Run(ContextWithoutInterruptionRepeats(ctx), state)
+	ok, err := askedAboutEarlierRuns(ContextWithoutInterruptionRepeats(ctx), func(ctx context.Context) (bool, error) {
+		return step.Step.Run(ctx, state)
+	})
 	return ok, noteLostRun(ctx, lostRunShownDead(ctx, err))
 }
 

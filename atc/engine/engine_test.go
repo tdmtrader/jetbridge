@@ -950,6 +950,75 @@ var _ = Describe("Engine", func() {
 									})
 								})
 
+								// A web that restarted runs the build's steps from the
+								// top. One of them is cancelled, by a failed sibling of a
+								// fail-fast in_parallel, before its runtime looked for the
+								// pod the web before had made for it. The in_parallel drops
+								// the cancelled step's error and the build ends by the
+								// sibling's interruption alone.
+								Context("and a sibling of a fail-fast in_parallel was cancelled before its earlier run was asked about", func() {
+									BeforeEach(func() {
+										loses := &scriptedStep{RunStub: func(ctx context.Context, _ exec.RunState) (bool, error) {
+											runtime.EarlierRunsAnswered(ctx)
+											return false, interrupted()
+										}}
+										neverAsks := &scriptedStep{RunStub: func(ctx context.Context, _ exec.RunState) (bool, error) {
+											<-ctx.Done()
+											return false, ctx.Err()
+										}}
+										plan := exec.InParallel([]exec.Step{
+											exec.WithoutInterruptionRepeats(loses),
+											exec.RepeatInterrupted(neverAsks, "task", unannouncedRepeats{}),
+										}, 2, true)
+										fakeStep.RunStub = func(ctx context.Context, state exec.RunState) (bool, error) {
+											return plan.Run(ctx, state)
+										}
+									})
+
+									Context("in a build a web before this one had made a container for", func() {
+										BeforeEach(func() {
+											startRow := prepareRow
+											prepareRow = func() {
+												startRow()
+
+												dbtest.Setup(fixture.Builder.WithWorker(dbtest.BaseWorker("engine-worker")))
+												worker, found, err := fixture.WorkerFactory.GetWorker("engine-worker")
+												Expect(err).NotTo(HaveOccurred())
+												Expect(found).To(BeTrue())
+												_, err = worker.CreateContainer(
+													db.NewBuildStepContainerOwner(realBuild.ID(), "some-task", realBuild.TeamID()),
+													db.ContainerMetadata{Type: db.ContainerTypeTask},
+												)
+												Expect(err).NotTo(HaveOccurred())
+											}
+										})
+
+										It("errors the build, records the interruption, reruns nothing and says why", func() {
+											waitGroup.Wait()
+											Expect(realBuild.Reload()).To(BeTrue())
+											Expect(realBuild.Status()).To(Equal(db.BuildStatusErrored))
+											Expect(realBuild.Interruption()).NotTo(BeNil())
+											Expect(pendingReruns()).To(BeEmpty())
+
+											var said string
+											Expect(fixture.Conn.QueryRow(`
+												SELECT payload::json->>'message' FROM build_events
+												WHERE build_id = $1 AND type = 'error' ORDER BY event_id DESC LIMIT 1
+											`, realBuild.ID()).Scan(&said)).To(Succeed())
+											Expect(said).To(Equal("this build was lost with node spot-1 (preempted); it is not rerun automatically: " +
+												"a step the web had run before it restarted ended before the web looked for a pod that earlier run left, " +
+												"and nothing is run beside a command that may still be running"))
+										})
+									})
+
+									Context("in a build nothing ran before", func() {
+										It("reruns the build: the cancelled step has no pod from before", func() {
+											waitGroup.Wait()
+											Expect(pendingReruns()).To(HaveLen(1))
+										})
+									})
+								})
+
 								// An abort that came with the loss: the step ends by
 								// its interruption, not by the cancelled context.
 								Context("and the build was aborted", func() {

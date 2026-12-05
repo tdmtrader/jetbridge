@@ -39,6 +39,11 @@ type InterruptedBuild struct {
 	// automatically: the rerun would run the command beside one that may
 	// still be running.
 	CommandMayBeAlive bool
+	// EarlierRunNotAsked is true when a step that something ran before --
+	// a web before this one -- ended before its runtime had looked for a
+	// pod that earlier run left. Nobody knows whether one is there, so such
+	// a build is never rerun automatically either.
+	EarlierRunNotAsked bool
 }
 
 // interruptedFinish is a finish by an interruption, carried into the
@@ -67,6 +72,8 @@ type interruptedFinish struct {
 //   - for a Run's build: a Run recovers as a Run, not build by build;
 //   - for a build its user aborted;
 //   - for a build one of whose lost runs may still be running its command;
+//   - for a build one of whose steps ended before the pod of an earlier run
+//     of it was looked for;
 //   - for a job that says `repeat_on_node_loss: false`, or whose config
 //     cannot be read to tell;
 //   - for a job that is paused or no longer in its pipeline, or whose
@@ -148,6 +155,8 @@ func (b *build) rerunInterrupted(tx Tx, lost *interruptedFinish) error {
 	switch {
 	case lost.CommandMayBeAlive:
 		return refuse("a step's lost run could not be shown to have ended, and nothing is run beside a command that may still be running")
+	case lost.EarlierRunNotAsked:
+		return refuse("a step the web had run before it restarted ended before the web looked for a pod that earlier run left, and nothing is run beside a command that may still be running")
 	case lost.unreadable != nil:
 		return refuse("its job's config could not be read (" + lost.unreadable.Error() + ")")
 	case lost.optedOut:

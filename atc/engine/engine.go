@@ -179,6 +179,18 @@ func (b *engineBuild) Run(ctx context.Context) {
 	defer b.clearRunState()
 	b.state = state
 	ctx, b.lostRuns = exec.WithLostRuns(ctx)
+	// A build that already has a container for a step was run before: by a
+	// web before this one, or by this one on an earlier tracking. A step of
+	// it may have a pod from then, which only that step's runtime finds, so
+	// the build's steps are watched for one that ends before it looked
+	// (exec.LostRuns). A read that failed is taken as a build that was run
+	// before: the cost is a rerun a person has to ask for.
+	if runBefore, err := b.build.HasStepContainers(); err != nil || runBefore {
+		if err != nil {
+			logger.Error("failed-to-read-step-containers", err)
+		}
+		b.lostRuns.BuildWasRunBefore()
+	}
 
 	abortSignal, unlisten, err := b.build.AbortSignal()
 	if err != nil {
@@ -362,6 +374,9 @@ func (b *engineBuild) finish(logger lager.Logger, err error, succeeded bool, fro
 				// a `try`, an attempt gone past or a cancelled sibling can
 				// keep the word out of the error.
 				CommandMayBeAlive: exec.InterruptedRunMayBeAlive(err) || b.lostRuns.MayBeAlive(),
+				// A step that may have a pod from before the web restarted
+				// ended before that pod was looked for.
+				EarlierRunNotAsked: b.lostRuns.EarlierRunNotAsked(),
 			}
 		}
 

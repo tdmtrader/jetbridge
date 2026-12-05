@@ -19,6 +19,12 @@ import (
 // step and the build can drop it.
 type LostRuns struct {
 	mayBeAlive atomic.Bool
+	// runBefore is set, on the build's record, when something ran the
+	// build's plan before, and notAsked when a step of such a build ended
+	// without having asked what its earlier runs left
+	// (askedAboutEarlierRuns).
+	runBefore atomic.Bool
+	notAsked  atomic.Bool
 	// within is the record this one is a part of: the build's, for the
 	// record of one attempt of a step (lostRunsOfAttempt).
 	within *LostRuns
@@ -118,4 +124,67 @@ func noteUnsettledLostRuns(ctx context.Context, unsettled []error, err error) {
 			return
 		}
 	}
+}
+
+// BuildWasRunBefore tells LostRuns that something ran the build's plan before
+// this run of it: a web before this one, or this one on an earlier tracking
+// of the build. A step of such a build may have a pod from then.
+func (l *LostRuns) BuildWasRunBefore() {
+	l.runBefore.Store(true)
+}
+
+// wasRunBefore reports whether the build this record is of, or is a part of,
+// was run before.
+func (l *LostRuns) wasRunBefore() bool {
+	for ; l != nil; l = l.within {
+		if l.runBefore.Load() {
+			return true
+		}
+	}
+	return false
+}
+
+// noteNotAsked records a step that ended before its earlier run was asked
+// about, here and in every record this one is a part of.
+func (l *LostRuns) noteNotAsked() {
+	for ; l != nil; l = l.within {
+		l.notAsked.Store(true)
+	}
+}
+
+// EarlierRunNotAsked reports whether a step that may have a pod from before
+// ended without its runtime having answered what its earlier runs left
+// (runtime.WithEarlierRunsAnswer). Nobody looked for that pod, and the build
+// is not rerun beside it. A nil LostRuns was told nothing.
+func (l *LostRuns) EarlierRunNotAsked() bool {
+	return l != nil && l.notAsked.Load()
+}
+
+// askedAboutEarlierRuns runs a step of the build, from the top, and tells the
+// build's LostRuns when the step may have a pod from before and ended in an
+// error before its runtime answered what its earlier runs left.
+//
+// The step's runtime looks for a pod of an earlier run when it is about to
+// make one, and answers under the ctx given here. A step that ends before
+// that -- cancelled by a failed sibling of a fail-fast in_parallel while it
+// fetched its image, or in the middle of that look -- asked about no pod,
+// and its error is the cancellation, which the in_parallel drops. A step
+// that ended by the interruption of a step inside it never looked for its
+// own pod either. The build is told, and the step's error is left as it is:
+// a build that is being aborted still ends by its cancellation.
+//
+// A step that succeeded is not asked about: it ran, or found its result
+// already there. Nothing is watched in a build nothing ran before, whose
+// steps have no pod from before.
+func askedAboutEarlierRuns(ctx context.Context, run func(context.Context) (bool, error)) (bool, error) {
+	lostRuns, _ := ctx.Value(lostRunsKey{}).(*LostRuns)
+	if !lostRuns.wasRunBefore() {
+		return run(ctx)
+	}
+	ctx, answered := runtime.WithEarlierRunsAnswer(ctx)
+	ok, err := run(ctx)
+	if err != nil && !answered() {
+		lostRuns.noteNotAsked()
+	}
+	return ok, err
 }

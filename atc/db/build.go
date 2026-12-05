@@ -220,6 +220,11 @@ type Build interface {
 	MarkAsAborted() error
 	IsAborted() bool
 	IsAbortedInDB() (bool, error)
+	// HasStepContainers reports whether a container has been made for a
+	// step of the build. Before the build's plan is run it says that
+	// something ran the plan before: a web before this one, or this one on
+	// an earlier tracking of the build.
+	HasStepContainers() (bool, error)
 	AbortSignal() (signal *NotifySignal, unlisten func(), err error)
 
 	SpanContext() propagation.TextMapCarrier
@@ -1148,6 +1153,15 @@ func (b *build) IsAbortedInDB() (bool, error) {
 	}
 
 	return aborted, nil
+}
+
+// HasStepContainers reports whether a container row exists for a step of the
+// build. A step's container is recorded before its pod is made, so a build
+// with none has no pod of an earlier run of any of its steps.
+func (b *build) HasStepContainers() (bool, error) {
+	var has bool
+	err := b.conn.QueryRow(`SELECT EXISTS(SELECT 1 FROM containers WHERE build_id = $1)`, b.id).Scan(&has)
+	return has, err
 }
 
 // AbortSignal returns a NotifySignal that fires when the build is marked as
