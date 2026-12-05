@@ -130,10 +130,11 @@ type StepEnvelopeHandler struct {
 
 // stepEnvelopeRequestBudget is how long a request for an envelope may take
 // from the moment its handler starts. Past it the connection's reads and
-// writes fail. The web's server sets no timeout of its own and this route
-// sits outside web auth, so nothing else bounds a caller that never reads the
-// envelope it is sent, or that promises a body and withholds it: the handler
-// reads no body, and the server drains an unread one before it answers.
+// writes fail. This route sits outside web auth, and the step channel's
+// listener bounds a whole request more loosely than this, so it is this that
+// holds a caller that never reads the envelope it is sent, or that promises a
+// body and withholds it: the handler reads no body, and the server drains an
+// unread one before it answers.
 const stepEnvelopeRequestBudget = time.Minute
 
 // stepEnvelopeResponse is the body the launcher reads.
@@ -159,6 +160,9 @@ func (h *StepEnvelopeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 	if err := errors.Join(controller.SetReadDeadline(deadline), controller.SetWriteDeadline(deadline)); err != nil {
 		h.Logger.Error("step-envelope-connection-unbounded", err)
 		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	if refusedWithoutTLS(h.Logger, w, r) {
 		return
 	}
 	if r.Method != http.MethodPost {

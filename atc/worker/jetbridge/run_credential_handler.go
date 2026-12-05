@@ -46,7 +46,7 @@ const (
 	StepTokenFileEnv    = "JETBRIDGE_STEP_TOKEN_FILE"
 	// StepCAFileEnv names the variable a Run's worker reads the file of the
 	// step channel trust anchor from, to verify the web against. The job
-	// step runtime sets it beside the other two when the URL is https.
+	// step runtime sets it beside the other two.
 	StepCAFileEnv = "JETBRIDGE_STEP_CA_FILE"
 
 	// runCredentialRequestLimit caps the body of either request, which is a
@@ -62,8 +62,9 @@ const (
 	// the moment its handler starts: reading its body, the token's review,
 	// the hold or the wait, and writing its answer. Past it the connection's
 	// reads and writes fail and the request is over, whoever was slow. The
-	// web's server sets no timeout of its own, and a caller here holds a
-	// rendezvous wait and, on a poll's 200, a copy of the credential.
+	// step channel's listener bounds a whole request more loosely than
+	// this, and a caller here holds a rendezvous wait and, on a poll's 200,
+	// a copy of the credential.
 	runCredentialRequestBudget = time.Minute
 )
 
@@ -230,6 +231,9 @@ func (h *RunCredentialHandler) admit(w http.ResponseWriter, r *http.Request, ack
 	if err := errors.Join(controller.SetReadDeadline(deadline), controller.SetWriteDeadline(deadline)); err != nil {
 		h.Logger.Error("run-credential-connection-unbounded", err)
 		w.WriteHeader(http.StatusServiceUnavailable)
+		return nil, runCredentialRequest{}, false
+	}
+	if refusedWithoutTLS(h.Logger, w, r) {
 		return nil, runCredentialRequest{}, false
 	}
 	if r.Method != http.MethodPost {

@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"crypto/rand"
 	"crypto/rsa"
-	"encoding/json"
+	"crypto/tls"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -39,12 +41,20 @@ var stepChannelTestAnchor = sync.OnceValue(func() string {
 	return string(authority.AnchorPEM())
 })
 
-// overStepChannelTLS turns a job runtime container to an https step envelope
-// URL with the trust anchor the web would stamp.
-func overStepChannelTLS(container *Container) *Container {
-	container.config.StepEnvelopeURL = stepChannelTestURL
-	container.config.StepChannelCA = stepChannelTestAnchor()
-	return container
+// overStepChannel marks a request as one that reached its handler over the
+// step channel's TLS, which is the only way the step pod routes are served.
+func overStepChannel(request *http.Request) *http.Request {
+	request.TLS = &tls.ConnectionState{Version: tls.VersionTLS13, HandshakeComplete: true}
+	return request
+}
+
+// servedOverStepChannel is handler as the step channel's listener hands it
+// requests, for the tests that speak raw HTTP to it on a plain connection to
+// show what a slow caller is held to: TLS is not what they are about.
+func servedOverStepChannel(handler http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		handler.ServeHTTP(w, overStepChannel(r))
+	})
 }
 
 func launcherInitOf(t *testing.T, job *batchv1.Job) corev1.Container {
@@ -112,11 +122,9 @@ func TestTheLauncherInitRunsTheLauncherWithNoShell(t *testing.T) {
 		anchor    bool
 		answer    bool
 	}{
-		{"a task", jobRuntimeContainer(t, fake.NewSimpleClientset(), db.ContainerTypeTask, runtime.ContainerSpec{Dir: "/tmp/build/task"}), false, false, false},
-		{"a resource command over http", jobRuntimeContainer(t, fake.NewSimpleClientset(), db.ContainerTypeCheck, runtime.ContainerSpec{}), true, false, true},
-		{"a resource command over the step channel's TLS", overStepChannelTLS(jobRuntimeContainer(t, fake.NewSimpleClientset(), db.ContainerTypeGet, runtime.ContainerSpec{})), true, true, true},
-		{"an exact task over the step channel's TLS", overStepChannelTLS(exactJobRuntimeContainer(t, db.ContainerTypeTask, runtime.ContainerSpec{Dir: "/tmp/build/task"})), true, true, false},
-		{"a task with no envelope, on a web whose step channel is TLS", overStepChannelTLS(jobRuntimeContainer(t, fake.NewSimpleClientset(), db.ContainerTypeTask, runtime.ContainerSpec{Dir: "/tmp/build/task"})), false, false, false},
+		{"a task with no envelope", jobRuntimeContainer(t, fake.NewSimpleClientset(), db.ContainerTypeTask, runtime.ContainerSpec{Dir: "/tmp/build/task"}), false, false, false},
+		{"a resource command", jobRuntimeContainer(t, fake.NewSimpleClientset(), db.ContainerTypeGet, runtime.ContainerSpec{}), true, true, true},
+		{"an exact task", exactJobRuntimeContainer(t, db.ContainerTypeTask, runtime.ContainerSpec{Dir: "/tmp/build/task"}), true, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			job, _, err := tc.container.buildStepJob(runtime.ProcessSpec{Path: "/bin/true"}, tc.envelope)
@@ -176,10 +184,10 @@ func TestTheLauncherInitRunsTheLauncherWithNoShell(t *testing.T) {
 	}
 }
 
-// Over an https step envelope URL the launcher verifies the web against the
-// trust anchor file, and over any other URL it is given none: a launcher
-// handed a CA file with an http URL refuses to ask.
-func TestTheLauncherIsGivenTheTrustAnchorFileOnlyOverTLS(t *testing.T) {
+// The launcher of a step with an envelope is sent to the step channel and
+// verifies the web against the trust anchor file. A step with no envelope
+// calls the web for nothing and is given neither.
+func TestTheLauncherIsGivenTheTrustAnchorFileWithItsEnvelopeURL(t *testing.T) {
 	const caFile = "--ca-file=/jb/step-ca.pem"
 	build := func(container *Container, envelope bool) string {
 		t.Helper()
@@ -189,37 +197,48 @@ func TestTheLauncherIsGivenTheTrustAnchorFileOnlyOverTLS(t *testing.T) {
 		}
 		return strings.Join(job.Spec.Template.Spec.Containers[0].Args, " ")
 	}
-	check := func() *Container {
-		return jobRuntimeContainer(t, fake.NewSimpleClientset(), db.ContainerTypeCheck, runtime.ContainerSpec{})
-	}
-
-	if args := build(overStepChannelTLS(check()), true); !strings.Contains(args, "--envelope-url="+stepChannelTestURL+" ") || !strings.Contains(args, caFile+" ") {
-		t.Errorf("over TLS the launcher's arguments are %q", args)
-	}
-	if args := build(check(), true); strings.Contains(args, "--ca-file") {
-		t.Errorf("over http the launcher is given a CA file: %q", args)
-	}
-	// An anchor the web holds is not stamped for a URL that is not https.
-	withAnchor := check()
-	withAnchor.config.StepChannelCA = stepChannelTestAnchor()
-	if args := build(withAnchor, true); strings.Contains(args, "--ca-file") {
-		t.Errorf("over http, with an anchor configured, the launcher is given a CA file: %q", args)
+	check := jobRuntimeContainer(t, fake.NewSimpleClientset(), db.ContainerTypeCheck, runtime.ContainerSpec{})
+	if args := build(check, true); !strings.Contains(args, "--envelope-url="+stepChannelTestURL+" ") || !strings.Contains(args, caFile+" ") {
+		t.Errorf("the launcher's arguments are %q", args)
 	}
 	task := jobRuntimeContainer(t, fake.NewSimpleClientset(), db.ContainerTypeTask, runtime.ContainerSpec{Dir: "/tmp/build/task"})
-	if args := build(overStepChannelTLS(task), false); strings.Contains(args, "--ca-file") || strings.Contains(args, "--envelope-url") {
+	if args := build(task, false); strings.Contains(args, "--ca-file") || strings.Contains(args, "--envelope-url") {
 		t.Errorf("a step with no envelope is given %q", args)
 	}
 }
 
-// A pod sent to an https URL with nothing to verify the web against would
-// fail in the pod, every time. The Job is not built.
-func TestAStepJobOverTLSIsNotBuiltWithoutATrustAnchor(t *testing.T) {
+// A step pod reaches the web only over its step channel, which is TLS: the
+// web serves the step pod routes nowhere else. A step Job that would send its
+// pod to a plain-HTTP URL is not built, whatever anchor the web holds. A step
+// with no envelope calls the web for nothing and is built all the same.
+func TestAStepJobIsNotBuiltForAStepEnvelopeURLThatIsNotHTTPS(t *testing.T) {
+	for _, envelopeURL := range []string{
+		"http://web.test-ns.svc:8080/runtime/v1/step-envelope",
+		"http://web-step.test-ns.svc:8444/runtime/v1/step-envelope",
+		"web-step.test-ns.svc:8444/runtime/v1/step-envelope",
+	} {
+		container := jobRuntimeContainer(t, fake.NewSimpleClientset(), db.ContainerTypeCheck, runtime.ContainerSpec{})
+		container.config.StepEnvelopeURL = envelopeURL
+		if _, _, err := container.buildStepJob(runtime.ProcessSpec{Path: "/opt/resource/check"}, true); err == nil || !strings.Contains(err.Error(), "is not https") {
+			t.Errorf("%s: err = %v, want the Job refused for its URL", envelopeURL, err)
+		}
+		task := jobRuntimeContainer(t, fake.NewSimpleClientset(), db.ContainerTypeTask, runtime.ContainerSpec{Dir: "/tmp/build/task"})
+		task.config.StepEnvelopeURL = envelopeURL
+		if _, _, err := task.buildStepJob(runtime.ProcessSpec{Path: "sh"}, false); err != nil {
+			t.Errorf("%s: a step with no envelope was refused: %v", envelopeURL, err)
+		}
+	}
+}
+
+// A pod with nothing to verify the web against would fail in the pod, every
+// time. The Job is not built.
+func TestAStepJobIsNotBuiltWithoutATrustAnchor(t *testing.T) {
 	for name, anchor := range map[string]string{
 		"none":              "",
 		"not a certificate": "the anchor",
 		"a key":             "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n",
 	} {
-		container := overStepChannelTLS(jobRuntimeContainer(t, fake.NewSimpleClientset(), db.ContainerTypeCheck, runtime.ContainerSpec{}))
+		container := jobRuntimeContainer(t, fake.NewSimpleClientset(), db.ContainerTypeCheck, runtime.ContainerSpec{})
 		container.config.StepChannelCA = anchor
 		_, _, err := container.buildStepJob(runtime.ProcessSpec{Path: "/opt/resource/check"}, true)
 		if err == nil || !strings.Contains(err.Error(), "no step channel trust anchor") {
@@ -228,77 +247,53 @@ func TestAStepJobOverTLSIsNotBuiltWithoutATrustAnchor(t *testing.T) {
 	}
 }
 
-// Over TLS a Run's worker is told three things, last in its env and in the
-// wire golden's order: the https URL derived from the envelope's, the step
-// token file, and the trust anchor file the launcher verified the web
-// against. Over http it is told the first two and no CA file, which the
-// worker would refuse with an http URL.
-func TestAnExactTasksStepJobNamesTheTrustAnchorFileOnlyOverTLS(t *testing.T) {
-	var golden struct {
-		URLEnv       string `json:"url_env"`
-		TokenFileEnv string `json:"token_file_env"`
-		TokenFile    string `json:"token_file"`
-		CAFileEnv    string `json:"ca_file_env"`
-		CAFile       string `json:"ca_file"`
-		Poll         struct {
-			Path string `json:"path"`
-		} `json:"poll"`
+// The step pod routes are the step channel's alone. Reached on a connection
+// without TLS, which only a wiring fault can bring about, each refuses before
+// it looks at the token: a pod that would be served is answered 400, the
+// cluster is asked nothing, and what was waiting for the pod is still there.
+func TestTheStepPodRoutesRefuseARequestThatDidNotArriveOverTLS(t *testing.T) {
+	routes := newCredentialRoutes(t)
+	offer := mustOffer(t, routes.store, "uid-exact-a", 7)
+	defer offer.close()
+	envelopes := NewStepEnvelopes()
+	envelopes.Register("exact-a-job", StepEnvelope{Stdin: []byte(`{}`)})
+	envelope := &StepEnvelopeHandler{Logger: routes.logger, Clientset: routes.clientset, Namespace: "test-ns", Envelopes: envelopes}
+
+	served := map[string]struct {
+		serve http.HandlerFunc
+		body  string
+	}{
+		StepEnvelopePath:       {envelope.ServeHTTP, `{}`},
+		RunCredentialPath:      {routes.handler.ServePoll, `{"run_id":7}`},
+		RunCredentialReadyPath: {routes.handler.ServeReady, `{"run_id":7,"delivery":"` + anyDelivery + `"}`},
 	}
-	raw, err := os.ReadFile(filepath.Join("..", "..", "..", "agent", "session", "testdata", "run-credential-pull.json"))
-	if err != nil {
-		t.Fatal(err)
+	post := func(path string, mark func(*http.Request) *http.Request) *httptest.ResponseRecorder {
+		request := mark(httptest.NewRequest(http.MethodPost, path, strings.NewReader(served[path].body)))
+		request.Header.Set("Authorization", "Bearer tok-a")
+		recorder := newConnRecorder()
+		served[path].serve(recorder, request)
+		return recorder.ResponseRecorder
 	}
-	if err := json.Unmarshal(raw, &golden); err != nil {
-		t.Fatal(err)
+	plain := func(request *http.Request) *http.Request { return request }
+
+	for path := range served {
+		recorder := post(path, plain)
+		if recorder.Code != http.StatusBadRequest || strings.TrimSpace(recorder.Body.String()) != "step channel requires TLS" {
+			t.Errorf("POST %s without TLS answered %d %q, want 400 naming the step channel", path, recorder.Code, recorder.Body)
+		}
 	}
-	if golden.CAFileEnv != StepCAFileEnv || golden.CAFile != stepTrustAnchorPath {
-		t.Fatalf("the wire golden names %s=%s; the runtime sets %s=%s", golden.CAFileEnv, golden.CAFile, StepCAFileEnv, stepTrustAnchorPath)
+	if actions := routes.clientset.Actions(); len(actions) != 0 {
+		t.Errorf("the refusals asked the cluster %d things; a token that crossed a plain connection is not presented anywhere: %v", len(actions), actions)
+	}
+	if logged := string(routes.logger.Buffer().Contents()); strings.Count(logged, "step-channel-request-without-tls") != len(served) {
+		t.Errorf("each refusal is logged once, as the wiring fault it is: %s", logged)
 	}
 
-	spec := runtime.ContainerSpec{Dir: "/tmp/build/task", Env: []string{"FROM_CONTAINER=1"}, Params: []runtime.Param{{Name: "TOKEN", Value: "s3cr3t"}}}
-	job, _, err := overStepChannelTLS(exactJobRuntimeContainer(t, db.ContainerTypeTask, spec)).
-		buildStepJob(runtime.ProcessSpec{Path: "sh", Env: []string{"FROM_PROCESS=1"}}, true)
-	if err != nil {
-		t.Fatalf("buildStepJob: %v", err)
+	// Nothing was taken: the same pod is served both over the step channel.
+	if got := post(StepEnvelopePath, overStepChannel).Code; got != http.StatusOK {
+		t.Errorf("the envelope over the step channel, after the refusals: %d, want 200", got)
 	}
-	env := job.Spec.Template.Spec.Containers[0].Env
-	if len(env) < 3 {
-		t.Fatalf("main's env is %v", env)
-	}
-	want := []corev1.EnvVar{
-		{Name: golden.URLEnv, Value: "https://web-step.test-ns.svc:8444" + golden.Poll.Path},
-		{Name: golden.TokenFileEnv, Value: golden.TokenFile},
-		{Name: golden.CAFileEnv, Value: golden.CAFile},
-	}
-	for i, variable := range env[len(env)-3:] {
-		if variable != want[i] {
-			t.Errorf("env entry %d from the end is %+v, want %+v", 3-i, variable, want[i])
-		}
-	}
-	for _, name := range []string{golden.URLEnv, golden.TokenFileEnv, golden.CAFileEnv} {
-		count := 0
-		for _, variable := range env {
-			if variable.Name == name {
-				count++
-			}
-		}
-		if count != 1 {
-			t.Errorf("%s is set %d times", name, count)
-		}
-	}
-	// The file the variable names is the one the launcher is given.
-	if args := strings.Join(job.Spec.Template.Spec.Containers[0].Args, " "); !strings.Contains(args, "--ca-file="+golden.CAFile+" ") {
-		t.Errorf("the launcher's arguments %q do not name %s", args, golden.CAFile)
-	}
-
-	overHTTP, _, err := exactJobRuntimeContainer(t, db.ContainerTypeTask, spec).buildStepJob(runtime.ProcessSpec{Path: "sh"}, true)
-	if err != nil {
-		t.Fatalf("buildStepJob: %v", err)
-	}
-	if variable, set := envNamed(overHTTP.Spec.Template.Spec.Containers[0].Env, StepCAFileEnv); set {
-		t.Errorf("over http the worker is told %+v, and it refuses a CA file with an http URL", variable)
-	}
-	if pull, at := runCredentialPullEnvOf(overHTTP); len(pull) != 2 || at[1] != len(overHTTP.Spec.Template.Spec.Containers[0].Env)-1 {
-		t.Errorf("over http the pull variables are %v at %v", pull, at)
+	if _, _, credential := routes.taken(post(RunCredentialPath, overStepChannel)); !bytes.Equal(credential, canaryCredential) {
+		t.Errorf("the credential over the step channel, after the refusals: %d bytes", len(credential))
 	}
 }

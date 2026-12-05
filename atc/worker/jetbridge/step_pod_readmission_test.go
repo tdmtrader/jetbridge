@@ -134,7 +134,8 @@ var _ = Describe("Re-admission of an existing step pod", func() {
 				if stepRuntime == jetbridge.StepRuntimeJob {
 					config.StepRuntime = jetbridge.StepRuntimeJob
 					config.LauncherImage = "registry.example/jetbridge:1"
-					config.StepEnvelopeURL = "http://web.test-namespace.svc:8080/runtime/v1/step-envelope"
+					config.StepEnvelopeURL = jetbridge.StepChannelTestURL
+					config.StepChannelCA = jetbridge.StepChannelTestAnchor()
 					config.ArtifactDaemonHostPath = "/var/concourse/artifacts"
 				} else {
 					// The exec runtime reuses a live pause pod only with an

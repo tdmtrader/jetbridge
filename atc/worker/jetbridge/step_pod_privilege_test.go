@@ -108,7 +108,8 @@ var _ = Describe("The privilege gate", func() {
 				if stepRuntime == jetbridge.StepRuntimeJob {
 					config.StepRuntime = jetbridge.StepRuntimeJob
 					config.LauncherImage = "registry.example/jetbridge:1"
-					config.StepEnvelopeURL = "http://web.test-namespace.svc:8080/runtime/v1/step-envelope"
+					config.StepEnvelopeURL = jetbridge.StepChannelTestURL
+					config.StepChannelCA = jetbridge.StepChannelTestAnchor()
 					config.ArtifactDaemonHostPath = "/var/concourse/artifacts"
 				}
 				return jetbridge.NewWorker(dbWorker, clientset, config, jetbridge.WorkerDeps{

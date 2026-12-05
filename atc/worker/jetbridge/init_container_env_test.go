@@ -102,7 +102,8 @@ func initEnvContainer(t *testing.T, plane, reused, capture bool, containerType d
 
 	cfg := capturePodConfig(plane)
 	cfg.LauncherImage = "registry.example/jetbridge:1"
-	cfg.StepEnvelopeURL = "http://web.test-ns.svc:8080/runtime/v1/step-envelope"
+	cfg.StepEnvelopeURL = stepChannelTestURL
+	cfg.StepChannelCA = stepChannelTestAnchor()
 
 	var control *runtime.ExecutionControl
 	if capture && plane {

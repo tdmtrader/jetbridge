@@ -185,16 +185,15 @@ type Config struct {
 
 	// StepEnvelopeURL is where a step pod's launcher fetches its step
 	// envelope (a resource command's request JSON) under StepRuntimeJob,
-	// presenting its pod-bound projected ServiceAccount token. The web's
-	// in-cluster Service URL. With an https URL the pod verifies the web
-	// against StepChannelCA.
+	// presenting its pod-bound projected ServiceAccount token: an https URL
+	// of the web's step channel, at its in-cluster Service. The pod verifies
+	// the web against StepChannelCA.
 	StepEnvelopeURL string
 
 	// StepChannelCA is the step channel trust anchor, a PEM certificate: what
-	// a step Job's pod verifies the web against when StepEnvelopeURL is
-	// https. The web derives it from its session signing key
-	// (stepchannel.Authority) and stamps it into every such Job; it is
-	// required with an https URL and unused with any other.
+	// a step Job's pod verifies the web against. The web derives it from its
+	// session signing key (stepchannel.Authority) and stamps it into every
+	// step Job whose pod calls the web; no such Job is built without it.
 	StepChannelCA string
 
 	// ImageRegistry names the registry auth secret for resource type images.
@@ -295,23 +294,22 @@ func (c Config) RunCredentialURL() (string, error) {
 	return envelope.String(), nil
 }
 
-// stepChannelAnchored reports whether a step Job's pod reaches the web over
-// TLS, and so must be given the step channel trust anchor: StepEnvelopeURL is
-// https. An https URL with no anchor to give is an error, since the pod would
-// have nothing to verify the web against and every step would fail in its
-// pod.
-func (c Config) stepChannelAnchored() (bool, error) {
+// stepChannel checks that a step Job's pod can be sent to the web's step
+// channel and can verify it there: StepEnvelopeURL is https, and
+// StepChannelCA is a certificate to verify the web against. Either one
+// missing would fail every step in its pod, so the Job is not built.
+func (c Config) stepChannel() error {
 	envelope, err := url.Parse(c.StepEnvelopeURL)
 	if err != nil {
-		return false, fmt.Errorf("the step envelope URL is not a URL: %w", err)
+		return fmt.Errorf("the step envelope URL is not a URL: %w", err)
 	}
 	if envelope.Scheme != "https" {
-		return false, nil
+		return fmt.Errorf("the step envelope URL %s is not https: a step pod reaches the web only over its step channel, which is TLS", c.StepEnvelopeURL)
 	}
 	if !x509.NewCertPool().AppendCertsFromPEM([]byte(c.StepChannelCA)) {
-		return false, errors.New("the step envelope URL is https and there is no step channel trust anchor for the pod to verify the web against")
+		return errors.New("there is no step channel trust anchor for the pod to verify the web against")
 	}
-	return true, nil
+	return nil
 }
 
 // NewClientset creates a Kubernetes clientset from the Config. If

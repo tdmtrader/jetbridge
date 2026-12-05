@@ -84,7 +84,7 @@ func TestStepEnvelopeHandler(t *testing.T) {
 	handler := &StepEnvelopeHandler{Logger: lagertest.NewTestLogger("envelope"), Clientset: clientset, Namespace: "test-ns", Envelopes: envelopes}
 
 	post := func(token string) *httptest.ResponseRecorder {
-		request := httptest.NewRequest(http.MethodPost, StepEnvelopePath, strings.NewReader("{}"))
+		request := overStepChannel(httptest.NewRequest(http.MethodPost, StepEnvelopePath, strings.NewReader("{}")))
 		if token != "" {
 			request.Header.Set("Authorization", "Bearer "+token)
 		}
@@ -97,7 +97,7 @@ func TestStepEnvelopeHandler(t *testing.T) {
 	// envelope is not served through it, whatever the token.
 	envelopes.Register("job-unbounded", StepEnvelope{})
 	unbounded := httptest.NewRecorder()
-	request := httptest.NewRequest(http.MethodPost, StepEnvelopePath, strings.NewReader("{}"))
+	request := overStepChannel(httptest.NewRequest(http.MethodPost, StepEnvelopePath, strings.NewReader("{}")))
 	request.Header.Set("Authorization", "Bearer tok-a")
 	handler.ServeHTTP(unbounded, request)
 	if unbounded.Code != http.StatusServiceUnavailable || unbounded.Body.Len() != 0 {
@@ -185,11 +185,11 @@ func TestAStepEnvelopeRequestIsOverAtItsBudgetHoweverSlowItsCaller(t *testing.T)
 	handler := &StepEnvelopeHandler{Logger: lagertest.NewTestLogger("envelope"), Clientset: clientset, Namespace: "test-ns",
 		Envelopes: envelopes, requestBudget: budget}
 	returned := make(chan time.Duration, 1)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewServer(servedOverStepChannel(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		began := time.Now()
 		handler.ServeHTTP(w, r)
 		returned <- time.Since(began)
-	}))
+	})))
 	defer server.Close()
 	address := server.Listener.Addr().String()
 
@@ -228,7 +228,7 @@ func TestARunCredentialRequestWithNoTokenIsOverAtItsBudget(t *testing.T) {
 	c := newCredentialRoutes(t)
 	c.handler.requestBudget = budget
 	for path, serve := range map[string]http.HandlerFunc{RunCredentialPath: c.handler.ServePoll, RunCredentialReadyPath: c.handler.ServeReady} {
-		server := httptest.NewServer(serve)
+		server := httptest.NewServer(servedOverStepChannel(serve))
 		defer server.Close()
 		request := "POST " + path + " HTTP/1.1\r\nHost: web\r\nContent-Length: 64\r\n\r\n{"
 		if held := heldOpen(t, server.Listener.Addr().String(), request); held < budget {

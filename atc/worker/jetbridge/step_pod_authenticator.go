@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 
+	"code.cloudfoundry.org/lager/v3"
 	authenticationv1 "k8s.io/api/authentication/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -28,6 +29,21 @@ const (
 	podNameExtraKey = "authentication.kubernetes.io/pod-name"
 	podUIDExtraKey  = "authentication.kubernetes.io/pod-uid"
 )
+
+// refusedWithoutTLS answers, and reports true for, a request that did not
+// arrive over TLS. The step pod routes are served on the step channel's
+// listener alone, which speaks nothing else, so such a request means the
+// routes were wired onto another listener: a step token or a Run's
+// credential must not cross it, whatever the caller presents.
+func refusedWithoutTLS(logger lager.Logger, w http.ResponseWriter, r *http.Request) bool {
+	if r.TLS != nil {
+		return false
+	}
+	logger.Error("step-channel-request-without-tls", errors.New("a step pod route was reached on a listener that is not the step channel's"),
+		lager.Data{"path": r.URL.Path})
+	http.Error(w, "step channel requires TLS", http.StatusBadRequest)
+	return true
+}
 
 // stepPodToken is the bearer token a request presents, if it presents one.
 func stepPodToken(r *http.Request) (string, bool) {
