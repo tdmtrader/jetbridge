@@ -96,9 +96,12 @@ stands.
 - **Exec step runtime.** Before the command starts, a pause pod a watch sees
   deleted is an interruption whose command had not started; one that died is
   replaced once, as below. While the command runs, a watch on the pause pod
-  runs beside the exec: a pod that is deleted, being deleted, disrupted or
-  terminal ends the exec, and the step reports the interruption instead of
-  waiting for the stream to die. An exec that ended like a killed command (an
+  runs beside the exec: a pod that is deleted, being deleted or terminal
+  is lost, and the step reports the interruption instead of waiting for the
+  stream to die. The exec is given three seconds to end on its own first,
+  since a pod that is going closes its stream within moments and the stream
+  still carries the command's last output and its exit; one that stays open
+  is then ended. An exec that ended like a killed command (an
   exit of 143 or 137, or no exit status) gives the pod three seconds to say
   what happened before the exit is believed, because the stream carries the
   signal's exit out before the kubelet's status reaches the API server.

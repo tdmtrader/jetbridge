@@ -8,6 +8,8 @@ package jetbridge
 import (
 	"bytes"
 	"context"
+	"io"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -22,8 +24,11 @@ import (
 	"github.com/concourse/concourse/atc/runtime"
 )
 
-// A test does not wait out the production settle.
-func init() { execLossSettle = 300 * time.Millisecond }
+// A test does not wait out the production settle, or the production drain.
+func init() {
+	execLossSettle = 300 * time.Millisecond
+	execLossDrain = 300 * time.Millisecond
+}
 
 func execProcessOn(clientset *fake.Clientset, executor PodExecutor) *execProcess {
 	config := NewConfig("test-ns", "")
@@ -266,5 +271,68 @@ func TestExecCommandOnAPodOnlyMarkedADisruptionTargetIsLeftToFinish(t *testing.T
 	}
 	if result.ExitStatus != 0 {
 		t.Fatalf("exit status %d, want the command's own 0", result.ExitStatus)
+	}
+}
+
+// lastWordsExecutor is a command whose stream outlives the first sign that
+// its pod is going: it says the command started, waits for lost, then writes
+// a last line and ends with the exit a killed command leaves. It records
+// whether its context had been ended under it by then.
+type lastWordsExecutor struct {
+	started chan struct{}
+	lost    chan struct{}
+	cut     chan bool
+}
+
+func (e lastWordsExecutor) ExecInPod(ctx context.Context, _, _, _ string, _ []string, _ io.Reader, stdout, _ io.Writer, _ bool, attrs ExecAttrs) error {
+	if attrs.Accepted != nil {
+		attrs.Accepted()
+	}
+	signalStarted(e.started)
+	<-e.lost
+	e.cut <- ctx.Err() != nil
+	_, _ = io.WriteString(stdout, "last words\n")
+	return &ExecExitError{ExitCode: 137}
+}
+
+// A pod that is being deleted ends its own exec stream within moments, and
+// what the stream still carries -- the command's last output, its exit -- is
+// the step's. The watch only cuts a stream that stays open.
+func TestExecOnAPodBeingDeletedIsLeftToDeliverWhatItsStreamStillCarries(t *testing.T) {
+	clientset := fake.NewSimpleClientset(runningPausePod())
+	watching := signalOnPodWatch(clientset)
+	executor := lastWordsExecutor{started: make(chan struct{}, 1), lost: make(chan struct{}), cut: make(chan bool, 1)}
+	go func() {
+		<-executor.started
+		select {
+		case <-watching:
+		case <-time.After(10 * time.Second):
+			t.Error("no pod watch was opened beside the running command")
+		}
+		updatePausePod(t, clientset, func(pod *corev1.Pod) {
+			deleting := metav1.Now()
+			pod.DeletionTimestamp = &deleting
+		})
+		// Long enough for the watch to have seen the deletion, and well
+		// inside the drain.
+		time.Sleep(100 * time.Millisecond)
+		close(executor.lost)
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	process := execProcessOn(clientset, executor)
+	result, err := process.Wait(ctx)
+	if <-executor.cut {
+		t.Error("the exec was ended as soon as its pod was being deleted, with its stream still delivering")
+	}
+	if out := process.processIO.Stdout.(*bytes.Buffer).String(); !strings.Contains(out, "last words") {
+		t.Errorf("stdout = %q: the output the stream carried after the deletion began was lost", out)
+	}
+	wantInterruption(t, result, err, runtime.Interruption{
+		Reason: runtime.InterruptionPodDeleted, Pod: "destroyed-pod", Node: "node-1", CommandStarted: true,
+	})
+	if !strings.Contains(err.Error(), "exit code 137") {
+		t.Errorf("error = %v: the exit the stream reported is not in it", err)
 	}
 }

@@ -38,6 +38,7 @@ var executorsThatRunNothingOnTheHost = map[string]string{
 	"atc/worker/jetbridge:fakeExecExecutor":                "records calls; its spec funcs never see the command",
 	"atc/worker/jetbridge:severingExecutor":                "wraps the live tier's SPDY executor, which execs into a real Pod",
 	"atc/worker/jetbridge:stoppedResourceExecutor":         "runs only cancel-resource on the host and refuses every other purpose",
+	"atc/worker/jetbridge:lastWordsExecutor":               "writes a line to stdout and runs nothing",
 	"atc/worker/jetbridge:tarLikeExecutor":                 "drains stdin, returns a fixed exit and runs nothing",
 	"atc/worker/jetbridge/brine/steps:runWitnessExecutor":  "hands every exec to localExecutor, which refuses the finish",
 	"atc/worker/jetbridge/brine/steps:lostOutcomeExecutor": "hands every exec to localExecutor, which refuses the finish",
