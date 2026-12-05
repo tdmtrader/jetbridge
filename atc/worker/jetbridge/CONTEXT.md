@@ -219,8 +219,21 @@ interpolated source and params. It lives in the web's memory and the pod's,
 never in a Kubernetes object; the pod presents a projected ServiceAccount
 token bound to itself, with an audience the API server does not accept, and
 the web verifies it with a TokenReview and hands each envelope to one pod.
-A task's params are not in it: they are in its step params Secret.
+A task's params are not in it: they are in its step params Secret. A Run's
+credential is not in it either: its producer pulls that after it has started.
 _Avoid_: credential bundle, stdin secret
+
+**Run credential pull**:
+How a Run's credential reaches its result producer in a step Job's pod, which
+nothing can exec into: the producer's command asks the web for it, presenting
+the pod's step token, and the web's delivery, bound to the Run's retained
+start, answers that pod once it has held the pod to the session lifetime. The
+producer acknowledges having staged it and proceeds only on the web's answer
+that the pod was still the start's pod afterwards. The two meet in one web's
+memory, never in a Kubernetes object or a database. A pause pod is handed its
+credential by exec instead
+([ADR-0017](../../../docs/adr/0017-a-step-jobs-producer-pulls-its-run-credential.md)).
+_Avoid_: credential envelope, credential fetch, pull handoff
 
 **Step params Secret**:
 The Secret, `step-env-<handle>`, that holds a task step's params under keys

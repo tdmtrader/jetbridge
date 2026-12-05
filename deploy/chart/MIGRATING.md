@@ -517,3 +517,30 @@ To drain: pause the pipelines and the landing queue, wait for
 `fly builds --count 200` to show nothing `started`, and for
 `kubectl -n <step namespace> get pods,jobs -l concourse.ci/handle` to show no
 running step, then change the value and sync.
+
+## The Run credential pull (2026-12-04)
+
+Nothing in the chart changes: no value, no Role rule, no NetworkPolicy rule.
+Under `kubernetes.stepRuntime: job` the web additionally serves
+`/runtime/v1/run-credential` and `/runtime/v1/run-credential/ready` to step
+pods, on the port and under the rules the step envelope route already has.
+
+**Pin a worker image that has the pull wherever Run producers run as step
+Jobs.** A Run's result producer in a step Job's pod cannot be exec'd into, so
+its worker asks the web for the owner's credential
+([ADR-0017](../../docs/adr/0017-a-step-jobs-producer-pulls-its-run-credential.md)).
+A `jb-review-worker` image built before this never asks: its handoff fails
+after 30 seconds, the submission reports an undelivered credential and the
+web logs `run-credential-not-delivered` with the reason. Build the worker
+image from this release or later and replace the digest in
+`web.runCredentialWorkerImages`; the templates need no edit, and the new
+image works under `exec` unchanged. The new pin is needed wherever a Run's
+producers run as step Jobs; pinning it before that is safe.
+
+Two things to know before relying on it. The route is plain in-cluster HTTP,
+as the step envelope's is, so the credential and the pod's step token cross
+the pod network in clear, where exec carried the credential over TLS. And the
+credential waits for its pod in the memory of the one web replica that took
+the owner's request: with several web replicas the handoff succeeds with high
+probability rather than certainty, and one that misses fails and is
+submitted again.

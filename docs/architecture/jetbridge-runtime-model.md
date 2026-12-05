@@ -336,6 +336,33 @@ also keyed on the task cache's `task_caches` row, which the worker finds or
 makes for each container, so clearing the task cache (deleting the row)
 starts the next build empty on every node without reaching any.
 
+## Run credential delivery
+
+A Run's credential is delivered to one result producer after its command has
+started, bound to the Run's retained start: the node by UID, the node's
+ledger holding the execution as executing under that start, the start's pod
+by UID, its main container running and never restarted. The pod is held to
+the session lifetime, as its `activeDeadlineSeconds`, before a byte moves,
+and all of it is checked again afterwards; readiness is recorded only on the
+second check. The credential is never in a Kubernetes object.
+
+The start's process identity picks the transport. Into a pause pod the web
+execs the worker image's handoff helper with the credential on its stdin.
+A step Job's pod has no exec, so its producer pulls
+([ADR-0017](../adr/0017-a-step-jobs-producer-pulls-its-run-credential.md)):
+it polls the web with the pod's step token, the web's delivery waits for
+that first poll before it patches anything, offers the credential to the
+pod's next poll, and answers the producer's acknowledgement with the second
+check's verdict. The offer lives in the memory of the web that took the
+owner's request, so with several web replicas each of the producer's
+requests reaches it only with probability; a miss fails the handoff, which
+says so, and never misdelivers. A web without the side a start needs
+refuses by name.
+
+A session deadline and a stop are the same field. A stop still cuts a pod
+that carries a session deadline, and a pod the deadline ended is Failed with
+main's terminated status: the command's own exit, not an interruption.
+
 ## Exact execution
 
 Executions whose outcome matters are recorded before they are believed:
