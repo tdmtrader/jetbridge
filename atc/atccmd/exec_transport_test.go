@@ -2,7 +2,14 @@ package atccmd
 
 import (
 	"bytes"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"io/fs"
+	"os"
+	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -99,5 +106,87 @@ func TestOnlyAWebOnTheExecStepRuntimeHoldsAnExecTransport(t *testing.T) {
 				t.Errorf("under %s, the Run credential is pulled: %t", tc.runtime, pulls)
 			}
 		})
+	}
+}
+
+// The exec transport is constructed in one place, the one that decides
+// whether this web holds one. A second construction anywhere in the binary
+// would be an exec transport a web on job holds after all, which its Role
+// does not allow for. Every production file of the module is parsed (not the
+// tests, and not the nested modules, which are test tiers that build their
+// own workers), and each call is named by the function it is in.
+func TestTheExecTransportIsConstructedOnlyWhereTheWebDecidesToHoldOne(t *testing.T) {
+	root, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "go.mod")); err != nil {
+		t.Fatalf("%s is not the module root: %v", root, err)
+	}
+
+	var callers []string
+	parsed := 0
+	fset := token.NewFileSet()
+	err = filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		name := entry.Name()
+		if entry.IsDir() {
+			if path == root {
+				return nil
+			}
+			if strings.HasPrefix(name, ".") || name == "node_modules" || name == "vendor" || name == "testdata" {
+				return filepath.SkipDir
+			}
+			if _, err := os.Stat(filepath.Join(path, "go.mod")); err == nil {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			return nil
+		}
+		file, err := parser.ParseFile(fset, path, nil, parser.SkipObjectResolution)
+		if err != nil {
+			return err
+		}
+		parsed++
+		rel, _ := filepath.Rel(root, path)
+		for _, decl := range file.Decls {
+			// A call outside any function is a package-level initializer.
+			in := "package level"
+			if fn, ok := decl.(*ast.FuncDecl); ok {
+				in = fn.Name.Name
+			}
+			ast.Inspect(decl, func(node ast.Node) bool {
+				call, ok := node.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				var called string
+				switch fun := call.Fun.(type) {
+				case *ast.Ident:
+					called = fun.Name
+				case *ast.SelectorExpr:
+					called = fun.Sel.Name
+				}
+				if called == "NewSPDYExecutor" {
+					callers = append(callers, filepath.ToSlash(rel)+":"+in)
+				}
+				return true
+			})
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if parsed == 0 {
+		t.Fatal("no production file was parsed: this test looked at nothing")
+	}
+	want := []string{"atc/atccmd/wiring_jetbridge.go:newExecTransport"}
+	if !reflect.DeepEqual(callers, want) {
+		t.Errorf("NewSPDYExecutor is called in %v, want only %v", callers, want)
 	}
 }
