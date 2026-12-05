@@ -34,6 +34,10 @@ import (
 // clears the annotation when it starts.
 const preemptionNoticeValidity = 15 * time.Minute
 
+// preemptionNoticeSkew is how far ahead of the web's clock a notice's time
+// may be and still be believed.
+const preemptionNoticeSkew = time.Minute
+
 // terminationTaints are the taints that say a node's machine is being taken.
 // GKE's is here from the name it is known by; its documentation of Spot VMs
 // does not describe it (ADR-0018), so the daemon's annotation, written from
@@ -43,13 +47,14 @@ var terminationTaints = []string{
 }
 
 // goneTaints are the taints Kubernetes itself puts on a node it has lost
-// touch with or was told is out of service. Such a node may come back, so
-// they are no notice of a preemption; they are a reason to place no repeat
-// there.
+// touch with. Such a node may come back, so they are no notice of a
+// preemption. They are a reason to name the node among those a repeat keeps
+// off, but only while the node is not Ready: the node controller lifts the
+// taint a moment after the node reports Ready again, and a Ready node under a
+// taint not yet lifted took repeats before notices were read and still does.
 var goneTaints = map[string]corev1.TaintEffect{
-	corev1.TaintNodeUnreachable:  corev1.TaintEffectNoExecute,
-	corev1.TaintNodeNotReady:     corev1.TaintEffectNoExecute,
-	corev1.TaintNodeOutOfService: "",
+	corev1.TaintNodeUnreachable: corev1.TaintEffectNoExecute,
+	corev1.TaintNodeNotReady:    corev1.TaintEffectNoExecute,
 }
 
 // nodeNoticeReadBudget bounds the one read of a lost pod's node.
@@ -62,7 +67,10 @@ func preemptionNoticeOn(node *corev1.Node, now time.Time) (string, bool) {
 		return "", false
 	}
 	if value := node.Annotations[preemptionAnnotation]; value != "" {
-		if at, err := time.Parse(time.RFC3339, value); err == nil && now.Sub(at) <= preemptionNoticeValidity {
+		// A time ahead of this clock by more than a clock's skew is not a
+		// notice: it would be believed for as long as it is ahead.
+		if at, err := time.Parse(time.RFC3339, value); err == nil &&
+			now.Sub(at) <= preemptionNoticeValidity && at.Sub(now) <= preemptionNoticeSkew {
 			return fmt.Sprintf("its artifact daemon was told at %s", at.UTC().Format(time.RFC3339)), true
 		}
 	}
@@ -77,14 +85,18 @@ func preemptionNoticeOn(node *corev1.Node, now time.Time) (string, bool) {
 }
 
 // nodeBeingTerminated reports whether node is one no step should be placed
-// on because it is going or gone: it carries notice of its preemption, or a
-// taint Kubernetes puts on a node it has lost.
+// on because it is going or gone: it carries notice of its preemption, an
+// operator declared it out of service, or it is not Ready under a taint
+// Kubernetes puts on a node it has lost.
 func nodeBeingTerminated(node *corev1.Node, now time.Time) bool {
 	if _, noticed := preemptionNoticeOn(node, now); noticed {
 		return true
 	}
 	for _, taint := range node.Spec.Taints {
-		if effect, gone := goneTaints[taint.Key]; gone && (effect == "" || effect == taint.Effect) {
+		if taint.Key == corev1.TaintNodeOutOfService {
+			return true
+		}
+		if effect, gone := goneTaints[taint.Key]; gone && effect == taint.Effect && !nodeReady(node) {
 			return true
 		}
 	}
