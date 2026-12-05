@@ -72,6 +72,50 @@ Replacement of a dead pause pod happens at most once, and never when:
 - the pod's own init container failed (kept for diagnosis);
 - the one replacement was already spent, even by a failed attempt.
 
+## Interruption
+
+A step whose pod is lost independently of its command ends with an
+interruption: a typed error carrying the reason (`pod_deleted`, `evicted`,
+`preempted`, `node_lost`), the pod, the node and whether the command had
+started. The reason is read from structured pod state only: the pod's status
+reason (`Evicted`; `Terminated`, `Shutdown`, `NodeShutdown` and `NodeLost`
+for a node that shut down or went), its `DisruptionTarget` condition, its
+deletion, and the preemption notice annotation, which turns any of those into
+`preempted`. An exit of 143 or 137 beside one of those signs is the signal's,
+not the command's, whatever phase the pod reports. With none of them the exit
+stands.
+
+- **Job step runtime.** The web follows the Job's pod. A pod that turns
+  Failed with one of those signs, or that a watch sees deleted, is an
+  interruption. The step Job has `backoffLimit: 0` and a pod failure policy
+  that fails the Job on a disrupted pod, so Kubernetes makes no second pod. A
+  web that restarted reads the same from the pod it finds, and from a Job its
+  pod failure policy failed whose pod is gone (reported `evicted`: which
+  disruption, and the node, went with the pod); it reports the interruption
+  and does not replace the Job.
+- **Exec step runtime.** Before the command starts, a pause pod a watch sees
+  deleted is an interruption whose command had not started; one that died is
+  replaced once, as below. While the command runs, a watch on the pause pod
+  runs beside the exec: a pod that is deleted, being deleted, disrupted or
+  terminal ends the exec, and the step reports the interruption instead of
+  waiting for the stream to die. An exec that ended like a killed command (an
+  exit of 143 or 137, or no exit status) gives the pod three seconds to say
+  what happened before the exit is believed, because the stream carries the
+  signal's exit out before the kubelet's status reaches the API server.
+- **Exact execution.** A pod lost under an exact execution's command is not
+  reported as an interruption. The ledger is asked, and the outcome stays
+  unresolved; nothing runs the command again.
+
+An interruption ends the build errored, like any other step error. The
+build's `error` event states it in one sentence and carries an `interruption`
+object (`reason`, `pod`, `node`, `command_started`). Nothing retries the step
+or reruns the build.
+
+Not detected: a node that stops answering while its pod still reads Running.
+Nothing watches nodes. On the job step runtime the step waits until
+Kubernetes deletes or fails the pod; on the exec step runtime the stream
+breaks first and the step ends with the transport's error, unclassified.
+
 ## Artifact lifecycle
 
 ```

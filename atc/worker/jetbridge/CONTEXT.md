@@ -229,6 +229,21 @@ never-started execution record that nothing starts, because every start is
 checked against the admission's node.
 _Avoid_: rescheduling, pod migration (a pod is never moved; it is replaced)
 
+**Interruption**:
+The loss of a step's pod independently of the command it was running. Four
+reasons: `pod_deleted`, `evicted`, `preempted` (the scheduler preempted the
+pod, or the pod carries a preemption notice) and `node_lost` (the node shut
+down or went, taking the pod). The runtime reports it as the step's typed
+error, with the reason, the pod, the node and whether the command had
+started. It is never the command's own exit: a 143 or 137 left by the signal
+that killed the command, beside a sign the pod was being taken, is the
+interruption's. An interruption ends its build errored and the build's error
+event records it; nothing runs the step again. An exact execution lost this
+way has an unresolved outcome instead. Not an abort, whose log line reads
+"interrupted", and not a Run interrupting an exact execution's command.
+_Avoid_: retryable error (an interruption says what happened, never that the
+step is safe to run again)
+
 **Supervisor**:
 The in-pod shell wrapper a command runs under so a web restart resumes the
 run and replays its log instead of starting over. The command runs in a
