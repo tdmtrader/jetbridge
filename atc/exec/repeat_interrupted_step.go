@@ -554,3 +554,50 @@ func onlyInterruptions(err error) bool {
 func InterruptedRunMayBeAlive(err error) bool {
 	return errors.Is(err, runtime.ErrEarlierRunMayBeAlive)
 }
+
+// EndedOnLostExecutions reports whether err, the error a build's plan ended
+// with, has as its only causes interruptions and exact executions whose
+// outcome is unresolved (runtime.ErrExactOutcomeUnresolved). That is a build
+// whose executions the web asks about when it cannot finish over one with no
+// closure: if they are lost, nothing but their loss ended the build, and it
+// is finished by that interruption (ADR-0017). A build that also errored for
+// a reason of its own is errored like any other, whatever was lost beside it.
+func EndedOnLostExecutions(err error) bool {
+	return err != nil && onlyLostExecutions(err)
+}
+
+func onlyLostExecutions(err error) bool {
+	switch err.(type) {
+	case *InterruptedStepError, runtime.InterruptionError:
+		return true
+	}
+	if err == runtime.ErrExactOutcomeUnresolved {
+		return true
+	}
+	all := func(causes []error) bool {
+		if len(causes) == 0 {
+			return false
+		}
+		for _, cause := range causes {
+			if cause == nil || !onlyLostExecutions(cause) {
+				return false
+			}
+		}
+		return true
+	}
+	switch wrapper := err.(type) {
+	case interface{ WrappedErrors() []error }:
+		return all(wrapper.WrappedErrors())
+	case interface{ Unwrap() []error }:
+		if all(wrapper.Unwrap()) {
+			return true
+		}
+		// One error built of several %w verbs is one step's error, not a
+		// list of steps: an unresolved outcome with its detail beside it.
+		return fmt.Sprintf("%T", err) == "*fmt.wrapErrors" && errors.Is(err, runtime.ErrExactOutcomeUnresolved)
+	case interface{ Unwrap() error }:
+		cause := wrapper.Unwrap()
+		return cause != nil && onlyLostExecutions(cause)
+	}
+	return false
+}

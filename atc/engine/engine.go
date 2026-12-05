@@ -58,6 +58,22 @@ type Engine struct {
 
 	globalSecrets creds.Secrets
 	varSourcePool creds.VarSourcePool
+
+	lostExecutions LostExecutionCloser
+}
+
+// LostExecutionCloser decides whether the exact executions a Run build ended
+// over with no closure are lost, and closes those that are (ADR-0017).
+type LostExecutionCloser interface {
+	CloseLost(ctx context.Context, buildID int) (db.ClosedLostRunExecutions, error)
+}
+
+// WithLostExecutions is the engine with closer asked when a Run build cannot
+// finish over an execution with no closure. Without one such a build is left
+// to the tracker, as before.
+func (engine Engine) WithLostExecutions(closer LostExecutionCloser) Engine {
+	engine.lostExecutions = closer
+	return engine
 }
 
 func (engine Engine) Drain(ctx context.Context) {
@@ -74,7 +90,7 @@ func (engine Engine) Drain(ctx context.Context) {
 }
 
 func (engine Engine) NewBuild(build db.Build) builds.Runnable {
-	return NewBuild(
+	runnable := NewBuild(
 		build,
 		engine.stepperFactory,
 		engine.globalSecrets,
@@ -84,6 +100,10 @@ func (engine Engine) NewBuild(build db.Build) builds.Runnable {
 		engine.waitGroup,
 		engine.stepPods,
 	)
+	if b, ok := runnable.(*engineBuild); ok {
+		b.lostExecutions = engine.lostExecutions
+	}
+	return runnable
 }
 
 func NewBuild(
@@ -128,6 +148,13 @@ type engineBuild struct {
 	// lostRuns is what the build's steps said of the runs interruptions took
 	// from them, once the build runs.
 	lostRuns *exec.LostRuns
+
+	// lostExecutions is asked when the build cannot finish over an execution
+	// with no closure; nil leaves such a build to the tracker.
+	lostExecutions LostExecutionCloser
+	// endedOnLostExecutions is true when the plan's error has nothing but
+	// interruptions and unresolved exact outcomes as its causes.
+	endedOnLostExecutions bool
 }
 
 func (b *engineBuild) Run(ctx context.Context) {
@@ -471,6 +498,7 @@ func (b *engineBuild) finish(logger lager.Logger, err error, succeeded bool, fro
 			}
 		}
 
+		b.endedOnLostExecutions = exec.EndedOnLostExecutions(err)
 		b.saveInterruptedStatus(logger, ended)
 		logger.Info("errored", lager.Data{"error": err.Error()})
 
@@ -546,6 +574,7 @@ func (b *engineBuild) saveStatusEndedBy(logger lager.Logger, status atc.BuildSta
 // else did. The build is finished by it only while its status is still
 // errored: one aborted while it waited is finished aborted.
 func (b *engineBuild) finishOverRunOutput(logger lager.Logger, status atc.BuildStatus, ended *db.InterruptedBuild) (atc.BuildStatus, error) {
+	askedLost := false
 	for {
 		err := b.finishBuild(logger, status, ended)
 		if errors.Is(err, atc.ErrRunOutputLost) {
@@ -557,6 +586,16 @@ func (b *engineBuild) finishOverRunOutput(logger lager.Logger, status atc.BuildS
 			return status, err
 		}
 		if errors.Is(err, atc.ErrRunExecutionOpen) {
+			// The executions the build ended over are asked about once. Those
+			// that are lost are closed as lost, and a build that nothing
+			// else ended is then finished by that interruption.
+			if !askedLost && status == atc.StatusErrored && b.lostExecutions != nil {
+				askedLost = true
+				if lost, closed := b.closeLostExecutions(logger, ended); closed {
+					ended = lost
+					continue
+				}
+			}
 			logger.Info("run-execution-open", lager.Data{"status": status})
 			return status, err
 		}
@@ -572,6 +611,77 @@ func (b *engineBuild) finishOverRunOutput(logger lager.Logger, status atc.BuildS
 			status = atc.StatusAborted
 		}
 	}
+}
+
+// closeLostExecutions asks whether the executions the errored build ended
+// over are lost (LostExecutionCloser). closed is true when none is left
+// open, and the finish is then tried again. ended is the interruption that
+// alone ended the build so far, nil when the plan's error named none; what
+// comes back is the interruption the build is finished by: the one it had,
+// or, for a build whose plan ended on nothing but unresolved exact outcomes,
+// the loss of the first execution closed as lost. A build that errored for a
+// reason of its own beside the loss keeps a nil one, and is errored like any
+// other.
+//
+// An execution closed with its pod not shown dead makes the build one whose
+// lost run may be alive, which nothing is run beside: not a rerun, and not a
+// Run in its Run's place.
+//
+// It can hold the finish for the grace the closer gives a pod that is being
+// taken and a ledger that does not answer. A web that drains stops waiting,
+// and the next web asks again from the top.
+func (b *engineBuild) closeLostExecutions(logger lager.Logger, ended *db.InterruptedBuild) (*db.InterruptedBuild, bool) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		select {
+		case <-b.release:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+
+	closed, err := b.lostExecutions.CloseLost(ctx, b.build.ID())
+	if err != nil {
+		logger.Error("failed-to-close-lost-executions", err)
+		return ended, false
+	}
+	logger.Info("asked-about-open-executions", lager.Data{"lost": len(closed.Lost), "open": closed.Open})
+	if closed.Open > 0 {
+		return ended, false
+	}
+	if len(closed.Lost) == 0 || !b.endedOnLostExecutions {
+		return ended, true
+	}
+
+	if ended == nil {
+		ended = &db.InterruptedBuild{Interruption: closed.Lost[0].Interruption}
+	}
+	for _, lost := range closed.Lost {
+		said := "an exact execution of this build was " + lostExecutionSentence(lost)
+		b.saveErrorEvent(logger, said, &event.Interruption{
+			Reason: lost.Interruption.Reason, Pod: lost.Interruption.Pod, Node: lost.Interruption.Node,
+			CommandStarted: lost.Interruption.CommandStarted,
+		})
+		if !lost.PodKnownDead {
+			ended.CommandMayBeAlive = true
+		}
+	}
+	return ended, true
+}
+
+// lostExecutionSentence says, for the build's log, what an execution was
+// lost with and what that means for it.
+func lostExecutionSentence(lost db.LostRunExecution) string {
+	with := "its pod"
+	if lost.Interruption.Node != "" {
+		with = "node " + lost.Interruption.Node
+	}
+	said := fmt.Sprintf("lost with %s (%s): %s; it is recorded lost and is never run again", with, lost.Interruption.Reason, lost.Ledger)
+	if !lost.PodKnownDead {
+		said += ", and because its pod was not shown to have ended nothing is run in its place"
+	}
+	return said
 }
 
 // finishBuild writes the build's terminal status. A build ended by an
