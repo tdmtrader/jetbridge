@@ -123,7 +123,7 @@ func (c *Container) retireUnadmittedStepJob(ctx context.Context, allowance privi
 }
 
 // readmissionAllowance resolves the allowance for a step that comes back to
-// what exists without composing a pod (an exact task's resumed Job). Under
+// what exists without composing a pod (an exact execution's resumed Job). Under
 // any it is the zero allowance, and nothing is looked up.
 func (c *Container) readmissionAllowance() (privilegeAllowance, error) {
 	if !stepPrivilegeEnforced(c.config.StepPrivilege) {

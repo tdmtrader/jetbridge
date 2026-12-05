@@ -38,9 +38,9 @@ type Worker struct {
 	// identities resolves which ServiceAccount a container's pods run as.
 	identities stepPodIdentities
 
-	// exactTasksOnJobRuntime is handed to every container it makes
-	// (step_job.go: exactTaskOnJobRuntime). Only a test sets it.
-	exactTasksOnJobRuntime bool
+	// exactExecutionsOnJobRuntime is handed to every container it makes
+	// (step_job.go: jobRuntime). Only a test sets it.
+	exactExecutionsOnJobRuntime bool
 }
 
 // WorkerDeps is everything a Worker reaches beyond its row, its clientset and
@@ -217,7 +217,7 @@ func (w *Worker) FindOrCreateContainer(
 		container.taskCacheIDs = taskCacheIDs
 		container.outputControls = w.outputControls
 		container.envelopes = w.stepEnvelopes
-		container.exactTasksOnJobRuntime = w.exactTasksOnJobRuntime
+		container.exactExecutionsOnJobRuntime = w.exactExecutionsOnJobRuntime
 		w.bindStartCheck(container, owner)
 		// A step run again after an interruption: what its lost run left is
 		// removed before anything is attached to (interruption_repeat.go).
@@ -242,7 +242,7 @@ func (w *Worker) FindOrCreateContainer(
 	container.taskCacheIDs = taskCacheIDs
 	container.outputControls = w.outputControls
 	container.envelopes = w.stepEnvelopes
-	container.exactTasksOnJobRuntime = w.exactTasksOnJobRuntime
+	container.exactExecutionsOnJobRuntime = w.exactExecutionsOnJobRuntime
 	w.bindStartCheck(container, owner)
 	if err := container.prepareRepeat(ctx); err != nil {
 		return nil, nil, err

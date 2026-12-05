@@ -28,7 +28,6 @@ import (
 	"time"
 
 	"code.cloudfoundry.org/lager/v3/lagerctx"
-	"github.com/concourse/concourse/atc/db"
 	"github.com/concourse/concourse/atc/metric"
 	"github.com/concourse/concourse/atc/runtime"
 	batchv1 "k8s.io/api/batch/v1"
@@ -94,23 +93,40 @@ const (
 // exactExecution reports whether this container's step is a Run-owned exact
 // execution: admitted under an execution control envelope on a worker whose
 // output plane is reachable. Such a step still runs on the exec runtime,
-// unless a test routed an exact task to the job runtime.
+// unless a test routed exact executions to the job runtime (jobRuntime).
 func (c *Container) exactExecution() bool {
 	return c.containerSpec.ExecutionControl != nil && c.outputControls != nil
 }
 
 // jobRuntime reports whether this container runs its step as a Job.
+//
+// An exact execution does only where exactExecutionsOnJobRuntime is set, and
+// then whatever its kind: a task, check, get or put. That gate is read here
+// and nowhere else -- everything past it asks exactExecution -- and only a
+// test binary can set it: nothing in this package does, and the setters live
+// in _test files (exact_job_routing_test.go, live_exact_controls_test.go).
 func (c *Container) jobRuntime() bool {
-	return c.config.StepRuntime == StepRuntimeJob && !c.lookedUp && (!c.exactExecution() || c.exactTaskOnJobRuntime())
+	return c.config.StepRuntime == StepRuntimeJob && !c.lookedUp && (!c.exactExecution() || c.exactExecutionsOnJobRuntime)
 }
 
-// exactTaskOnJobRuntime reports whether this container is an exact task a
-// test routed to the job runtime. Only a test binary can route one: nothing
-// in this package sets exactTasksOnJobRuntime, and the setters live in _test
-// files (exact_job_routing_test.go, live_exact_controls_test.go). Only a task:
-// an exact check, get or put stays on the pause pod either way.
-func (c *Container) exactTaskOnJobRuntime() bool {
-	return c.exactTasksOnJobRuntime && c.exactExecution() && c.metadata.Type == db.ContainerTypeTask
+// answerComesWithOutcome reports whether this container's step is an exact
+// resource command on the job runtime. Its exit status alone is never its
+// result: the answer is read with the outcome the ledger holds, which only
+// Run's resume of its step Job does (exact_job_wait.go: reportLedgerOutcome).
+// So Attach never answers for one from a recorded exit status.
+func (c *Container) answerComesWithOutcome() bool {
+	return c.jobRuntime() && c.exactExecution() && c.resourceStep()
+}
+
+// stepJobPodAnswers reports whether a step Job's pod runs a resource command:
+// buildStepJob gives the answer directory to exactly those.
+func stepJobPodAnswers(pod *corev1.Pod) bool {
+	for _, volume := range pod.Spec.Volumes {
+		if volume.Name == answerVolumeName {
+			return true
+		}
+	}
+	return false
 }
 
 // stepAnswerKey is the artifact key the daemon serves a step's answer
@@ -662,10 +678,10 @@ func (c *Container) runAsJob(ctx context.Context, spec runtime.ProcessSpec, pio 
 		}
 		stdin = read
 	}
-	// An exact task has a life of its own here: its envelope fetch is its
-	// start gate, and a Job of its name already there is resumed, never
+	// An exact execution has a life of its own here: its envelope fetch is
+	// its start gate, and a Job of its name already there is resumed, never
 	// replaced (exact_job_wait.go).
-	if c.exactTaskOnJobRuntime() {
+	if c.exactExecution() {
 		return c.runExactAsJob(ctx, processID, spec, pio, stdin)
 	}
 	hasEnvelope := pio.Stdin != nil
@@ -727,7 +743,7 @@ func (c *Container) runAsJob(ctx context.Context, spec runtime.ProcessSpec, pio 
 func (c *Container) attachJob(ctx context.Context, processID string) (runtime.Process, error) {
 	pod, err := c.findJobPod(ctx)
 	if err != nil {
-		if errors.Is(err, errJobPodNotFound) && !c.exactTaskOnJobRuntime() {
+		if errors.Is(err, errJobPodNotFound) && !c.exactExecution() {
 			if lost := c.stepJobLostItsPod(ctx); lost != nil {
 				c.forgetEnvelope()
 				return &interruptedProcess{id: processID, err: lost, container: c}, nil
@@ -743,11 +759,16 @@ func (c *Container) attachJob(ctx context.Context, processID string) (runtime.Pr
 	// A pod lost with its node says so, and the exit the loss left on it is
 	// not the command's. An attach error here would send the step to Run,
 	// which replaces a finished Job and runs the command again.
-	if _, annotated := pod.Annotations[exitStatusAnnotationKey]; !annotated && !c.exactTaskOnJobRuntime() {
+	if _, annotated := pod.Annotations[exitStatusAnnotationKey]; !annotated && !c.exactExecution() {
 		if lost := interruptionErrorForPod(pod, false, commandMayHaveStarted(pod), nil); lost != nil {
 			c.forgetEnvelope()
 			return &interruptedProcess{id: processID, err: lost, container: c}, nil
 		}
+	}
+	// An exact resource command's exit status is not all of its result: Run
+	// resumes the Job, and reports the ledger's outcome with the answer.
+	if c.answerComesWithOutcome() {
+		return nil, fmt.Errorf("attach: exact step job %q runs a resource command, whose answer is read with its outcome", c.podName)
 	}
 	if statusStr, ok := pod.Annotations[exitStatusAnnotationKey]; ok {
 		if status, err := strconv.Atoi(statusStr); err == nil {
@@ -755,10 +776,11 @@ func (c *Container) attachJob(ctx context.Context, processID string) (runtime.Pr
 			return &exitedProcess{id: processID, result: runtime.ProcessResult{ExitStatus: status}}, nil
 		}
 	}
-	// An exact task's exit is its result only once the ledger holds it, and
-	// the annotation above is written only then. Anything else falls through
-	// to Run, which resumes the Job and asks the ledger (exact_job_wait.go).
-	if c.exactTaskOnJobRuntime() {
+	// An exact execution's exit is its result only once the ledger holds it,
+	// and the annotation above is written only then. Anything else falls
+	// through to Run, which resumes the Job and asks the ledger
+	// (exact_job_wait.go).
+	if c.exactExecution() {
 		return nil, fmt.Errorf("attach: exact step job %q has no acknowledged outcome to report", c.podName)
 	}
 	if exit, done := podExitCode(pod); done {

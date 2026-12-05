@@ -12,10 +12,10 @@ import (
 	"k8s.io/client-go/kubernetes"
 )
 
-// RouteExactTasksToJobRuntimeForTesting routes every exact task of the
-// containers this worker makes to the job step runtime. It is in a _test
-// file, so no production binary has it.
-func (w *Worker) RouteExactTasksToJobRuntimeForTesting() { w.exactTasksOnJobRuntime = true }
+// RouteExactExecutionsToJobRuntimeForTesting routes every exact execution of
+// the containers this worker makes -- task, check, get or put -- to the job
+// step runtime. It is in a _test file, so no production binary has it.
+func (w *Worker) RouteExactExecutionsToJobRuntimeForTesting() { w.exactExecutionsOnJobRuntime = true }
 
 // LiveNodeOutputControls is a real artifact daemon output plane per node of
 // the cluster, run by the live test's own process, each with its node's UID.

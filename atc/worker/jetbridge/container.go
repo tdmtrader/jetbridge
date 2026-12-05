@@ -107,9 +107,10 @@ type Container struct {
 	// envelopes is where the job step runtime registers a step's envelope
 	// for its pod to fetch. Nil on the exec runtime.
 	envelopes *StepEnvelopes
-	// exactTasksOnJobRuntime routes an exact task to the job step runtime
-	// (step_job.go: exactTaskOnJobRuntime). Only a test sets it.
-	exactTasksOnJobRuntime bool
+	// exactExecutionsOnJobRuntime routes a Run-owned exact execution -- a
+	// task, check, get or put -- to the job step runtime (step_job.go:
+	// jobRuntime). Only a test sets it.
+	exactExecutionsOnJobRuntime bool
 
 	// excludedNodes are the nodes a repeat's pod is kept off: the nodes that
 	// took the step's earlier runs (prepareRepeat). Empty for a first run.
@@ -499,7 +500,7 @@ func (c *Container) attach(ctx context.Context, processID string, io runtime.Pro
 	c.mu.RLock()
 	statusStr, hasExit := c.properties[exitStatusPropertyName]
 	c.mu.RUnlock()
-	if hasExit {
+	if hasExit && !c.answerComesWithOutcome() {
 		status, err := strconv.Atoi(statusStr)
 		if err == nil {
 			return &exitedProcess{id: processID, result: runtime.ProcessResult{ExitStatus: status}}, nil
