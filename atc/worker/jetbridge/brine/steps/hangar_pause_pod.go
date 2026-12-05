@@ -321,6 +321,22 @@ func terminalPausePod(res brine.Resources, rec *brine.Recorder, daemon HangarDae
 	// pod or refuses to.
 	_, runErr := container.Run(ready.Ctx,
 		runtime.ProcessSpec{Path: "/bin/sh"}, runtime.ProcessIO{})
+	// A step that finds the terminal pod of a run before it makes nothing in
+	// or beside that pod: it ends by the pod's interruption (ADR-0015), and
+	// the replacement is the repeat that follows. The step is run again the
+	// way production runs it again, under a Repeat, and the decision this
+	// family pins -- replaced, or refused for the hold -- is the repeat's.
+	// The repeat names no lost node: the node here has no kubelet to make it
+	// Ready, and where the repeat's pod may land is not what is asked.
+	if _, interrupted := runtime.InterruptionOf(runErr); interrupted {
+		spec.Repeat = &runtime.Repeat{Number: 1, ID: "the-repeat-after-" + string(terminal.UID)}
+		repeated, _, err := ready.Worker.FindOrCreateContainer(ready.Ctx, owner, metadata, spec, nil)
+		if err != nil {
+			return PausePodReplacement{}, fmt.Errorf("finding the container for the repeat: %w", err)
+		}
+		_, runErr = repeated.Run(ready.Ctx,
+			runtime.ProcessSpec{Path: "/bin/sh"}, runtime.ProcessIO{})
+	}
 	replacement.Err = runErr
 
 	after, getErr := pods.Get(ready.Ctx, terminal.Name, metav1.GetOptions{})
