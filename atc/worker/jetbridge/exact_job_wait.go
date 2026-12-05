@@ -312,11 +312,17 @@ func (p *jobProcess) followExactJob(ctx context.Context) (runtime.ProcessResult,
 		"execution": string(e.control.control.Identity.ExecutionID),
 	})
 
+	if e.reattached {
+		if result, reported, err := p.reportOutcomeWithoutPod(ctx); reported {
+			return result, exactNextDone, err
+		}
+	}
 	pod, err := p.container.awaitJobPod(ctx)
 	if err != nil {
 		if e.reattached {
-			// A Job a web before this one made, with no pod. Nothing can be
-			// admitted, so nothing can say whether it ever ran: it is kept.
+			// A Job a web before this one made, with no pod, whose outcome
+			// the ledger does not hold (reportOutcomeWithoutPod). Nothing can
+			// be admitted, so nothing can say whether it ever ran: it is kept.
 			e.closeGate()
 			return runtime.ProcessResult{}, exactNextDone, fmt.Errorf("%w: the resumed step job has no pod: %v", ErrExactOutcomeUnresolved, err)
 		}
@@ -607,6 +613,58 @@ func (p *jobProcess) reportLedgerOutcome(ctx context.Context, classified executi
 	}
 	p.container.SetProperty(exitStatusPropertyName, strconv.Itoa(exit))
 	return runtime.ProcessResult{ExitStatus: exit}, nil
+}
+
+// reportOutcomeWithoutPod reports the outcome of a resumed Job whose pod is
+// gone, when the ledger holds it. On the job runtime every finished step's
+// pod is terminal, so the pod garbage collector or the loss of its node takes
+// it, and a web that resumes the Job after must not make an error of a step
+// whose outcome is durably recorded (ADR-0014): the ledger's word needs no
+// pod. The answer of a resource command comes with it, from the node's answer
+// directory, as on every other path.
+//
+// It reports only what is proven. The node asked is the one the Run pinned
+// the execution to, and it must still be that node; the outcome must be this
+// execution's, recorded on that node for this Job's process. With no pinned
+// node, a node that is gone or replaced, a ledger that does not answer, or
+// any classification but a closed outcome, it reports nothing and the Job is
+// handled as before: followed if its pod appears, unresolved and kept if not.
+func (p *jobProcess) reportOutcomeWithoutPod(ctx context.Context) (runtime.ProcessResult, bool, error) {
+	e := p.exact
+	if _, err := p.container.findJobPod(ctx); !errors.Is(err, errJobPodNotFound) {
+		return runtime.ProcessResult{}, false, nil
+	}
+	logger := lagerctx.FromContext(ctx).Session("exact-step-job-without-pod", lager.Data{"job": p.jobName, "job-uid": string(e.jobUID)})
+	control := e.control.control
+	pinned := control.Node
+	if pinned == nil || p.container.outputControls == nil {
+		return runtime.ProcessResult{}, false, nil
+	}
+	node, err := p.clientset.CoreV1().Nodes().Get(ctx, pinned.Name, metav1.GetOptions{})
+	if err != nil || string(node.UID) != string(pinned.UID) {
+		logger.Info("node-is-not-the-one-admitted-on", lager.Data{"node": pinned.Name})
+		return runtime.ProcessResult{}, false, nil
+	}
+	client, err := p.container.outputControls.ForNode(ctx, pinned.Name)
+	if err != nil {
+		logger.Info("node-not-reached", lager.Data{"error": err.Error()})
+		return runtime.ProcessResult{}, false, nil
+	}
+	classified, err := client.Classify(ctx, control.Identity)
+	if err != nil || classified.Validate() != nil || classified.Identity != control.Identity || !closedOutcome(classified) {
+		logger.Info("no-closed-outcome", lager.Data{"classification": string(classified.Classification)})
+		return runtime.ProcessResult{}, false, nil
+	}
+	outcome := classified.Acknowledgement
+	if outcome.NodeUID != pinned.UID || outcome.ProcessIdentity != jobProcessIdentity(e.jobUID) {
+		logger.Info("outcome-is-not-this-jobs", lager.Data{"process": string(outcome.ProcessIdentity)})
+		return runtime.ProcessResult{}, false, nil
+	}
+	// The outcome is the step's from here: no launcher is served again.
+	e.closeGate()
+	e.control.exact = &exactExecution{control: control, client: client, podUID: outcome.PodUID, nodeName: pinned.Name}
+	result, err := p.reportLedgerOutcome(ctx, classified)
+	return result, true, err
 }
 
 // reconcileReattached asks the ledger what became of a Job a web before this

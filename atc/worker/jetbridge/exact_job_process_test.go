@@ -189,6 +189,9 @@ var _ = Describe("An exact execution on the job step runtime", func() {
 		newWeb func() *Container
 		// webParams are the task params newWeb's container carries.
 		webParams []runtime.Param
+		// pinnedNode is the node newWeb's execution control pins, as a Run's
+		// admission does. Nil is an execution the scheduler placed.
+		pinnedNode *runtime.ExecutionNode
 		// podWatches is how many watches are open on each pod, by name.
 		podWatches map[string]int
 		watchesMu  sync.Mutex
@@ -372,6 +375,7 @@ var _ = Describe("An exact execution on the job step runtime", func() {
 			answers.hold(resourceAnswer)
 		}
 		webParams = nil
+		pinnedNode = nil
 		witnesses = nil
 		failStartWitnesses = 0
 
@@ -421,6 +425,7 @@ var _ = Describe("An exact execution on the job step runtime", func() {
 					Identity:   identity,
 					Endpoint:   harness.Endpoint,
 					Capability: "base-capability",
+					Node:       pinnedNode,
 				},
 			}, nil, clientset, config, "worker", nil, nil, nil, stepPodIdentities{}, false, false)
 			web.envelopes = NewStepEnvelopes()
@@ -1418,6 +1423,85 @@ var _ = Describe("An exact execution on the job step runtime", func() {
 			Entry("no exact execution's", func(labels map[string]string) { delete(labels, exactExecutionLabelKey) }),
 		)
 
+		// On the job runtime a finished step's pod is terminal: the pod
+		// garbage collector, or the loss of its node, takes it. The ledger
+		// still holds the outcome, and a web that resumes the Job reports it
+		// (ADR-0014). Nothing is reported that the ledger does not hold.
+		Describe("when the resumed Job's pod is gone", func() {
+			pin := func() {
+				pinnedNode = &runtime.ExecutionNode{Name: "node-1", UID: executioncontrol.NodeUID(harnessNodeUID)}
+				container = newWeb()
+			}
+			losePod := func() {
+				GinkgoHelper()
+				Expect(clientset.CoreV1().Pods("test-ns").Delete(ctx, mainPod, metav1.DeleteOptions{})).To(Succeed())
+			}
+			// resumeBriefly is a new web's Wait, given up on after a moment:
+			// a Job with no pod is waited on for as long as a new one's.
+			resumeBriefly := func() waited {
+				GinkgoHelper()
+				container = newWeb()
+				process := run()
+				Expect(process.exact.reattached).To(BeTrue())
+				waitCtx, cancel := context.WithTimeout(ctx, time.Second)
+				defer cancel()
+				result, err := process.Wait(waitCtx)
+				return waited{result, err}
+			}
+
+			It("reports the outcome the ledger holds, without the pod", func() {
+				pin()
+				done := start()
+				Expect(fetch("tok-main")).To(Equal(http.StatusOK))
+				terminate(7, launcherRecord(7))
+				var finished waited
+				Eventually(done, 15*time.Second).Should(Receive(&finished))
+				Expect(finished.err).ToNot(HaveOccurred())
+				before := jobUID()
+				losePod()
+
+				var again waited
+				Eventually(restartWeb(), 15*time.Second).Should(Receive(&again))
+				Expect(again.err).ToNot(HaveOccurred(), "a step whose outcome is recorded errored for want of its pod")
+				Expect(again.result.ExitStatus).To(Equal(7))
+				Expect(jobUID()).To(Equal(before), "the Job was replaced")
+				Expect(recorded()[len(recorded())-1].Kind).To(Equal(executioncontrol.AcknowledgementFinish), "the Run did not retain the node's outcome")
+				Expect(events.count("envelope-served")).To(Equal(1), "the command was served again")
+				Expect(events.count("node-outcome")).To(Equal(1))
+				Expect(fetch("tok-main")).ToNot(Equal(http.StatusOK))
+			})
+
+			DescribeTable("leaves the Job unresolved, and kept, when the ledger's outcome cannot be had",
+				func(prepare func(), finishCommand bool) {
+					pin()
+					done := start()
+					Expect(fetch("tok-main")).To(Equal(http.StatusOK))
+					if finishCommand {
+						terminate(7, launcherRecord(7))
+						var finished waited
+						Eventually(done, 15*time.Second).Should(Receive(&finished))
+						Expect(finished.err).ToNot(HaveOccurred())
+					}
+					before := jobUID()
+					finishes := events.count("run-witness-finish")
+					losePod()
+					prepare()
+
+					again := resumeBriefly()
+					Expect(again.err).To(MatchError(ErrExactOutcomeUnresolved))
+					Expect(again.result).To(Equal(runtime.ProcessResult{}))
+					Expect(jobUID()).To(Equal(before), "the Job was replaced or deleted")
+					Expect(events.count("run-witness-finish")).To(Equal(finishes), "an outcome was reported")
+					Expect(events.count("envelope-served")).To(Equal(1))
+				},
+				Entry("the command had not ended: the ledger holds a start and no outcome", func() {}, false),
+				Entry("the execution names no node to ask", func() { pinnedNode = nil }, true),
+				Entry("the node has been replaced", func() {
+					pinnedNode = &runtime.ExecutionNode{Name: "node-1", UID: "another-node-uid"}
+				}, true),
+			)
+		})
+
 		// Two webs run the same step: the other's Job appears after this one
 		// looked and before it creates its own. The job runtime's own creation
 		// would replace a Job that looks finished -- this one is suspended,
@@ -1988,6 +2072,24 @@ var _ = Describe("An exact execution on the job step runtime", func() {
 				_, exited := exitStatus()
 				Expect(exited).To(BeFalse())
 				Expect(jobExists()).To(BeTrue())
+				Expect(events.count("envelope-served")).To(Equal(1))
+			})
+
+			It("reports a get's outcome and answer from the ledger and the answer directory when its pod is gone", func() {
+				pinnedNode = &runtime.ExecutionNode{Name: "node-1", UID: executioncontrol.NodeUID(harnessNodeUID)}
+				container = newWeb()
+				done := start()
+				Expect(fetch("tok-main")).To(Equal(http.StatusOK))
+				terminate(0, launcherRecord(0))
+				Expect(finish(done).err).ToNot(HaveOccurred())
+				before := jobUID()
+				Expect(clientset.CoreV1().Pods("test-ns").Delete(ctx, mainPod, metav1.DeleteOptions{})).To(Succeed())
+
+				again := finish(restartWeb())
+				Expect(again.err).ToNot(HaveOccurred())
+				Expect(again.result.ExitStatus).To(BeZero())
+				Expect(stdout.String()).To(Equal(resourceAnswer), "a get whose pod is gone lost its version")
+				Expect(jobUID()).To(Equal(before))
 				Expect(events.count("envelope-served")).To(Equal(1))
 			})
 
