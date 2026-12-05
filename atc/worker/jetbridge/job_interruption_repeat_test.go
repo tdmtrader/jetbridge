@@ -883,7 +883,9 @@ func TestARepeatsSetupSaysItDisposedOfTheEarlierRuns(t *testing.T) {
 		container := jobRuntimeContainer(t, clientset, db.ContainerTypeTask, runtime.ContainerSpec{Dir: "/d", Repeat: repeatOf(1, "node-1")})
 		stuck := terminatedJobPod("lost-pod", 0)
 		stuck.Namespace = "test-ns"
-		stuck.Labels = map[string]string{jobNameLabelKey: container.podName}
+		// As every step pod does, it carries the step's handle, by which a
+		// repeat's setup finds what the earlier runs left.
+		stuck.Labels = map[string]string{jobNameLabelKey: container.podName, handleLabelKey: container.handle}
 		stuck.Status = corev1.PodStatus{Phase: corev1.PodRunning}
 		deleting := metav1.Now()
 		stuck.DeletionTimestamp = &deleting
