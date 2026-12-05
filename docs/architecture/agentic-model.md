@@ -72,6 +72,12 @@ Build ─ step ──▶ Composition call ──1:n──▶ Composition iterati
   (`Request.ExistingOnly`): the next iteration if it is recorded, `Absent`
   if not, and nothing is admitted. The budget limits admission, never
   re-attachment.
+  One child of a step runs at a time across its attempts too: a call names
+  the calls of the earlier attempts (`Request.After`), and no run is
+  admitted for it while the last run of one of them has not ended, or
+  beside one that ended saying a lost run of it may be alive. The service
+  answers with that run (`Result.Earlier`) and admits nothing; a call that
+  already has its run re-attaches regardless.
 
 ## Invariants the store enforces
 
