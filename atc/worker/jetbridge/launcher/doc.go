@@ -5,10 +5,19 @@
 // it; the container's command is in the pod spec, and what the step needs
 // beyond that (today, its stdin) arrives through the step envelope, a small
 // document the launcher pulls from web before it starts the step's process.
-// An init container copies this binary into an emptyDir shared with the main
+// An init container puts this binary into an emptyDir shared with the main
 // container, whose command is then
 //
 //	/jb/jb-launcher [flags] -- <command> [args...]
+//
+// That init container runs the launcher too, from the jetbridge image, as
+//
+//	jb-launcher install --to=<path> [--trust-anchor-file=<path>] [--open-dir=<dir>]
+//
+// which copies the binary to where main runs it, writes the step channel
+// trust anchor it was given in JB_STEP_CA to a file main can read and not
+// change, and opens the answer directory to whatever user the step runs as.
+// It needs no shell and no tool of the image's (install.go).
 //
 // The launcher does four things and nothing else:
 //
