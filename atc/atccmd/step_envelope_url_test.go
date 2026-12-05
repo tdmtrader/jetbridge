@@ -40,12 +40,10 @@ func TestAStepEnvelopeURLTheRunCredentialURLCannotBeDerivedFromFailsStartupUnder
 		})
 	}
 
-	// The URL the chart renders, a plain-HTTP one, and one behind a path
-	// prefix, pass this check: whatever else the bare command lacks, it is
-	// not the URL.
+	// The URL the chart renders, and one behind a path prefix, pass this
+	// check: whatever else the bare command lacks, it is not the URL.
 	for _, envelopeURL := range []string{
 		"https://jb-concourse-jetbridge-web-step.cicd.svc:8444/runtime/v1/step-envelope",
-		"http://jb-concourse-jetbridge-web.cicd.svc:8080/runtime/v1/step-envelope",
 		"https://ci.example/concourse/runtime/v1/step-envelope",
 	} {
 		if err := command(jetbridge.StepRuntimeJob, envelopeURL).validateK8sRuntime(); err != nil && strings.Contains(err.Error(), "step-envelope-url") {

@@ -12,7 +12,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
@@ -34,11 +33,15 @@ const (
 	httpEnvelopeURL  = "http://ci-web.cicd.svc:8080/runtime/v1/step-envelope"
 )
 
-// sessionSigningKey is a session signing key as --session-signing-key reads
-// one: the key the step channel authority's own tests pin their anchors to.
+// sessionSigningKeyFile is a session signing key as --session-signing-key is
+// given one: the key the step channel authority's own tests pin their anchors
+// to.
+const sessionSigningKeyFile = "../worker/jetbridge/stepchannel/testdata/session_signing_key.pem"
+
+// sessionSigningKey is that key as the web holds it.
 func sessionSigningKey(t *testing.T) *flag.PrivateKey {
 	t.Helper()
-	encoded, err := os.ReadFile("../worker/jetbridge/stepchannel/testdata/session_signing_key.pem")
+	encoded, err := os.ReadFile(sessionSigningKeyFile)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -49,8 +52,8 @@ func sessionSigningKey(t *testing.T) *flag.PrivateKey {
 	return &flag.PrivateKey{PrivateKey: key}
 }
 
-// stepChannelCommand is a web on the job step runtime with the session
-// signing key, on the binary's default ports.
+// stepChannelCommand is a web on the job step runtime, on the binary's
+// default ports.
 func stepChannelCommand(t *testing.T, envelopeURL string) *RunCommand {
 	t.Helper()
 	cmd := jetbridgeCommand(t)
@@ -59,26 +62,27 @@ func stepChannelCommand(t *testing.T, envelopeURL string) *RunCommand {
 	cmd.Kubernetes.StepEnvelopeURL = envelopeURL
 	cmd.Kubernetes.StepChannelBindPort = 8444
 	cmd.BindPort, cmd.DebugBindPort = 8080, 8079
-	cmd.Auth.AuthFlags.SigningKey = sessionSigningKey(t)
 	return cmd
 }
 
 // Under the job step runtime the step channel has a listener of its own, so
-// its port must be one, and one no other listener of the web has. With an
-// https step envelope URL the web stamps a trust anchor into every step Job,
-// which a session signing key generated at startup cannot give: no other
-// replica, and no later start of this one, would hold it. A plain-HTTP URL
-// stamps nothing and is still accepted.
+// its port must be one, and one no other listener of the web has. Step pods
+// reach the web there and nowhere else, so a step envelope URL that is not
+// https is refused, saying what to name instead. And the web stamps a trust
+// anchor into every step Job, which a session signing key generated at
+// startup cannot give: no other replica, and no later start of this one,
+// would hold it.
 func TestTheStepChannelsFlagsAreCheckedAtStartupUnderJob(t *testing.T) {
 	for name, tc := range map[string]struct {
 		configure func(*RunCommand)
 		refusal   string
 	}{
 		"https, a given key": {func(*RunCommand) {}, ""},
-		"http, a given key":  {func(cmd *RunCommand) { cmd.Kubernetes.StepEnvelopeURL = httpEnvelopeURL }, ""},
+		"http, a given key":  {func(cmd *RunCommand) { cmd.Kubernetes.StepEnvelopeURL = httpEnvelopeURL }, "--kubernetes-step-envelope-url is " + httpEnvelopeURL + ": under --kubernetes-step-runtime=job step pods reach the web only over its step channel"},
+		"http, the remedy":   {func(cmd *RunCommand) { cmd.Kubernetes.StepEnvelopeURL = httpEnvelopeURL }, "over https, e.g. https://concourse-web-step.cicd.svc:8444/runtime/v1/step-envelope. The chart renders it"},
 		"http, a generated key": {func(cmd *RunCommand) {
 			cmd.Kubernetes.StepEnvelopeURL, cmd.SessionSigningKeyGenerated = httpEnvelopeURL, true
-		}, ""},
+		}, "step pods reach the web only over its step channel"},
 		"https, a generated key": {func(cmd *RunCommand) { cmd.SessionSigningKeyGenerated = true }, "no --session-signing-key was given"},
 		"no port":                {func(cmd *RunCommand) { cmd.Kubernetes.StepChannelBindPort = 0 }, "--kubernetes-step-channel-bind-port must be a port"},
 		"the web's port":         {func(cmd *RunCommand) { cmd.Kubernetes.StepChannelBindPort = 8080 }, "--kubernetes-step-channel-bind-port and --bind-port are both 8080"},
@@ -90,9 +94,6 @@ func TestTheStepChannelsFlagsAreCheckedAtStartupUnderJob(t *testing.T) {
 		"a Prometheus port with no IP listens nowhere": {func(cmd *RunCommand) { cmd.Metrics.Prometheus.BindPort = "8444" }, ""},
 		"another Prometheus port is no bar": {func(cmd *RunCommand) {
 			cmd.Metrics.Prometheus.BindIP, cmd.Metrics.Prometheus.BindPort = "0.0.0.0", "9391"
-		}, ""},
-		"http, a host no certificate can name": {func(cmd *RunCommand) {
-			cmd.Kubernetes.StepEnvelopeURL = "http://web_main.cicd.svc:8080/runtime/v1/step-envelope"
 		}, ""},
 		"no TLS port, no collision":  {func(cmd *RunCommand) { cmd.TLSBindPort = 0 }, ""},
 		"another TLS port is no bar": {func(cmd *RunCommand) { cmd.TLSBindPort = 443 }, ""},
@@ -120,9 +121,8 @@ func TestTheStepChannelsFlagsAreCheckedAtStartupUnderJob(t *testing.T) {
 
 // What a step Job carries to verify the web against is the anchor of this
 // web's session signing key for the step envelope URL's host, and the same
-// from every web that holds the key. A plain-HTTP URL, and the exec step
-// runtime, stamp nothing.
-func TestTheRuntimeIsHandedTheTrustAnchorOnlyForAnHTTPSStepEnvelopeURL(t *testing.T) {
+// from every web that holds the key. The exec step runtime stamps nothing.
+func TestTheRuntimeIsHandedTheTrustAnchorUnderJob(t *testing.T) {
 	want, err := stepchannel.NewAuthority(sessionSigningKey(t).PrivateKey, stepHost)
 	if err != nil {
 		t.Fatal(err)
@@ -136,11 +136,6 @@ func TestTheRuntimeIsHandedTheTrustAnchorOnlyForAnHTTPSStepEnvelopeURL(t *testin
 		if config.StepChannelCA == "" || config.StepChannelCA != string(want.AnchorPEM()) {
 			t.Fatalf("replica %d: the runtime was handed %q, want the anchor of the session signing key for %s", replica, config.StepChannelCA, stepHost)
 		}
-	}
-
-	plain, err := stepChannelCommand(t, httpEnvelopeURL).assembleJetbridgeConfig()
-	if err != nil || plain.StepChannelCA != "" {
-		t.Errorf("an http step envelope URL: handed %q (%v), want no anchor", plain.StepChannelCA, err)
 	}
 
 	exec := stepChannelCommand(t, httpsEnvelopeURL)
@@ -161,57 +156,6 @@ func TestTheRuntimeIsHandedTheTrustAnchorOnlyForAnHTTPSStepEnvelopeURL(t *testin
 	unnameable := stepChannelCommand(t, "https://*.cicd.svc:8444/runtime/v1/step-envelope")
 	if _, err := unnameable.assembleJetbridgeConfig(); err == nil || !strings.Contains(err.Error(), "--kubernetes-step-envelope-url") {
 		t.Errorf("a host no certificate can name: %v, want a refusal naming the flag", err)
-	}
-}
-
-// A web whose step envelope URL is plain HTTP sends no step pod to the
-// listener, so nothing about the listener keeps it from starting: with a host
-// no certificate can name, or no session signing key at all, it starts as it
-// did before there was a step channel. It does not listen, and says why.
-func TestAWebOnAPlainHTTPStepEnvelopeURLStartsWithoutAListenerItCannotCertify(t *testing.T) {
-	unnameable := stepChannelCommand(t, "http://web_main.cicd.svc:8080/runtime/v1/step-envelope")
-	keyless := stepChannelCommand(t, httpEnvelopeURL)
-	keyless.Auth.AuthFlags.SigningKey = nil
-	for name, cmd := range map[string]*RunCommand{"a host no certificate can name": unnameable, "no session signing key": keyless} {
-		t.Run(name, func(t *testing.T) {
-			if err := cmd.validateK8sRuntime(); err != nil {
-				t.Fatalf("refused at startup: %v", err)
-			}
-			if config, err := cmd.assembleJetbridgeConfig(); err != nil || config.StepChannelCA != "" {
-				t.Fatalf("the runtime was handed %q (%v), want no anchor and no error", config.StepChannelCA, err)
-			}
-			cmd.BindIP = flag.IP{IP: net.IPv4(127, 0, 0, 1)}
-			cmd.Kubernetes.StepChannelBindPort = freePort(t)
-			logger := lagertest.NewTestLogger("web")
-			runner, err := cmd.stepChannelServer(logger)
-			if err != nil {
-				t.Fatalf("the web would not start: %v", err)
-			}
-			process := ifrit.Background(runner)
-			select {
-			case <-process.Ready():
-			case err := <-process.Wait():
-				t.Fatalf("the member ended: %v", err)
-			case <-time.After(5 * time.Second):
-				t.Fatal("the member never became ready, and the web would not either")
-			}
-			if conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", cmd.Kubernetes.StepChannelBindPort), time.Second); err == nil {
-				conn.Close()
-				t.Error("something listens on the step channel's port")
-			}
-			if logged := string(logger.Buffer().Contents()); !strings.Contains(logged, "step-channel-not-listening") || strings.Contains(logged, "step-channel-listening") {
-				t.Errorf("the web did not say that it is not listening, and why: %s", logged)
-			}
-			process.Signal(os.Interrupt)
-			select {
-			case err := <-process.Wait():
-				if err != nil {
-					t.Errorf("stopped with %v", err)
-				}
-			case <-time.After(5 * time.Second):
-				t.Fatal("the member did not stop when the web was told to")
-			}
-		})
 	}
 }
 
@@ -290,13 +234,12 @@ func stepPod(t *testing.T, anchorPEM []byte, address string, configure func(*tls
 	return &http.Client{Transport: transport, Timeout: 10 * time.Second}
 }
 
-// Under the job step runtime the step pod routes are served in two places
-// while step Jobs may still hold a plain-HTTP step envelope URL: by the
-// web's own handler, as before, and by the step channel's listener, over TLS
-// 1.3, under a certificate the pod's stamped anchor accepts for the step
-// envelope URL's host. The listener serves nothing else, and tells the
-// operator where it listens and under which anchor.
-func TestTheStepPodRoutesAreServedByTheStepChannelListenerAndByTheWebsHandler(t *testing.T) {
+// Under the job step runtime the step pod routes are served by the step
+// channel's listener, over TLS 1.3, under a certificate the pod's stamped
+// anchor accepts for the step envelope URL's host, on connections that take
+// the deadlines the routes bound themselves by. The listener serves nothing
+// else, and tells the operator where it listens and under which anchor.
+func TestTheStepPodRoutesAreServedByTheStepChannelListener(t *testing.T) {
 	cmd := stepChannelCommand(t, httpsEnvelopeURL)
 	cmd.runAdmitter = runs.NewAdmitter(nil, nil, nil, nil, nil)
 	credentials, err := cmd.runCredentialHandler(lagertest.NewTestLogger("routes"))
@@ -333,13 +276,9 @@ func TestTheStepPodRoutesAreServedByTheStepChannelListenerAndByTheWebsHandler(t 
 	pod := stepPod(t, []byte(anchor), address, nil)
 	stepChannel := "https://" + net.JoinHostPort(stepHost, "8444")
 
-	elsewhere := http.NotFoundHandler()
-	plain := httptest.NewServer(cmd.constructHTTPHandler(lagertest.NewTestLogger("routes"), elsewhere, elsewhere, elsewhere, elsewhere, nil))
-	defer plain.Close()
-
-	post := func(client *http.Client, url string) (int, string) {
+	post := func(url string) (int, string) {
 		t.Helper()
-		response, err := client.Post(url, "application/json", strings.NewReader(`{"run_id":7}`))
+		response, err := pod.Post(url, "application/json", strings.NewReader(`{"run_id":7}`))
 		if err != nil {
 			t.Fatalf("POST %s: %v", url, err)
 		}
@@ -348,30 +287,21 @@ func TestTheStepPodRoutesAreServedByTheStepChannelListenerAndByTheWebsHandler(t 
 		return response.StatusCode, string(body)
 	}
 
-	for name, served := range map[string]struct {
-		client   *http.Client
-		base     string
-		envelope string
-	}{
-		"the step channel listener": {pod, stepChannel, "TLS 1.3 HTTP/1.1"},
-		"the web's own handler":     {http.DefaultClient, plain.URL, "plain"},
-	} {
-		if code, body := post(served.client, served.base+jetbridge.StepEnvelopePath); code != http.StatusOK || body != served.envelope {
-			t.Errorf("%s: the envelope route answered %d %q, want 200 %q", name, code, body, served.envelope)
-		}
-		// With no token the credential routes answer their own 401, which
-		// comes after they bounded their connection.
-		for _, path := range []string{jetbridge.RunCredentialPath, jetbridge.RunCredentialReadyPath} {
-			if code, _ := post(served.client, served.base+path); code != http.StatusUnauthorized {
-				t.Errorf("%s: POST %s answered %d, want the route's own 401", name, path, code)
-			}
+	if code, body := post(stepChannel + jetbridge.StepEnvelopePath); code != http.StatusOK || body != "TLS 1.3 HTTP/1.1" {
+		t.Errorf("the envelope route answered %d %q, want 200 over TLS 1.3 and HTTP/1.1", code, body)
+	}
+	// With no token the credential routes answer their own 401, which comes
+	// after they bounded their connection.
+	for _, path := range []string{jetbridge.RunCredentialPath, jetbridge.RunCredentialReadyPath} {
+		if code, _ := post(stepChannel + path); code != http.StatusUnauthorized {
+			t.Errorf("POST %s answered %d, want the route's own 401", path, code)
 		}
 	}
 
 	// The listener is for step pods only: the web's API, its UI and its
 	// login are not there.
 	for _, path := range []string{"/", "/api/v1/info", "/sky/login", "/runtime/v1/step-envelope/", "/runtime/v1"} {
-		if code, _ := post(pod, stepChannel+path); code != http.StatusNotFound {
+		if code, _ := post(stepChannel + path); code != http.StatusNotFound {
 			t.Errorf("the step channel listener answered %d for %s, want 404", code, path)
 		}
 	}
@@ -386,9 +316,9 @@ func TestTheStepPodRoutesAreServedByTheStepChannelListenerAndByTheWebsHandler(t 
 		t.Fatal(err)
 	}
 	block, _ := pem.Decode([]byte(anchor))
-	if data["address"] != address || data["host"] != stepHost || data["step_envelope_url_scheme"] != "https" ||
+	if data["address"] != address || data["host"] != stepHost ||
 		data["anchor_sha256"] != authority.AnchorFingerprint() || len(authority.AnchorFingerprint()) != 64 || block == nil {
-		t.Errorf("step-channel-listening says %v, want the address %s, the host %s, the scheme and the anchor's SHA-256", data, address, stepHost)
+		t.Errorf("step-channel-listening says %v, want the address %s, the host %s and the anchor's SHA-256", data, address, stepHost)
 	}
 }
 
@@ -584,9 +514,9 @@ func TestTheStepChannelListenerFailsOnAHeldPortAndDrainsWhenStopped(t *testing.T
 // channel: no member of the web listens for one, and they need no session
 // signing key for it.
 func TestOnlyTheJobStepRuntimeHasAStepChannel(t *testing.T) {
-	job := stepChannelCommand(t, httpEnvelopeURL)
+	job := stepChannelCommand(t, httpsEnvelopeURL)
 	if !job.servesStepChannel() {
-		t.Error("a web on the job step runtime with an http step envelope URL has no step channel listener")
+		t.Error("a web on the job step runtime has no step channel listener")
 	}
 	exec := stepChannelCommand(t, httpsEnvelopeURL)
 	exec.Kubernetes.StepRuntime = jetbridge.StepRuntimeExec

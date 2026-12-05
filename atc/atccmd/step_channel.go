@@ -66,12 +66,14 @@ func (cmd *RunCommand) stepEnvelopeURL() (*url.URL, error) {
 // the job step runtime.
 //
 // The listener's port must be one the web can bind beside its others: every
-// other listener this command binds is named here. And a
-// web whose step envelope URL is https stamps its trust anchor into every
-// step Job, so the key that anchor is derived from must be one every replica
-// and every restart of the web shares: a session signing key `concourse web`
-// generated for itself is this process's alone, and under it each step would
-// accept only the web process that created it.
+// other listener this command binds is named here. Step pods are sent to it
+// over https and nothing else: the step pod routes are served nowhere but
+// the listener, so a plain-HTTP step envelope URL would send every step to a
+// port that does not answer it. And the web stamps its trust anchor into
+// every step Job, so the key that anchor is derived from must be one every
+// replica and every restart of the web shares: a session signing key
+// `concourse web` generated for itself is this process's alone, and under it
+// each step would accept only the web process that created it.
 func (cmd *RunCommand) validateStepChannel() error {
 	port := cmd.Kubernetes.StepChannelBindPort
 	if port == 0 {
@@ -94,10 +96,16 @@ func (cmd *RunCommand) validateStepChannel() error {
 	if err != nil {
 		return err
 	}
-	if envelope.Scheme == "https" && cmd.SessionSigningKeyGenerated {
-		return errors.New("--kubernetes-step-envelope-url is https and no --session-signing-key was given: the step channel's trust anchor is derived " +
-			"from the session signing key, and one generated at startup differs in every web process, so a step would accept only the " +
-			"process that created it. Give every web the same key with --session-signing-key")
+	if envelope.Scheme != "https" {
+		return fmt.Errorf("--kubernetes-step-envelope-url is %s: under --kubernetes-step-runtime=job step pods reach the web only over its "+
+			"step channel, which is TLS. Name the Service of the step channel's port (--kubernetes-step-channel-bind-port, %d) over https, "+
+			"e.g. https://concourse-web-step.cicd.svc:%d%s. The chart renders it; a web that reads this under the chart is ahead of its "+
+			"chart, so sync the chart", cmd.Kubernetes.StepEnvelopeURL, port, port, jetbridge.StepEnvelopePath)
+	}
+	if cmd.SessionSigningKeyGenerated {
+		return errors.New("no --session-signing-key was given: the step channel's trust anchor is derived from the session signing key, " +
+			"and one generated at startup differs in every web process, so a step would accept only the process that created it. " +
+			"Under --kubernetes-step-runtime=job give every web the same key with --session-signing-key")
 	}
 	return nil
 }
@@ -141,18 +149,10 @@ func (cmd *RunCommand) deriveStepChannelAuthority() (*stepchannel.Authority, err
 }
 
 // stepChannelTrustAnchor is what the runtime stamps into a step Job for its
-// pod to verify the web against: the authority's certificate when the step
-// envelope URL is https, and nothing when it is not, since such a pod
-// verifies nothing.
+// pod to verify the web against: the authority's certificate. A web on exec
+// has no step channel and stamps nothing.
 func (cmd *RunCommand) stepChannelTrustAnchor() (string, error) {
 	if !cmd.servesStepChannel() {
-		return "", nil
-	}
-	envelope, err := cmd.stepEnvelopeURL()
-	if err != nil {
-		return "", err
-	}
-	if envelope.Scheme != "https" {
 		return "", nil
 	}
 	authority, err := cmd.stepChannelAuthority()
@@ -163,59 +163,51 @@ func (cmd *RunCommand) stepChannelTrustAnchor() (string, error) {
 }
 
 // stepChannelRoutes is everything the step channel's listener serves: the
-// step pod routes, and a 404 for any other path.
+// routes a step pod calls for itself under the job step runtime, and a 404
+// for any other path. Their caller authenticates with its pod-bound step
+// token, not a Concourse session: each handler verifies it with the cluster.
+// They are served here and nowhere else (notOnTheStepChannel).
 func (cmd *RunCommand) stepChannelRoutes() http.Handler {
 	routes := http.NewServeMux()
-	cmd.handleStepPodRoutes(routes)
+	// A step pod's launcher fetching its step envelope.
+	if cmd.stepEnvelopeHTTPHandler != nil {
+		routes.Handle(jetbridge.StepEnvelopePath, cmd.stepEnvelopeHTTPHandler)
+	}
+	// An exact task's command asking for its Run's credential, and
+	// acknowledging it.
+	if handler := cmd.runCredentialHTTPHandler; handler != nil {
+		routes.HandleFunc(jetbridge.RunCredentialPath, handler.ServePoll)
+		routes.HandleFunc(jetbridge.RunCredentialReadyPath, handler.ServeReady)
+	}
 	return routes
+}
+
+// stepPodRoutesPrefix is the path every step pod route is under.
+const stepPodRoutesPrefix = "/runtime/"
+
+// notOnTheStepChannel is what the web's own ports answer for the step pod
+// routes: 404, saying where they are. Without it those paths would fall to
+// the web UI, which answers every path it does not know with its page, and
+// a caller sent to the wrong port would read a 200 it cannot parse.
+func notOnTheStepChannel(w http.ResponseWriter, _ *http.Request) {
+	http.Error(w, "the step pod routes are served on the web's step channel (--kubernetes-step-channel-bind-port), not on this port", http.StatusNotFound)
 }
 
 // stepChannelServer runs the step channel's listener as a member of the web:
 // it listens when the web starts, fails the web if it cannot, and drains
 // with the web's other servers when the web is told to stop.
-//
-// A web whose step envelope URL is plain HTTP sends no step pod to the
-// listener, and is not kept from starting by it: where no certificate can be
-// made for that URL's host, or the web has no session signing key, it starts
-// as it did before there was a step channel, without the listener, and says
-// so (stepChannelNotServed).
 func (cmd *RunCommand) stepChannelServer(logger lager.Logger) (ifrit.Runner, error) {
-	logger = logger.Session("step-channel")
-	envelope, err := cmd.stepEnvelopeURL()
-	if err != nil {
-		return nil, err
-	}
 	authority, err := cmd.stepChannelAuthority()
 	if err != nil {
-		if envelope.Scheme != "https" {
-			return stepChannelNotServed{logger: logger, reason: err}, nil
-		}
 		return nil, err
 	}
 	return &stepChannelServer{
-		logger:        logger,
+		logger:        logger.Session("step-channel"),
 		headerTimeout: stepChannelHeaderTimeout,
 		address:       net.JoinHostPort(cmd.BindIP.String(), fmt.Sprint(cmd.Kubernetes.StepChannelBindPort)),
 		handler:       cmd.stepChannelRoutes(),
 		authority:     authority,
-		scheme:        envelope.Scheme,
 	}, nil
-}
-
-// stepChannelNotServed stands in for the listener in a web that sends no
-// step pod to it and cannot make its certificate. It logs why once.
-type stepChannelNotServed struct {
-	logger lager.Logger
-	reason error
-}
-
-func (s stepChannelNotServed) Run(signals <-chan os.Signal, ready chan<- struct{}) error {
-	s.logger.Error("step-channel-not-listening", s.reason, lager.Data{
-		"consequence": "no step pod is sent to the step channel while --kubernetes-step-envelope-url is plain HTTP; it cannot be https until this is put right",
-	})
-	close(ready)
-	<-signals
-	return nil
 }
 
 type stepChannelServer struct {
@@ -223,8 +215,6 @@ type stepChannelServer struct {
 	address   string
 	handler   http.Handler
 	authority *stepchannel.Authority
-	// scheme is the step envelope URL's: whether step Jobs are sent here.
-	scheme string
 	// headerTimeout is stepChannelHeaderTimeout, but for a test.
 	headerTimeout time.Duration
 }
@@ -242,10 +232,9 @@ func (s *stepChannelServer) Run(signals <-chan os.Signal, ready chan<- struct{})
 	// channel, and under which trust anchor: every replica of one deployment
 	// logs the same fingerprint.
 	s.logger.Info("step-channel-listening", lager.Data{
-		"address":                  listener.Addr().String(),
-		"host":                     s.authority.Host(),
-		"anchor_sha256":            s.authority.AnchorFingerprint(),
-		"step_envelope_url_scheme": s.scheme,
+		"address":       listener.Addr().String(),
+		"host":          s.authority.Host(),
+		"anchor_sha256": s.authority.AnchorFingerprint(),
 	})
 	close(ready)
 
