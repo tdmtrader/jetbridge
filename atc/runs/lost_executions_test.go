@@ -172,6 +172,7 @@ var _ = Describe("Closing a lost exact execution", func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(closed.Lost).To(BeEmpty())
 			Expect(closed.Open).To(BeZero())
+			Expect(closed.Retained).To(Equal(1), "the step that ended over it has yet to take the outcome")
 			Expect(closure()).To(Equal("authoritative_finish"))
 		})
 
@@ -232,15 +233,47 @@ var _ = Describe("Closing a lost exact execution", func() {
 			Expect(closed.Lost[0].Ledger).To(ContainSubstring("did not answer"))
 		})
 
-		It("closes it as lost when the node plane says the node is gone", func() {
-			plane.pods = shows(runtime.ExecutionPods{Dead: true, Interruption: deleted})
+		// Only Kubernetes shows a node gone. The node plane's not-found and
+		// its refusal of an identity are also what a node that is there
+		// answers about other things, and a lost closure taken on one would
+		// refuse the outcome that node holds.
+		DescribeTable("does not take the node plane's refusal for a node that is gone: it keeps asking, and takes the outcome when it comes",
+			func(refusal error) {
+				plane.pods = shows(runtime.ExecutionPods{Dead: true, Interruption: deleted})
+				finish := ack(executioncontrol.AcknowledgementFinish, 2)
+				asks := 0
+				plane.classify = func() (executioncontrol.ClassifyResult, error) {
+					asks++
+					if asks < 3 {
+						return executioncontrol.ClassifyResult{}, refusal
+					}
+					return answers(executioncontrol.ClassificationAuthoritativeFinish, &finish)()
+				}
+
+				closed, err := lost.CloseLost(ctx, build.ID())
+				Expect(err).NotTo(HaveOccurred())
+				Expect(closed.Lost).To(BeEmpty())
+				Expect(asks).To(Equal(3))
+				Expect(closure()).To(Equal("authoritative_finish"))
+			},
+			Entry("not found", output.ErrNotFound),
+			Entry("an identity it does not accept", output.ErrInvalidIdentity),
+		)
+
+		It("closes it as lost when Kubernetes shows the node gone while the ledger is being asked", func() {
+			asks := 0
+			plane.pods = func() (runtime.ExecutionPods, error) {
+				asks++
+				return runtime.ExecutionPods{Dead: true, NodeGone: asks > 2, Interruption: gone}, nil
+			}
 			plane.classify = func() (executioncontrol.ClassifyResult, error) {
 				return executioncontrol.ClassifyResult{}, output.ErrNotFound
 			}
 			closed, err := lost.CloseLost(ctx, build.ID())
 			Expect(err).NotTo(HaveOccurred())
 			Expect(closed.Lost).To(HaveLen(1))
-			Expect(plane.classified).To(Equal(1))
+			Expect(closed.Lost[0].Ledger).To(ContainSubstring("is gone"))
+			Expect(plane.classified).To(Equal(2))
 		})
 
 		It("reaches the same closure when a web that restarted asks again from nothing", func() {
@@ -255,6 +288,7 @@ var _ = Describe("Closing a lost exact execution", func() {
 			Expect(again.Open).To(BeZero())
 			Expect(plane.podsAsked).To(Equal(asked), "a closed execution is not asked about again")
 			Expect(first.Lost).To(HaveLen(1))
+			Expect(again.Lost).To(Equal(first.Lost), "the closures a web before this one recorded are read back")
 			Expect(closure()).To(Equal("lost"))
 		})
 	})
