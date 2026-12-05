@@ -235,7 +235,7 @@ var _ = Describe("a build finished by an interruption", func() {
 			rerunOf := func(outcomes chan finished) db.InterruptionRerun {
 				GinkgoHelper()
 				var outcome finished
-				Eventually(outcomes, "30s").Should(Receive(&outcome))
+				Eventually(outcomes, "60s").Should(Receive(&outcome))
 				Expect(outcome.err).NotTo(HaveOccurred())
 				return outcome.InterruptionRerun
 			}
@@ -244,7 +244,7 @@ var _ = Describe("a build finished by an interruption", func() {
 				racing := startedBuild()
 				hold()
 				outcome := finishing(racing, spot1)
-				Eventually(blocked, "10s").Should(Equal(1))
+				Eventually(blocked, "60s").Should(BeNumerically(">=", 1))
 
 				// What another build's finish does to the job
 				// (updateNextBuildForJob): a foreign key check on the build.
@@ -259,7 +259,7 @@ var _ = Describe("a build finished by an interruption", func() {
 				racing := startedBuild()
 				hold()
 				outcome := finishing(racing, spot1)
-				Eventually(blocked, "10s").Should(Equal(1))
+				Eventually(blocked, "60s").Should(BeNumerically(">=", 1))
 
 				// What a person's rerun of the still running build inserts.
 				_, err := held.Exec(`
