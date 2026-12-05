@@ -790,6 +790,26 @@ func TestEnvelope401IsRetriedOnlyWithARotatedToken(t *testing.T) {
 	}
 }
 
+// A token file that cannot be read for a retry fails the fetch, and says it
+// was the fetch that failed.
+func TestATokenThatCannotBeReadAgainFailsTheEnvelopeFetchByName(t *testing.T) {
+	token := writeToken(t, "first")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if err := os.Remove(token); err != nil {
+			t.Error(err)
+		}
+		http.Error(w, "not this replica", http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(srv.Close)
+	code, stdout, stderr, _ := runLauncher(t, "--envelope-url", srv.URL, "--token-file", token, "--", "sh", "-c", "echo ran")
+	if code != 125 || stdout != "" {
+		t.Fatalf("exit = %d, want 125; stdout = %q stderr = %q", code, stdout, stderr)
+	}
+	if !strings.Contains(stderr, "fetching step envelope: reading token: ") {
+		t.Fatalf("stderr = %q; the failure must name the envelope fetch", stderr)
+	}
+}
+
 // A retry opens a new connection, so the Service balances it afresh across
 // the web's replicas: the one that answered 503 does not hold this pod's
 // envelope, and a kept connection would return every retry to it.

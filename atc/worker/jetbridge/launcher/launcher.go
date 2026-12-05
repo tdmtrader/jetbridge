@@ -439,7 +439,7 @@ func fetchEnvelope(parent context.Context, url, tokenFile, caFile string, timeou
 			presented := token
 			var readErr error
 			if token, readErr = readToken(); readErr != nil {
-				return nil, readErr
+				return nil, fmt.Errorf("fetching step envelope: %w", readErr)
 			}
 			if !retry && token == presented {
 				return nil, fmt.Errorf("fetching step envelope: %w", err)
