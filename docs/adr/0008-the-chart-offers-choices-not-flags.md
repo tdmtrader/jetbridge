@@ -146,3 +146,12 @@ value could carry it: a step pod grant's `privileged: true` is unread under
 `any` but may already be set, and reading enforcement from it would change
 what an upgrading deployment runs. The owner accepted the exception; the raise rule
 otherwise stands, and the reason is written beside the constant.
+
+Amended 2026-12-04, pending the owner's acceptance: a second exception to the
+raise rule. `kubernetes.requiredStepNode` raises `maxValues` by one without
+removing a value. It is a per-cluster fact (scheduling), the kind this ADR
+admits, and not a pass-through: one typed `key=value`, reaching
+`--kubernetes-required-step-node`, a flag the web already had and the chart
+did not expose. No existing value could carry it. What could be derived is
+not a value: step pods and the artifact daemon tolerate the required step
+node's taint without being told.

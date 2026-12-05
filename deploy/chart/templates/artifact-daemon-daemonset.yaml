@@ -238,7 +238,12 @@ spec:
       affinity:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- with .Values.artifactDaemon.tolerations }}
+      {{- /*
+      A step pod requires a node whose daemon is ready, so the daemon follows
+      the steps onto the required step node: it tolerates the same taint the
+      web has every step pod tolerate (key=value:NoSchedule).
+      */}}
+      {{- with concat (include "concourse.requiredStepNodeTolerations" . | fromJsonArray) .Values.artifactDaemon.tolerations }}
       tolerations:
         {{- toYaml . | nindent 8 }}
       {{- end }}
