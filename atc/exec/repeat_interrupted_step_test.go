@@ -555,7 +555,7 @@ var _ = Describe("RepeatInterruptedStep", func() {
 		// run before it is shown dead: a task reads its config file first, and
 		// that file can have been lost with the node.
 		for name, early := range map[string]error{
-			"on an input lost with the node": fmt.Errorf("loading the task's config: %w", runtime.ErrInputLost),
+			"on an input lost with the node":   fmt.Errorf("loading the task's config: %w", runtime.ErrInputLost),
 			"as a step that is never repeated": fmt.Errorf("an exact execution: %w", runtime.ErrNeverRepeated),
 			"as a repeat that was not started": fmt.Errorf("no node can take it: %w", runtime.ErrRepeatNotStarted),
 		} {
@@ -841,6 +841,35 @@ var _ = Describe("An interrupted step cancelled by a failed sibling of a fail-fa
 
 		err := run(WithoutInterruptionRepeats(first), RepeatInterrupted(second, "task", nil))
 		wantNoRerun(err)
+		Expect(asked).To(BeFalse())
+	})
+
+	It("marks a step whose first run was lost and whose repeat was cancelled before the runtime saw it", func() {
+		firstLost := make(chan struct{})
+		first := new(scriptedStep)
+		first.RunStub = func(context.Context, RunState) (bool, error) {
+			<-firstLost
+			return false, lost("spot-1", dead)
+		}
+		asked := false
+		runs := 0
+		second := new(scriptedStep)
+		second.RunStub = func(ctx context.Context, _ RunState) (bool, error) {
+			runs++
+			if runs == 1 {
+				return false, lost("spot-2", func(context.Context) error { asked = true; return nil })
+			}
+			// The repeat: cancelled while it fetches its config, before
+			// any container is asked for.
+			close(firstLost)
+			<-ctx.Done()
+			return false, fmt.Errorf("fetching the task's config: %w", ctx.Err())
+		}
+		factory := buildStepDelegateFactory(func(RunState) BuildStepDelegate { return unannouncedRepeats{} })
+
+		err := run(WithoutInterruptionRepeats(first), RepeatInterrupted(second, "task", factory))
+		wantNoRerun(err)
+		Expect(runs).To(Equal(2))
 		Expect(asked).To(BeFalse())
 	})
 

@@ -114,6 +114,17 @@ original had, made exactly as a rerun a person asks for.
   again; its step finds the lost pod, ends with the interruption and asks
   again. An exact execution's error carries no such way, so nothing of a
   Run's lost execution is removed.
+- **The build is told, not only the error.** A step's error does not always
+  reach the build's end: a `try` swallows it, a fail-fast `in_parallel` drops
+  what a step it cancelled returns, `attempts:` goes on past it. So a step
+  that leaves a lost run possibly alive also tells the build's own record
+  (`exec.LostRuns`, in the build's context), and the rerun is refused when
+  either the error or the record says so. A step that was cancelled with a
+  run lost — this run, or the one before a repeat that was cancelled on its
+  way to the runtime — waits on no pod, and is recorded as one whose run may
+  be alive: it was never shown dead. `attempts:` makes no further attempt
+  after one that ended beside such a run, which would be the command run
+  beside it.
 - **What the build shows.** The original stays in history as `errored`. Its
   step's error says what was lost, as before. One more `error` event,
   written before the build's status event, says what was done. It is an
