@@ -154,6 +154,20 @@ func LiveExecDefinitions() []brine.StepDefinition {
 			func(in ProcessOutcome, _ Args) (StepOutcome, error) {
 				return diagnoseLiveOOM(in)
 			}),
+		// The loss is typed, not only worded: the interruption carries the
+		// reason, the pod, the node it ran on and that the command had started.
+		Assert[ProcessOutcome]("the step was interrupted on the task's actual node after its command started, because its pod was {string}",
+			func(in ProcessOutcome, args Args) error {
+				lost, ok := runtime.InterruptionOf(in.Err)
+				if !ok {
+					return fmt.Errorf("expected a runtime.InterruptionError, got %T: %v", in.Err, in.Err)
+				}
+				want := runtime.Interruption{Reason: runtime.InterruptionReason(args.String(0)), Pod: in.Handle, Node: in.NodeName, CommandStarted: true}
+				if in.NodeName == "" || lost != want {
+					return fmt.Errorf("interruption %+v, want %+v (error: %v)", lost, want, in.Err)
+				}
+				return nil
+			}),
 		CheckThat[ProcessOutcome]("the build log names the task's actual node", func(in ProcessOutcome) error {
 			if in.NodeName == "" || !strings.Contains(in.Stderr, "Node: "+in.NodeName+"\n") {
 				return fmt.Errorf("build log does not name actual scheduled node %q: %q", in.NodeName, in.Stderr)
@@ -165,7 +179,8 @@ func LiveExecDefinitions() []brine.StepDefinition {
 
 // The output sink supplies backpressure after observing actual task bytes.
 // client-go waits for stdout to drain before returning its real stream error;
-// this lets deletion or a real OOM finish before the diagnostic Get.
+// this lets a real OOM finish before the diagnostic Get, and keeps a severed
+// stream from ending on its own under a pod that is then deleted.
 // No Kubernetes response, exit status or executor error is manufactured.
 type liveOutputBarrier struct {
 	liveLogBuffer
@@ -310,11 +325,30 @@ func (in LiveTaskPlan) interrupt(rec *brine.Recorder, failure string) (ProcessOu
 	} else if err := exhaustLiveTaskMemory(ctx, cluster, direct, pod); err != nil {
 		return ProcessOutcome{}, err
 	}
-	select {
-	case result := <-done:
-		joined = true
-		return ProcessOutcome{}, fmt.Errorf("runtime completed before stdout was released: %v", result.Err)
-	default:
+	if failure == "disappears" {
+		// Stdout is still held and the route is cut, so this stream never
+		// ends on its own. The runtime's watch on the pod is what ends the
+		// wait, once the pod it saw deleted has had its moment to drain; the
+		// stream's own end is released only afterwards.
+		select {
+		case result := <-done:
+			done <- result
+		case <-ctx.Done():
+			return ProcessOutcome{}, fmt.Errorf("runtime waited on a severed exec stream after its pod was deleted: %w", ctx.Err())
+		}
+		if !strings.Contains(out.String(), out.marker) {
+			return ProcessOutcome{}, fmt.Errorf("the task's output from before the loss is gone: %q", out.String())
+		}
+	} else {
+		// The OOM-killed container leaves a Running pod behind (its sidecar
+		// lives), which is not a lost pod: only the stream's end, held here
+		// by stdout, lets the runtime finish.
+		select {
+		case result := <-done:
+			joined = true
+			return ProcessOutcome{}, fmt.Errorf("runtime completed before stdout was released: %v", result.Err)
+		default:
+		}
 	}
 	release()
 	select {
