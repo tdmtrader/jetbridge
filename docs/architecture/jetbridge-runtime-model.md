@@ -253,15 +253,17 @@ When a notice begins the daemon does two things in parallel:
 
 - one patch to its Node removes the artifact-cache ready label, which every
   step pod requires, and writes `concourse-ci.org/preemption-notice` with the
-  time. The patch is tried again for 30 seconds if it fails, and the time is
-  written again every five minutes while the notice holds;
+  time;
 - it evacuates its mirror: every output it was asked to mirror and has not is
   sent at once, for up to 30 seconds, to peers that are ready and whose own
   Node carries no notice. A key no peer could be chosen for stays
   outstanding. A daemon told to stop evacuates in any case.
 
 When the notice is over the daemon puts the label back and clears the
-annotation. A daemon that starts labels its node only if no source gives
+annotation. One goroutine of the daemon writes the Node, one patch at a time,
+always to what the Node should say now; it writes that again every five
+minutes, with a notice and without one, and tries a patch that fails again
+for as long as it fails. A daemon that starts labels its node only if no source gives
 notice. If every node of a pool is under notice at once, no node carries the
 label and new step pods stay Pending until a notice is taken back or a
 machine is replaced.
@@ -270,7 +272,8 @@ The web reads the notice in two places and watches nothing. A step pod lost
 on a node that carries notice (the annotation, not older than 15 minutes and
 not dated ahead, or the taint) is `preempted`. A repeat is kept off every
 node that carries notice, is declared out of service, or is not Ready under
-an unreachable or not-ready taint. No repeat starts on a notice: the earlier
+an unreachable or not-ready taint, a lost node included when the repeat is
+let back onto another lost node. No repeat starts on a notice: the earlier
 run must be known dead, as above, and on a node that is shutting down the
 kubelet ends the pod at the moment of the notice. A job with
 `repeat_on_node_loss: false` gets the same reason and the same evacuation,

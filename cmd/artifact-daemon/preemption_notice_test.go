@@ -439,6 +439,180 @@ func TestOnNotice_TheNodeIsPutBackWhenEverySourceHasTakenItsNoticeBack(t *testin
 	}
 }
 
+// slowAdvertiser holds its nth patch of the Node (from 1) until release is
+// closed, and says on held when it has it. The patch is applied when it is
+// let go, as a request slow on its way to the API server is. (The fake
+// client answers one request at a time, so the hold is in front of it.)
+type slowAdvertiser struct {
+	NodeAdvertiser
+	nth           int32
+	patches       atomic.Int32
+	held, release chan struct{}
+}
+
+func holdPatch(handler *NoticeHandler, nth int32) (held, release chan struct{}) {
+	slow := &slowAdvertiser{NodeAdvertiser: handler.Labeler, nth: nth, held: make(chan struct{}), release: make(chan struct{})}
+	handler.Labeler = slow
+	return slow.held, slow.release
+}
+
+func (s *slowAdvertiser) hold() {
+	if s.patches.Add(1) == s.nth {
+		close(s.held)
+		<-s.release
+	}
+}
+
+func (s *slowAdvertiser) AddLabel(ctx context.Context) error {
+	s.hold()
+	return s.NodeAdvertiser.AddLabel(ctx)
+}
+
+func (s *slowAdvertiser) Withdraw(ctx context.Context, at time.Time) error {
+	s.hold()
+	return s.NodeAdvertiser.Withdraw(ctx, at)
+}
+
+// A notice that ends while the patch that withdraws the node is still on its
+// way must leave the node put back: the late withdrawal is not the last word.
+func TestOnNotice_AWithdrawalStillOnItsWayWhenTheNoticeEndsDoesNotLeaveTheNodeWithdrawn(t *testing.T) {
+	client := fake.NewSimpleClientset(labelledNode("mine"))
+	handler := testHandler(client, "mine", &evacuatorDouble{})
+	held, release := holdPatch(handler, 1)
+	defer handler.Close()
+
+	handler.Report("a", true, "a test")
+	<-held
+	handler.Report("a", false, "")
+	// Long enough for a second writer, if there is one, to have written.
+	time.Sleep(100 * time.Millisecond)
+	close(release)
+	handler.Wait()
+	eventually(t, "the node is put back", func() bool {
+		labelled, notice := nodeState(t, client, "mine")
+		return labelled && notice == ""
+	})
+	time.Sleep(100 * time.Millisecond)
+	if labelled, notice := nodeState(t, client, "mine"); !labelled || notice != "" {
+		t.Fatalf("labelled = %v, notice = %q; a withdrawal that arrived late overwrote the node being put back", labelled, notice)
+	}
+}
+
+// And the reverse: a notice that begins while the patch that puts the node
+// back is on its way must leave the node withdrawn, at once and not at the
+// next refresh.
+func TestOnNotice_ARestorationStillOnItsWayWhenANoticeBeginsDoesNotLeaveTheNodeAdvertised(t *testing.T) {
+	client := fake.NewSimpleClientset(labelledNode("mine"))
+	handler := testHandler(client, "mine", &evacuatorDouble{})
+	held, release := holdPatch(handler, 2)
+	defer handler.Close()
+
+	handler.Report("a", true, "a test")
+	handler.Wait()
+	handler.Report("a", false, "")
+	<-held
+	handler.Report("a", true, "again")
+	time.Sleep(100 * time.Millisecond)
+	close(release)
+	handler.Wait()
+	eventually(t, "the node is withdrawn", func() bool {
+		labelled, notice := nodeState(t, client, "mine")
+		return !labelled && notice != ""
+	})
+	time.Sleep(100 * time.Millisecond)
+	if labelled, notice := nodeState(t, client, "mine"); labelled || notice == "" {
+		t.Fatalf("labelled = %v, notice = %q; a restoration that arrived late overwrote the withdrawal", labelled, notice)
+	}
+}
+
+// What the node should say is asserted again and again, with a notice and
+// without one, so a label somebody else took off, or put on, is put right.
+func TestOnNotice_ANodeChangedFromOutsideIsPutRight(t *testing.T) {
+	client := fake.NewSimpleClientset(labelledNode("mine"))
+	handler := testHandler(client, "mine", &evacuatorDouble{})
+	handler.Refresh = 20 * time.Millisecond
+	defer handler.Close()
+	outside := func() *NodeLabeler {
+		return NewNodeLabeler(lagertest.NewTestLogger("outside"), client, "mine", testLabel)
+	}
+
+	// No notice: the label comes back.
+	handler.Report("a", false, "")
+	if err := outside().RemoveLabel(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the label is put back", func() bool { labelled, _ := nodeState(t, client, "mine"); return labelled })
+
+	// A notice: the label goes again.
+	handler.Report("a", true, "a test")
+	handler.Wait()
+	if err := outside().AddLabel(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the label is taken off again", func() bool {
+		labelled, notice := nodeState(t, client, "mine")
+		return !labelled && notice != ""
+	})
+}
+
+// Every way out of the daemon ends by taking the label off (RemoveLabel).
+// That is the last thing the daemon says on its Node: the handler, still
+// asserting what the node should say, writes nothing after it.
+func TestNodeLabeler_NothingIsWrittenOnTheNodeAfterTheLabelIsRemoved(t *testing.T) {
+	client := fake.NewSimpleClientset(labelledNode("mine"))
+	logger := lagertest.NewTestLogger("notice")
+	labeler := NewNodeLabeler(logger, client, "mine", testLabel)
+	handler := &NoticeHandler{Logger: logger, Labeler: labeler, RetryDelay: 5 * time.Millisecond, Refresh: 10 * time.Millisecond}
+	defer handler.Close()
+	handler.Report("a", false, "")
+
+	if err := labeler.RemoveLabel(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(150 * time.Millisecond)
+	if labelled, _ := nodeState(t, client, "mine"); labelled {
+		t.Fatal("the node was labelled again after the daemon took its label off to stop")
+	}
+	if err := labeler.AddLabel(context.Background()); err == nil {
+		t.Error("AddLabel after RemoveLabel returned no error")
+	}
+	if err := labeler.Withdraw(context.Background(), time.Now()); err == nil {
+		t.Error("Withdraw after RemoveLabel returned no error")
+	}
+}
+
+// A node that cannot be patched for longer than the window is not given up
+// on: when the API server answers again, the node is brought to what it
+// should say, without waiting for anything else to happen.
+func TestOnNotice_APatchThatFailsPastTheWindowIsStillTried(t *testing.T) {
+	client := fake.NewSimpleClientset(labelledNode("mine"))
+	var failing atomic.Bool
+	failing.Store(true)
+	client.PrependReactor("patch", "nodes", func(k8stesting.Action) (bool, apiruntime.Object, error) {
+		if failing.Load() {
+			return true, nil, errors.New("the API server is away")
+		}
+		return false, nil, nil
+	})
+	handler := testHandler(client, "mine", &evacuatorDouble{})
+	handler.Window = 50 * time.Millisecond
+	defer handler.Close()
+
+	handler.Report("a", true, "a test")
+	handler.Wait() // returns once the window is spent
+	if labelled, _ := nodeState(t, client, "mine"); !labelled {
+		t.Fatal("the node was patched while the API server was away")
+	}
+	failing.Store(false)
+	eventually(t, "the node is withdrawn", func() bool { labelled, _ := nodeState(t, client, "mine"); return !labelled })
+
+	failing.Store(true)
+	handler.Report("a", false, "")
+	handler.Wait()
+	failing.Store(false)
+	eventually(t, "the node is put back", func() bool { labelled, _ := nodeState(t, client, "mine"); return labelled })
+}
+
 // The evacuation does not wait on the API server: a node that cannot be
 // patched is still evacuated.
 func TestOnNotice_AnUnpatchableNodeDoesNotStopTheEvacuation(t *testing.T) {
@@ -497,13 +671,14 @@ func TestOnNotice_TheNoticeIsWrittenAgainWhileItHolds(t *testing.T) {
 	eventually(t, "the notice is written again", func() bool { return patches.Load() >= 3 })
 	handler.Report("a", false, "")
 	handler.Wait()
-	settled := patches.Load()
-	time.Sleep(100 * time.Millisecond)
-	if patches.Load() != settled {
-		t.Error("the notice was written again after it was taken back")
-	}
 	if labelled, notice := nodeState(t, client, "mine"); !labelled || notice != "" {
 		t.Fatalf("labelled = %v, notice = %q", labelled, notice)
+	}
+	// The node being ready is asserted again too, and never the notice.
+	settled := patches.Load()
+	eventually(t, "the label is asserted again", func() bool { return patches.Load() >= settled+2 })
+	if labelled, notice := nodeState(t, client, "mine"); !labelled || notice != "" {
+		t.Fatalf("labelled = %v, notice = %q after the notice was taken back", labelled, notice)
 	}
 }
 

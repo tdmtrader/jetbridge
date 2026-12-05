@@ -534,7 +534,7 @@ func (m *Mirror) unmirroredCount() int {
 // Mirrored is: every peer chosen for the key took it; or there is nothing to
 // send (no such output) and nowhere it is meant to go (a replication of one).
 // A key for which no peer could be chosen is not mirrored: it stays
-// outstanding and is sent when there is a peer.
+// outstanding and is tried again by the next evacuation.
 //
 // A peer is an endpoint that is ready and not terminating. The pool sends to
 // the peers the key hashes to. An evacuation walks the same hashed order and

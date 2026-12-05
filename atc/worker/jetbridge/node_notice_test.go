@@ -7,6 +7,7 @@ package jetbridge
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"sync"
 	"testing"
@@ -15,6 +16,7 @@ import (
 	"code.cloudfoundry.org/lager/v3/lagertest"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	apiruntime "k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
@@ -140,12 +142,17 @@ func TestARepeatIsKeptOffANodeThatIsBeingTerminated(t *testing.T) {
 		node.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}
 		return node
 	}
+	cordoned := func(node *corev1.Node) *corev1.Node {
+		node.Spec.Unschedulable = true
+		return node
+	}
 	for _, tc := range []struct {
 		name     string
 		nodes    []*corev1.Node
 		wantOff  []string
 		wantErr  bool
 		lostNode string
+		lost     []string
 	}{
 		{
 			name:     "a node with a preemption notice is kept off beside the lost one",
@@ -180,6 +187,30 @@ func TestARepeatIsKeptOffANodeThatIsBeingTerminated(t *testing.T) {
 			lostNode: "node-1", wantOff: []string{"node-1"},
 		},
 		{
+			// node-1 took the first run and is back; node-2 took the repeat
+			// and is going. Being among the lost does not take node-2 out of
+			// what the next repeat is kept off.
+			name:    "of two lost nodes, the one that is back takes the repeat and the one being terminated is still kept off",
+			nodes:   []*corev1.Node{ready("node-1"), noticedNode("node-2", time.Now())},
+			lost:    []string{"node-1", "node-2"},
+			wantOff: []string{"node-2"},
+		},
+		{
+			// A lost node that cannot take the repeat for any other reason is
+			// not let back onto either: only the lost nodes that can take it
+			// are let go of.
+			name:    "of two lost nodes, the one that is cordoned is still kept off when the repeat is let back onto the other",
+			nodes:   []*corev1.Node{ready("node-1"), cordoned(ready("node-2"))},
+			lost:    []string{"node-1", "node-2"},
+			wantOff: []string{"node-2"},
+		},
+		{
+			name:    "a lost node that is being terminated is named once when another node can take the repeat",
+			nodes:   []*corev1.Node{ready("node-1"), noticedNode("node-2", time.Now()), ready("node-3")},
+			lost:    []string{"node-1", "node-2"},
+			wantOff: []string{"node-1", "node-2"},
+		},
+		{
 			name:     "with only nodes being terminated, the repeat is not started",
 			nodes:    []*corev1.Node{noticedNode("node-1", time.Now()), noticedNode("node-2", time.Now())},
 			lostNode: "node-1", wantErr: true,
@@ -192,8 +223,12 @@ func TestARepeatIsKeptOffANodeThatIsBeingTerminated(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			lost := tc.lost
+			if lost == nil {
+				lost = []string{tc.lostNode}
+			}
 			container := jobRuntimeContainer(t, clientset, db.ContainerTypeTask, runtime.ContainerSpec{
-				Dir: "/tmp/build/task", Repeat: &runtime.Repeat{Number: 1, ID: "r1", LostNodes: []string{tc.lostNode}},
+				Dir: "/tmp/build/task", Repeat: &runtime.Repeat{Number: 1, ID: "r1", LostNodes: lost},
 			})
 			off, err := container.nodesToKeepOff(context.Background(), lagertest.NewTestLogger("keep-off"))
 			if tc.wantErr {
@@ -210,6 +245,30 @@ func TestARepeatIsKeptOffANodeThatIsBeingTerminated(t *testing.T) {
 				t.Fatalf("kept off %v, want %v", off, tc.wantOff)
 			}
 		})
+	}
+}
+
+// Where the web may not list nodes it may still read one by name, and the
+// lost nodes are the ones whose names it has: one of them that is being
+// terminated is kept off the repeat when the repeat is let back onto the
+// other.
+func TestALostNodeBeingTerminatedIsKeptOffWhereNodesCannotBeListed(t *testing.T) {
+	clientset := fake.NewSimpleClientset(
+		&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-1"}}, noticedNode("node-2", time.Now()))
+	clientset.PrependReactor("list", "nodes", func(k8stesting.Action) (bool, apiruntime.Object, error) {
+		return true, nil, errors.New("nodes is forbidden: cannot list")
+	})
+	container := jobRuntimeContainer(t, clientset, db.ContainerTypeTask, runtime.ContainerSpec{
+		Dir: "/tmp/build/task", Repeat: &runtime.Repeat{Number: 2, ID: "r2", LostNodes: []string{"node-1", "node-2"}},
+	})
+	unreachable := routingTransport{routes: map[string]string{}}
+	container.storageBackend = repeatBackend(t, unreachable, map[string]string{"node-1": "10.0.0.1", "node-2": "10.0.0.2"})
+	off, err := container.nodesToKeepOff(context.Background(), lagertest.NewTestLogger("keep-off"))
+	if err != nil {
+		t.Fatalf("nodesToKeepOff: %v", err)
+	}
+	if !slices.Equal(off, []string{"node-2"}) {
+		t.Fatalf("kept off %v, want [node-2]: node-1 is back and takes the repeat, node-2 is being terminated", off)
 	}
 }
 

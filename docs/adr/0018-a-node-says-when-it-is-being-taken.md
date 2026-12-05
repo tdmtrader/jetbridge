@@ -34,6 +34,19 @@ ADR-0015 allows.
   that starts decides the same way: it gives its node the ready label only
   if no source gives notice, and otherwise holds the node back until the
   notice is over. Nothing withdraws a node for the life of a daemon.
+- **One writer of the Node.** Between its start and its stop, one goroutine
+  of the daemon writes the Node. It brings the Node to what it should say
+  now, withdrawn while any source gives notice and advertised otherwise, one
+  patch at a time: when a patch has returned and what the Node should say
+  has changed meanwhile, it patches again, so a patch slow on its way is
+  never overtaken by a later one and left as the last word. It writes the
+  same again every five minutes, with a notice and without one, which keeps
+  the time of a notice fresh and puts right a label that somebody else
+  changed. A patch that fails is tried again for as long as it fails: at a
+  pause that doubles from a quarter of a second to two seconds for the first
+  30 seconds, and to 30 seconds after. Taking the label off when the daemon
+  stops is the last patch the daemon sends, by whichever way out: it waits
+  for one that is on its way and nothing is sent after it.
 - **What the web takes as notice.** Two things, both on the Node object,
   neither a cloud API call by the web: the annotation
   `concourse-ci.org/preemption-notice`, whose value is a time (RFC 3339)
@@ -71,9 +84,8 @@ ADR-0015 allows.
 - **What the daemon does when a notice begins**, at once and in parallel:
   - one patch to its Node takes the artifact-cache ready label off and
     writes the annotation. Every step pod requires that label, so no new
-    step pod, first run or repeat, is placed on the node. A patch that fails
-    is tried again, at a pause that doubles from a quarter of a second to
-    two seconds, for 30 seconds; the evacuation does not wait for it;
+    step pod, first run or repeat, is placed on the node. The evacuation
+    does not wait for the patch;
   - it evacuates its mirror: every output it was asked to mirror and has not
     (still in the queue, or failed before, or asked for when there was no
     peer) is sent at once, 16 at a time, within 30 seconds or until the
@@ -86,8 +98,8 @@ ADR-0015 allows.
   reads that Node with the `get` it has), and one that does not take the
   key, until as many peers have it as replication asks. A key is counted
   mirrored only when a peer that is staying took it. A key for which no peer
-  could be chosen is not forgotten: it stays outstanding and is sent when
-  there is a peer.
+  could be chosen is not forgotten: it stays outstanding and is tried again
+  by the next evacuation.
 - **What the web does.** When a step's pod is lost and the interruption
   names a node, the web reads that Node once. If the node carries notice,
   the interruption's reason is `preempted`, whatever the pod itself showed
@@ -97,7 +109,11 @@ ADR-0015 allows.
   not run again. When a repeat is placed, a node that carries notice, one
   declared `out-of-service`, and one that is not Ready under
   `node.kubernetes.io/unreachable` or `not-ready` (`NoExecute`) cannot take
-  the repeat and is kept off by name beside the lost nodes. A node that is
+  the repeat and is kept off by name beside the lost nodes. That holds for
+  a lost node too: when only lost nodes can take the repeat it is let back
+  onto those of them that can, and one that is being terminated, or cannot
+  take a step pod for another reason, is still kept off. Where the web may
+  not list nodes it reads the lost ones by name for this. A node that is
   Ready again under such a taint not yet lifted takes the repeat as it did
   before.
 - **The web watches no node.** It does not end a step's wait on notice. The
@@ -240,8 +256,14 @@ whole of this rests on the daemon's own stop and what the Node says then.
   the other nodes' notices; the missing ready label and the scheduler's own
   regard for the taint keep the repeat off them. The one read of the lost
   pod's node needs only `get`.
-- A daemon reads its Node about four times a minute, and reads a peer's
-  Node only during an evacuation, once per peer in five seconds.
+- A daemon reads its Node about four times a minute, patches it once in
+  five minutes when nothing changes, and reads a peer's Node only during an
+  evacuation, once per peer in five seconds.
+- An output that could not be mirrored in ordinary running is not tried
+  again until an evacuation: a notice, or the daemon's stop.
+- The metadata server is looked for three times when the daemon starts and
+  not again. A daemon whose network was not up by then watches no metadata
+  until it is restarted.
 - A daemon that starts asks the metadata server once before it labels its
   node, which can hold the label back by up to three seconds where nothing
   answers.
