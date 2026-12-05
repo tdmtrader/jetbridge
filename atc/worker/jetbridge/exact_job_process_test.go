@@ -8,7 +8,7 @@ package jetbridge
 // handler for its envelope with the token the TokenReview double binds to
 // the Job's pod, and the kubelet's part -- main terminating with the
 // launcher's record -- is a status update on the fake API. Everything the
-// ledger says is the real daemon's. A resource command's answer directory is
+// ledger says is the real artifact daemon's. A resource command's answer directory is
 // read through the web's real artifact wire client, from a transport that
 // plays the node's artifact daemon (answerDaemon).
 
@@ -939,7 +939,7 @@ var _ = Describe("An exact execution on the job step runtime", func() {
 	}
 
 	// outputSource is a Run's view of the node, as a web with no step in
-	// hand has it: mTLS to the node's daemon.
+	// hand has it: mTLS to the node's artifact daemon.
 	outputSource := func() *OutputSource {
 		endpoint, err := url.Parse(harness.Endpoint)
 		Expect(err).ToNot(HaveOccurred())
@@ -1714,7 +1714,12 @@ var _ = Describe("An exact execution on the job step runtime", func() {
 			Expect(err).ToNot(HaveOccurred())
 		}
 
-		BeforeEach(func() { setUp(db.ContainerTypeGet) })
+		BeforeEach(func() {
+			setUp(db.ContainerTypeGet)
+			budget, backoff := exactAnswerReadBudget, exactAnswerReadBackoff
+			exactAnswerReadBudget, exactAnswerReadBackoff = 2*time.Second, 10*time.Millisecond
+			DeferCleanup(func() { exactAnswerReadBudget, exactAnswerReadBackoff = budget, backoff })
+		})
 
 		DescribeTable("runs as a step Job: its log is the step's stderr, and its answer the step's stdout once the outcome is recorded",
 			func(kind db.ContainerType) {
@@ -1761,6 +1766,60 @@ var _ = Describe("An exact execution on the job step runtime", func() {
 
 			terminate(0, launcherRecord(0))
 			Expect(finish(done).err).ToNot(HaveOccurred())
+		})
+
+		// The outcome is durable and the read idempotent: an artifact daemon
+		// that is restarting does not error a step whose command succeeded.
+		It("asks again for an answer the artifact daemon failed to serve, and hands it over once", func() {
+			answers.failNext(2)
+			done := start()
+			Expect(fetch("tok-main")).To(Equal(http.StatusOK))
+			terminate(0, launcherRecord(0))
+			finished := finish(done)
+			Expect(finished.err).ToNot(HaveOccurred())
+			Expect(finished.result.ExitStatus).To(BeZero())
+			Expect(stdout.String()).To(Equal(resourceAnswer))
+			Expect(events.count("answer-read-failed")).To(Equal(2))
+			Expect(answers.reads()).To(Equal(1))
+			Expect(events.count("node-outcome")).To(Equal(1), "the outcome was recorded again for a repeated read")
+		})
+
+		It("errors the step once the answer has not been served for the whole of its budget", func() {
+			exactAnswerReadBudget = 200 * time.Millisecond
+			answers.failNext(1 << 20)
+			done := start()
+			Expect(fetch("tok-main")).To(Equal(http.StatusOK))
+			terminate(0, launcherRecord(0))
+			finished := finish(done)
+			Expect(finished.err).To(MatchError(errExactAnswerUnread))
+			Expect(finished.err).ToNot(MatchError(ErrExactOutcomeUnresolved))
+			Expect(events.count("answer-read-failed")).To(BeNumerically(">", 1), "the answer was asked for once")
+			Expect(stdout.String()).To(BeEmpty())
+			Expect(classify().Acknowledgement.Outcome.ExitCode).To(BeZero())
+		})
+
+		// The step's stdout is the resource protocol's one JSON document:
+		// half of one is worse than none.
+		It("hands the step nothing of an answer that broke off partway", func() {
+			exactAnswerReadBudget = 200 * time.Millisecond
+			answers.cutAnswers()
+			done := start()
+			Expect(fetch("tok-main")).To(Equal(http.StatusOK))
+			terminate(0, launcherRecord(0))
+			finished := finish(done)
+			Expect(finished.err).To(MatchError(errExactAnswerUnread))
+			Expect(events.count("answer-read-cut")).To(BeNumerically(">", 1), "a cut answer was not asked for again")
+			Expect(stdout.String()).To(BeEmpty(), "part of an answer reached the step's stdout")
+		})
+
+		It("hands a step that is not an exact execution nothing of an answer that broke off partway, either", func() {
+			answers.cutAnswers()
+			out := &lockedBuffer{}
+			process := &jobProcess{answer: true, storageBackend: answers.backend(clientset),
+				container: &Container{handle: "exact-job-handle"}, processIO: runtime.ProcessIO{Stdout: out}}
+			Expect(process.exposeAnswer(ctx, "node-1", 0)).To(HaveOccurred())
+			Expect(out.String()).To(BeEmpty(), "part of an answer reached the step's stdout")
+			Expect(events.count("answer-read-cut")).To(Equal(1), "the job runtime's own read was repeated")
 		})
 
 		It("reads no answer for a command that failed", func() {
@@ -1844,7 +1903,7 @@ var _ = Describe("An exact execution on the job step runtime", func() {
 			)
 
 			// The ledger has the outcome and the answer directory is gone (the
-			// node's daemon lost it, or the step directory was swept): the
+			// node's artifact daemon lost it, or the step directory was swept): the
 			// step errors, as on the exec runtime, and nothing is rewritten.
 			It("errors the step when the node holds the outcome and the answer is gone", func() {
 				admitOnly()
@@ -2136,7 +2195,7 @@ const resourceAnswer = `{"version":{"ref":"abc"},"metadata":[]}`
 
 // answerDaemon is a node's artifact daemon as the web reads a step's answer
 // directory from it: the directory's tar when it holds an answer, a 404 when
-// it does not. Everything else the web sends a daemon is accepted.
+// it does not. Everything else the web sends an artifact daemon is accepted.
 type answerDaemon struct {
 	log *eventLog
 	key string
@@ -2144,6 +2203,25 @@ type answerDaemon struct {
 	mu     sync.Mutex
 	answer *string
 	served int
+	// unreachable is how many of the next reads get no response at all.
+	unreachable int
+	// cut serves every answer short of the size its tar header declares: a
+	// connection that broke mid-answer.
+	cut bool
+}
+
+// failNext makes the next n reads of the answer fail with no response.
+func (daemon *answerDaemon) failNext(n int) {
+	daemon.mu.Lock()
+	defer daemon.mu.Unlock()
+	daemon.unreachable = n
+}
+
+// cutAnswers makes every answer served break off halfway.
+func (daemon *answerDaemon) cutAnswers() {
+	daemon.mu.Lock()
+	defer daemon.mu.Unlock()
+	daemon.cut = true
 }
 
 // hold puts answer in the step's answer directory.
@@ -2182,6 +2260,11 @@ func (daemon *answerDaemon) RoundTrip(request *http.Request) (*http.Response, er
 	}
 	daemon.mu.Lock()
 	defer daemon.mu.Unlock()
+	if daemon.unreachable > 0 {
+		daemon.unreachable--
+		daemon.log.add("answer-read-failed")
+		return nil, errors.New("connection refused")
+	}
 	if daemon.answer == nil {
 		return respond(http.StatusNotFound, []byte("no such artifact"))
 	}
@@ -2195,6 +2278,11 @@ func (daemon *answerDaemon) RoundTrip(request *http.Request) (*http.Response, er
 	}
 	if err := archive.Close(); err != nil {
 		return nil, err
+	}
+	if daemon.cut {
+		daemon.log.add("answer-read-cut")
+		half := directory.Bytes()[:512+len(*daemon.answer)/2]
+		return respond(http.StatusOK, half)
 	}
 	daemon.served++
 	daemon.log.add("answer-read")

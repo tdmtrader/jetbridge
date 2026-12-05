@@ -286,10 +286,9 @@ func TestWebDaemonAddress_OtherWebCallsUsePodIP(t *testing.T) {
 	})
 	t.Run("job-answer", func(t *testing.T) {
 		f := newDaemonAddressFixture(t)
-		var stdout bytes.Buffer
-		p := &jobProcess{storageBackend: f.backend, container: &Container{handle: "step"}, processIO: runtime.ProcessIO{Stdout: &stdout}}
-		if err := p.readAnswer(context.Background(), addressNode); err != nil || stdout.String() != "payload" {
-			t.Fatalf("readAnswer: stdout=%q err=%v", stdout.String(), err)
+		p := &jobProcess{storageBackend: f.backend, container: &Container{handle: "step"}}
+		if answer, err := p.readAnswer(context.Background(), addressNode); err != nil || string(answer) != "payload" {
+			t.Fatalf("readAnswer: answer=%q err=%v", answer, err)
 		}
 	})
 	t.Run("reaper", func(t *testing.T) {

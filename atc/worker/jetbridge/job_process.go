@@ -587,51 +587,85 @@ func (p *jobProcess) commandLogWriter() io.Writer {
 // exposeAnswer hands the step a resource command's answer once the command
 // has exited with exit, on the node it ran on. Only a successful command's
 // answer is read: that is the only one the resource protocol parses. A task
-// has none.
+// has none. The answer is read whole before any of it is written, so the
+// step's stdout holds all of it or none of it.
 func (p *jobProcess) exposeAnswer(ctx context.Context, nodeName string, exit int) error {
-	if !p.answer || p.processIO.Stdout == nil || exit != 0 {
+	if !p.expectsAnswer(exit) {
 		return nil
 	}
-	return p.readAnswer(ctx, nodeName)
+	answer, err := p.readAnswer(ctx, nodeName)
+	if err != nil {
+		return err
+	}
+	return p.writeAnswer(answer)
 }
 
+// expectsAnswer reports whether a command that exited with exit has an answer
+// the step is to be handed.
+func (p *jobProcess) expectsAnswer(exit int) bool {
+	return p.answer && p.processIO.Stdout != nil && exit == 0
+}
+
+// writeAnswer writes a whole answer to the step's stdout, once.
+func (p *jobProcess) writeAnswer(answer []byte) error {
+	if _, err := p.processIO.Stdout.Write(answer); err != nil {
+		return fmt.Errorf("handing the resource command's answer to the step: %w", err)
+	}
+	return nil
+}
+
+// errAnswerAbsent is an answer directory that was read and holds no answer the
+// step can be given: the artifact daemon has no such directory, the directory
+// has no answer file, or the answer is over the bound. Reading again finds the
+// same, where a failure to read may not.
+var errAnswerAbsent = errors.New("the answer directory holds no answer")
+
 // readAnswer reads the resource command's stdout from the step's answer
-// directory on the node it ran on, through that node's artifact daemon, and
-// hands it to the step as its stdout.
-func (p *jobProcess) readAnswer(ctx context.Context, nodeName string) error {
+// directory on the node it ran on, through that node's artifact daemon. The
+// answer is the resource protocol's -- a version and its metadata -- and is
+// bounded as the exec runtime's journaled answer is (exactStdoutLimit); it is
+// returned whole or not at all.
+func (p *jobProcess) readAnswer(ctx context.Context, nodeName string) ([]byte, error) {
 	backend, ok := p.storageBackend.(*DaemonSetBackend)
 	if !ok || backend == nil {
-		return errors.New("job step runtime: a resource command's answer needs the artifact daemon")
+		return nil, errors.New("job step runtime: a resource command's answer needs the artifact daemon")
 	}
 	host, err := daemonAddress(ctx, nodeName, backend.daemonClient, backend.nodeIPResolver)
 	if err != nil {
-		return fmt.Errorf("resolving the node that holds the step's answer: %w", err)
+		return nil, fmt.Errorf("resolving the node that holds the step's answer: %w", err)
 	}
 	body, err := backend.wire.StreamOut(ctx, host, stepAnswerKey(p.container.stepDirectory()))
 	if err != nil {
 		if errors.Is(err, artifactwire.ErrNotFound) {
-			return fmt.Errorf("the resource command's answer was not found on node %s", nodeName)
+			return nil, fmt.Errorf("%w: it was not found on node %s", errAnswerAbsent, nodeName)
 		}
-		return fmt.Errorf("reading the resource command's answer: %w", err)
+		return nil, fmt.Errorf("reading the resource command's answer: %w", err)
 	}
 	defer body.Close()
 	reader := tar.NewReader(body)
 	for {
 		header, err := reader.Next()
 		if errors.Is(err, io.EOF) {
-			return errors.New("the resource command wrote no answer")
+			return nil, fmt.Errorf("%w: the resource command wrote none", errAnswerAbsent)
 		}
 		if err != nil {
-			return fmt.Errorf("reading the resource command's answer: %w", err)
+			return nil, fmt.Errorf("reading the resource command's answer: %w", err)
 		}
 		if header.Typeflag != tar.TypeReg || tarEntryBase(header.Name) != answerFile {
 			continue
 		}
 		if header.Size > exactStdoutLimit {
-			return fmt.Errorf("the resource command's answer is %d bytes, above the %d byte limit", header.Size, exactStdoutLimit)
+			return nil, fmt.Errorf("%w: the resource command's answer is %d bytes, above the %d byte limit",
+				errAnswerAbsent, header.Size, exactStdoutLimit)
 		}
-		_, err = io.Copy(p.processIO.Stdout, io.LimitReader(reader, exactStdoutLimit+1))
-		return err
+		answer, err := io.ReadAll(io.LimitReader(reader, exactStdoutLimit))
+		if err != nil {
+			return nil, fmt.Errorf("reading the resource command's answer: %w", err)
+		}
+		if int64(len(answer)) != header.Size {
+			return nil, fmt.Errorf("reading the resource command's answer: %d of its %d bytes arrived", len(answer), header.Size)
+		}
+		return answer, nil
 	}
 }
 
