@@ -112,6 +112,11 @@ func repeatInterruptedRuns(
 		if repeat > 0 && errors.Is(err, runtime.ErrNeverRepeated) {
 			return ok, &InterruptedStepError{interruption: last, outcome: "the step is not run again", cause: err}
 		}
+		// The repeat was not started: the earlier run could not be shown to
+		// be dead, or no node can take the repeat. The cause says which.
+		if repeat > 0 && errors.Is(err, runtime.ErrRepeatNotStarted) {
+			return ok, &InterruptedStepError{interruption: last, outcome: "the step was not run again", cause: err}
+		}
 		var interruption runtime.InterruptionError
 		if !errors.As(err, &interruption) {
 			return ok, err

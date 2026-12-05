@@ -56,3 +56,10 @@ var ErrInputLost = errors.New("an input is no longer readable")
 // asked to repeat a step it must never run again in place: a Run's exact
 // execution, whose lost outcome stays unresolved.
 var ErrNeverRepeated = errors.New("an exact execution is never run again in place")
+
+// ErrRepeatNotStarted is in the chain of the error a runtime returns when a
+// repeat could not be started at all: the earlier run could not be shown to
+// be dead, what it left could not be removed, or no node can take the repeat.
+// Nothing of the repeat ran. The step ends with the interruption that asked
+// for the repeat still its cause.
+var ErrRepeatNotStarted = errors.New("the step could not be run again")

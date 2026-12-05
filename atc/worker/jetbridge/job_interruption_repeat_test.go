@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -21,7 +22,10 @@ import (
 	discoveryv1 "k8s.io/api/discovery/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	k8sruntime "k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/concourse/concourse/atc/db"
 	"github.com/concourse/concourse/atc/runtime"
@@ -32,6 +36,14 @@ func init() { interruptedRunGrace = 300 * time.Millisecond }
 
 func repeatOf(number int, lost ...string) *runtime.Repeat {
 	return &runtime.Repeat{Number: number, ID: fmt.Sprintf("run-%d", number), LostNodes: lost}
+}
+
+// readyNode is a Node object that is there and Ready.
+func readyNode(name string, labels map[string]string) *corev1.Node {
+	return &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Labels: labels},
+		Status:     corev1.NodeStatus{Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}},
+	}
 }
 
 // excludedNodes are the nodes a pod spec's required node affinity keeps it
@@ -355,11 +367,12 @@ func TestARepeatAfterAWebRestartReplacesADeadJobOfTheSameNumber(t *testing.T) {
 	}
 }
 
-// A pod that was deleted on a node that is still there may be running its
-// command through its termination grace. The repeat waits for it to go, and
-// only then, when it has not gone, removes it outright: a pod on a dead node
-// never goes on its own.
-func TestARepeatWaitsForTheLostRunsPodAndThenRemovesIt(t *testing.T) {
+// The repeat runs only when the earlier run is known to be dead: its pod is
+// terminal, or its pod left the API by an ordinary deletion, which the
+// kubelet confirms, or its node no longer exists. A pod that is only being
+// deleted, on a node that is still there, may be running its command: nothing
+// forces it away and nothing is run beside it.
+func TestARepeatRunsOnlyWhenTheEarlierRunIsKnownDead(t *testing.T) {
 	ctx := context.Background()
 	lostPod := func(name string) *corev1.Pod {
 		pod := terminatedJobPod("lost-pod", 0)
@@ -370,44 +383,119 @@ func TestARepeatWaitsForTheLostRunsPodAndThenRemovesIt(t *testing.T) {
 		pod.DeletionTimestamp = &deleting
 		return pod
 	}
-
-	t.Run("a pod that never goes is removed after the grace", func(t *testing.T) {
-		clientset := fake.NewSimpleClientset()
+	// forced are the pods deleted with no grace.
+	watchForced := func(clientset *fake.Clientset) *[]string {
+		var forced []string
+		clientset.PrependReactor("delete", "pods", func(action k8stesting.Action) (bool, k8sruntime.Object, error) {
+			deletion := action.(k8stesting.DeleteActionImpl)
+			if grace := deletion.DeleteOptions.GracePeriodSeconds; grace != nil && *grace == 0 {
+				forced = append(forced, deletion.Name)
+			}
+			return false, nil, nil
+		})
+		return &forced
+	}
+	prepare := func(t *testing.T, clientset *fake.Clientset, pod func(string) *corev1.Pod) (*Container, time.Duration, error) {
+		t.Helper()
 		container := jobRuntimeContainer(t, clientset, db.ContainerTypeTask, runtime.ContainerSpec{Dir: "/d", Repeat: repeatOf(1, "node-1")})
-		if _, err := clientset.CoreV1().Pods("test-ns").Create(ctx, lostPod(container.podName), metav1.CreateOptions{}); err != nil {
+		if _, err := clientset.CoreV1().Pods("test-ns").Create(ctx, pod(container.podName), metav1.CreateOptions{}); err != nil {
 			t.Fatal(err)
 		}
 		started := time.Now()
-		if err := container.prepareRepeat(ctx); err != nil {
-			t.Fatalf("prepareRepeat: %v", err)
-		}
-		if waited := time.Since(started); waited < interruptedRunGrace {
-			t.Errorf("the pod was removed after %s, before its grace of %s: its command may still have been running", waited, interruptedRunGrace)
-		}
-		if _, err := clientset.CoreV1().Pods("test-ns").Get(ctx, "lost-pod", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
-			t.Errorf("the lost run's pod is still there (%v)", err)
-		}
-	})
+		err := container.prepareRepeat(ctx)
+		return container, time.Since(started), err
+	}
+	podIsThere := func(clientset *fake.Clientset) bool {
+		_, err := clientset.CoreV1().Pods("test-ns").Get(ctx, "lost-pod", metav1.GetOptions{})
+		return err == nil
+	}
 
-	t.Run("a pod that is already terminal is removed at once", func(t *testing.T) {
-		clientset := fake.NewSimpleClientset()
-		container := jobRuntimeContainer(t, clientset, db.ContainerTypeTask, runtime.ContainerSpec{Dir: "/d", Repeat: repeatOf(1, "node-1")})
-		pod := lostPod(container.podName)
-		pod.Status.Phase = corev1.PodFailed
-		if _, err := clientset.CoreV1().Pods("test-ns").Create(ctx, pod, metav1.CreateOptions{}); err != nil {
-			t.Fatal(err)
-		}
-		started := time.Now()
-		if err := container.prepareRepeat(ctx); err != nil {
+	t.Run("a terminal pod has no command left and is removed at once", func(t *testing.T) {
+		clientset := fake.NewSimpleClientset(readyNode("node-1", nil), readyNode("node-2", nil))
+		_, waited, err := prepare(t, clientset, func(name string) *corev1.Pod {
+			pod := lostPod(name)
+			pod.Status.Phase = corev1.PodFailed
+			return pod
+		})
+		if err != nil {
 			t.Fatalf("prepareRepeat: %v", err)
 		}
-		if waited := time.Since(started); waited >= interruptedRunGrace {
+		if waited >= interruptedRunGrace {
 			t.Errorf("a terminal pod was waited on for %s", waited)
 		}
-		if _, err := clientset.CoreV1().Pods("test-ns").Get(ctx, "lost-pod", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
-			t.Errorf("the lost run's pod is still there (%v)", err)
+		if podIsThere(clientset) {
+			t.Error("the terminal pod is still there")
 		}
 	})
+
+	t.Run("a pod that leaves the API by its ordinary deletion is dead, and nothing forces it", func(t *testing.T) {
+		clientset := fake.NewSimpleClientset(readyNode("node-1", nil), readyNode("node-2", nil))
+		forced := watchForced(clientset)
+		go func() {
+			// The kubelet confirms the termination; the API server removes the pod.
+			time.Sleep(interruptedRunGrace / 3)
+			_ = clientset.Tracker().Delete(schema.GroupVersionResource{Version: "v1", Resource: "pods"}, "test-ns", "lost-pod")
+		}()
+		_, waited, err := prepare(t, clientset, lostPod)
+		if err != nil {
+			t.Fatalf("prepareRepeat: %v", err)
+		}
+		if waited >= interruptedRunGrace {
+			t.Errorf("the repeat waited %s, the whole grace, for a pod that had gone", waited)
+		}
+		if len(*forced) != 0 {
+			t.Errorf("pods %v were deleted with no grace", *forced)
+		}
+	})
+
+	t.Run("a pod whose node no longer exists is dead, and the orphan is removed", func(t *testing.T) {
+		clientset := fake.NewSimpleClientset(readyNode("node-2", nil))
+		forced := watchForced(clientset)
+		_, waited, err := prepare(t, clientset, lostPod)
+		if err != nil {
+			t.Fatalf("prepareRepeat: %v", err)
+		}
+		if waited >= interruptedRunGrace {
+			t.Errorf("the repeat waited %s for a pod on a node that is gone", waited)
+		}
+		if len(*forced) != 1 || podIsThere(clientset) {
+			t.Errorf("forced %v, pod still there %v; want the orphan removed with no grace", *forced, podIsThere(clientset))
+		}
+	})
+
+	t.Run("a pod still there on a node that still exists is not forced away, and the step is not run again", func(t *testing.T) {
+		clientset := fake.NewSimpleClientset(readyNode("node-1", nil), readyNode("node-2", nil))
+		forced := watchForced(clientset)
+		_, waited, err := prepare(t, clientset, lostPod)
+		if !errors.Is(err, runtime.ErrRepeatNotStarted) {
+			t.Fatalf("prepareRepeat = %v, want an error that is runtime.ErrRepeatNotStarted", err)
+		}
+		for _, want := range []string{"node-1", "still exists", "may still be running"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("the refusal %q does not say %q", err, want)
+			}
+		}
+		if waited < interruptedRunGrace {
+			t.Errorf("the repeat was refused after %s, before the wait of %s", waited, interruptedRunGrace)
+		}
+		if len(*forced) != 0 || !podIsThere(clientset) {
+			t.Errorf("forced %v, pod still there %v; want the pod left alone", *forced, podIsThere(clientset))
+		}
+	})
+}
+
+// Any failure to prepare a repeat is one the engine can tell: the repeat was
+// not started, and the step ends with its interruption.
+func TestARepeatThatCannotBePreparedSaysItWasNotStarted(t *testing.T) {
+	clientset := fake.NewSimpleClientset()
+	clientset.PrependReactor("get", "jobs", func(k8stesting.Action) (bool, k8sruntime.Object, error) {
+		return true, nil, errors.New("the API server is away")
+	})
+	container := jobRuntimeContainer(t, clientset, db.ContainerTypeTask, runtime.ContainerSpec{Dir: "/d", Repeat: repeatOf(1, "node-1")})
+	err := container.prepareRepeat(context.Background())
+	if !errors.Is(err, runtime.ErrRepeatNotStarted) || !strings.Contains(err.Error(), "the API server is away") {
+		t.Fatalf("prepareRepeat = %v, want runtime.ErrRepeatNotStarted carrying the cause", err)
+	}
 }
 
 // The repeat's pod is on another node, where its fetch init asks for the

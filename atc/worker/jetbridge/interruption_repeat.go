@@ -9,9 +9,11 @@ package jetbridge
 // new Job or pause pod, and the outputs recorded are the new run's. This is
 // the only path that removes a pod whose command had started so that the
 // command can be run again, and it is taken only for a container whose spec
-// carries a Repeat: a task, a get or a check the engine decided to repeat. It
-// loosens nothing for recreatePausePod, which still refuses once the exec
-// transport has carried a byte.
+// carries a Repeat: a task, a get, a put or a check the engine decided to
+// repeat. It removes that pod by force only once the earlier run is known
+// dead (awaitInterruptedPodDead), and it loosens nothing for
+// recreatePausePod, which still refuses once the exec transport has carried a
+// byte.
 
 import (
 	"context"
@@ -39,15 +41,14 @@ const repeatLabelKey = "concourse.ci/interruption-repeat"
 // and a dead Job labelled repeat 1 is not its repeat 1.
 const repeatIDLabelKey = "concourse.ci/interruption-repeat-id"
 
-// interruptedRunGrace is how long a repeat waits for the lost run's pod to
-// go before removing it outright. A pod that was deleted on a node that is
-// still there may run its command through its termination grace, and the
-// repeat does not start beside it; a pod on a node that is gone never goes.
-// A variable so a test can shorten it.
+// interruptedRunGrace is how long a repeat waits for the earlier run to be
+// known dead (awaitInterruptedPodDead). A pod that was deleted on a node that
+// is still there may run its command through its termination grace. A
+// variable so a test can shorten it.
 var interruptedRunGrace = time.Duration(stepJobTerminationGrace+15) * time.Second
 
-// interruptedRunRemoval bounds the wait for a pod removed outright to leave
-// the API.
+// interruptedRunRemoval bounds the wait for a dead pod removed outright to
+// leave the API.
 const interruptedRunRemoval = 30 * time.Second
 
 // staleStepDirBudget bounds the request that removes the lost run's step
@@ -55,7 +56,9 @@ const interruptedRunRemoval = 30 * time.Second
 const staleStepDirBudget = 5 * time.Second
 
 // prepareRepeat disposes of what the step's lost run left and decides which
-// nodes the repeat's pod is kept off. It does nothing for a first run.
+// nodes the repeat's pod is kept off. It does nothing for a first run. Every
+// error it returns but the refusal of an exact execution is a
+// runtime.ErrRepeatNotStarted: nothing of the repeat ran.
 func (c *Container) prepareRepeat(ctx context.Context) error {
 	repeat := c.containerSpec.Repeat
 	if repeat == nil {
@@ -68,11 +71,18 @@ func (c *Container) prepareRepeat(ctx context.Context) error {
 		"handle": c.handle, "repeat": repeat.Number, "repeat-id": repeat.ID, "lost-nodes": repeat.LostNodes,
 	})
 	if err := c.discardInterruptedRun(ctx, logger); err != nil {
-		return fmt.Errorf("removing the step's lost run before running it again: %w", err)
+		return repeatNotStarted(err)
 	}
 	c.removeStaleStepDirs(ctx, logger)
 	c.excludedNodes = c.nodesToKeepOff(ctx, logger)
 	return nil
+}
+
+func repeatNotStarted(err error) error {
+	if errors.Is(err, runtime.ErrRepeatNotStarted) {
+		return err
+	}
+	return fmt.Errorf("%w: %w", runtime.ErrRepeatNotStarted, err)
 }
 
 // ownRepeat reports whether a Job or pod carrying labels was made by this
@@ -83,8 +93,8 @@ func (c *Container) ownRepeat(labels map[string]string) bool {
 }
 
 // discardInterruptedRun deletes the Job (job step runtime) or the pause pod
-// (exec step runtime) of the step's earlier run and waits for its pod to be
-// gone.
+// (exec step runtime) of the step's earlier run, by an ordinary deletion, and
+// waits until that run is known dead.
 func (c *Container) discardInterruptedRun(ctx context.Context, logger lager.Logger) error {
 	pods := c.clientset.CoreV1().Pods(c.config.Namespace)
 
@@ -94,7 +104,7 @@ func (c *Container) discardInterruptedRun(ctx context.Context, logger lager.Logg
 		switch {
 		case apierrors.IsNotFound(err):
 		case err != nil:
-			return fmt.Errorf("reading the step job: %w", err)
+			return fmt.Errorf("reading the step job of the earlier run: %w", err)
 		case c.ownRepeat(job.Labels):
 			return nil
 		default:
@@ -105,7 +115,7 @@ func (c *Container) discardInterruptedRun(ctx context.Context, logger lager.Logg
 		}
 		listed, err := pods.List(ctx, metav1.ListOptions{LabelSelector: jobNameLabelKey + "=" + c.podName})
 		if err != nil {
-			return fmt.Errorf("listing the step job's pods: %w", err)
+			return fmt.Errorf("listing the pods of the earlier run: %w", err)
 		}
 		for _, pod := range listed.Items {
 			if !c.ownRepeat(pod.Labels) {
@@ -118,31 +128,52 @@ func (c *Container) discardInterruptedRun(ctx context.Context, logger lager.Logg
 		case apierrors.IsNotFound(err):
 			return nil
 		case err != nil:
-			return fmt.Errorf("reading the step's pod: %w", err)
+			return fmt.Errorf("reading the pod of the earlier run: %w", err)
 		case c.ownRepeat(pod.Labels):
 			return nil
-		}
-		logger.Info("deleting-interrupted-pause-pod", lager.Data{"pod": pod.Name, "phase": string(pod.Status.Phase)})
-		uid := pod.UID
-		err = pods.Delete(ctx, pod.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid}})
-		if err != nil && !apierrors.IsNotFound(err) && !apierrors.IsConflict(err) {
-			return fmt.Errorf("deleting the step's pod: %w", err)
 		}
 		left = append(left, *pod)
 	}
 
 	for i := range left {
-		if err := c.awaitInterruptedPodGone(ctx, logger, &left[i]); err != nil {
+		// An ordinary deletion: the pod leaves the API only once its kubelet
+		// has confirmed its containers ended. A Job's pods are deleted this
+		// way by the Job's deletion; one the Job no longer owns is not.
+		if left[i].DeletionTimestamp == nil {
+			logger.Info("deleting-interrupted-pod", lager.Data{"pod": left[i].Name, "phase": string(left[i].Status.Phase)})
+			uid := left[i].UID
+			err := pods.Delete(ctx, left[i].Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid}})
+			if err != nil && !apierrors.IsNotFound(err) && !apierrors.IsConflict(err) {
+				return fmt.Errorf("deleting pod %s of the earlier run: %w", left[i].Name, err)
+			}
+		}
+		if err := c.awaitInterruptedPodDead(ctx, logger, &left[i]); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// awaitInterruptedPodGone waits for one pod of the lost run to leave the API.
-// A pod that is terminal has no command left and is removed at once; any
-// other is given interruptedRunGrace to end, and then removed with no grace.
-func (c *Container) awaitInterruptedPodGone(ctx context.Context, logger lager.Logger, lost *corev1.Pod) error {
+// awaitInterruptedPodDead returns once one pod of the earlier run is known
+// dead, so that the repeat is a second command and never a second copy of a
+// live one. An interruption says the pod was being taken, not that its
+// command has ended: a pod being deleted on a node that stopped answering is
+// an interruption while its command still runs. The earlier run is known
+// dead only when
+//
+//   - its pod is terminal (Succeeded or Failed): no container of it runs; or
+//   - its pod has left the API. It was deleted without force, and such a
+//     deletion completes only when the pod's kubelet confirms the containers
+//     ended; or
+//   - its Node object no longer exists (or it was never bound to one): there
+//     is no kubelet to run it.
+//
+// In the first and the last case what is left is an object, and it is removed
+// with no grace. Otherwise the pod is waited on for interruptedRunGrace, and
+// if none of the three came true it is left as it is, never forced, and the
+// repeat is refused: the node still exists and may still be running the
+// command.
+func (c *Container) awaitInterruptedPodDead(ctx context.Context, logger lager.Logger, lost *corev1.Pod) error {
 	pods := c.clientset.CoreV1().Pods(c.config.Namespace)
 	graceEnds := time.Now().Add(interruptedRunGrace)
 	var removalEnds time.Time
@@ -152,24 +183,34 @@ func (c *Container) awaitInterruptedPodGone(ctx context.Context, logger lager.Lo
 			return nil
 		}
 		if err != nil {
-			return fmt.Errorf("waiting for pod %s of the lost run to go: %w", lost.Name, err)
+			return fmt.Errorf("waiting for pod %s of the earlier run to end: %w", lost.Name, err)
 		}
-		terminal := pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed
-		if removalEnds.IsZero() && (terminal || time.Now().After(graceEnds)) {
-			logger.Info("removing-interrupted-pod", lager.Data{"pod": pod.Name, "node": pod.Spec.NodeName, "phase": string(pod.Status.Phase)})
-			noGrace := int64(0)
-			uid := pod.UID
-			err := pods.Delete(ctx, pod.Name, metav1.DeleteOptions{
-				GracePeriodSeconds: &noGrace, Preconditions: &metav1.Preconditions{UID: &uid},
-			})
-			if err != nil && !apierrors.IsNotFound(err) && !apierrors.IsConflict(err) {
-				return fmt.Errorf("removing pod %s of the lost run: %w", lost.Name, err)
+		if removalEnds.IsZero() {
+			dead, why, err := c.podKnownDead(ctx, pod)
+			if err != nil {
+				return err
 			}
-			removalEnds = time.Now().Add(interruptedRunRemoval)
-			continue
-		}
-		if !removalEnds.IsZero() && time.Now().After(removalEnds) {
-			return fmt.Errorf("pod %s of the lost run is still present %s after its removal", lost.Name, interruptedRunRemoval)
+			if dead {
+				logger.Info("removing-dead-interrupted-pod", lager.Data{"pod": pod.Name, "node": pod.Spec.NodeName, "why": why})
+				noGrace := int64(0)
+				uid := pod.UID
+				err := pods.Delete(ctx, pod.Name, metav1.DeleteOptions{
+					GracePeriodSeconds: &noGrace, Preconditions: &metav1.Preconditions{UID: &uid},
+				})
+				if err != nil && !apierrors.IsNotFound(err) && !apierrors.IsConflict(err) {
+					return fmt.Errorf("removing pod %s of the earlier run: %w", lost.Name, err)
+				}
+				removalEnds = time.Now().Add(interruptedRunRemoval)
+				continue
+			}
+			if time.Now().After(graceEnds) {
+				logger.Info("interrupted-pod-may-be-alive", lager.Data{"pod": pod.Name, "node": pod.Spec.NodeName, "phase": string(pod.Status.Phase)})
+				return fmt.Errorf("%w: pod %s of the earlier run has not ended after %s and its node %s still exists: "+
+					"the node may still be running the command, so the pod is left as it is and nothing is run beside it",
+					runtime.ErrRepeatNotStarted, pod.Name, interruptedRunGrace, pod.Spec.NodeName)
+			}
+		} else if time.Now().After(removalEnds) {
+			return fmt.Errorf("pod %s of the earlier run is still present %s after its removal", lost.Name, interruptedRunRemoval)
 		}
 		select {
 		case <-ctx.Done():
@@ -177,6 +218,24 @@ func (c *Container) awaitInterruptedPodGone(ctx context.Context, logger lager.Lo
 		case <-time.After(100 * time.Millisecond):
 		}
 	}
+}
+
+// podKnownDead reports whether no container of pod can be running, and why.
+func (c *Container) podKnownDead(ctx context.Context, pod *corev1.Pod) (bool, string, error) {
+	if pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
+		return true, "the pod is terminal", nil
+	}
+	if pod.Spec.NodeName == "" {
+		return true, "the pod was never bound to a node", nil
+	}
+	_, err := c.clientset.CoreV1().Nodes().Get(ctx, pod.Spec.NodeName, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return true, "the pod's node no longer exists", nil
+	}
+	if err != nil {
+		return false, "", fmt.Errorf("reading node %s of the earlier run's pod %s: %w", pod.Spec.NodeName, pod.Name, err)
+	}
+	return false, "", nil
 }
 
 // removeStaleStepDirs asks the artifact daemon of each lost node, if it still
