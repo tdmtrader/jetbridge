@@ -82,6 +82,25 @@ func repeatInterruptedRuns(
 	// lost is the node of each interrupted run, "" where it was never learned.
 	var lost []string
 	var last runtime.InterruptionError
+	// lastErr is the error last came in, which knows how to show the run it
+	// took dead (runtime.ConfirmLostRunDead).
+	var lastErr error
+	// besideLost is cause, the reason a repeat ended before it ran, once the
+	// run before it is known dead. The runtime shows that when it sets the
+	// repeat up; a repeat that ended earlier -- on a config file or an image
+	// lost with the node -- never got there, and its build would be rerun
+	// beside a pod nobody asked about.
+	besideLost := func(cause error) error {
+		// A cause that already says the run may be alive has asked, and
+		// waited its time.
+		if lastErr == nil || errors.Is(cause, runtime.ErrEarlierRunMayBeAlive) {
+			return cause
+		}
+		if alive := runtime.ConfirmLostRunDead(ctx, lastErr); alive != nil {
+			return fmt.Errorf("%w; %w", cause, alive)
+		}
+		return cause
+	}
 	for repeat := 0; ; repeat++ {
 		runCtx := ctx
 		if repeat > 0 {
@@ -99,6 +118,9 @@ func repeatInterruptedRuns(
 		// A step this one ran inside itself already spent its repeats.
 		var ended *InterruptedStepError
 		if errors.As(err, &ended) {
+			if checked := besideLost(err); checked != err {
+				return ok, &InterruptedStepError{interruption: last, outcome: "the step was not run again", cause: checked}
+			}
 			return ok, err
 		}
 		if repeat > 0 && errors.Is(err, runtime.ErrInputLost) {
@@ -106,22 +128,23 @@ func repeatInterruptedRuns(
 				interruption: last,
 				outcome: "the step could not be run again because an input it reads was lost with " +
 					nodeList(lost[len(lost)-1:]),
-				cause: err,
+				cause: besideLost(err),
 			}
 		}
 		if repeat > 0 && errors.Is(err, runtime.ErrNeverRepeated) {
-			return ok, &InterruptedStepError{interruption: last, outcome: "the step is not run again", cause: err}
+			return ok, &InterruptedStepError{interruption: last, outcome: "the step is not run again", cause: besideLost(err)}
 		}
 		// The repeat was not started: the earlier run could not be shown to
 		// be dead, or no node can take the repeat. The cause says which.
 		if repeat > 0 && errors.Is(err, runtime.ErrRepeatNotStarted) {
-			return ok, &InterruptedStepError{interruption: last, outcome: "the step was not run again", cause: err}
+			return ok, &InterruptedStepError{interruption: last, outcome: "the step was not run again", cause: besideLost(err)}
 		}
 		var interruption runtime.InterruptionError
 		if !errors.As(err, &interruption) {
 			return ok, err
 		}
 		last = interruption
+		lastErr = err
 		lost = append(lost, interruption.Interruption().Node)
 		if repeat == InterruptionRepeats {
 			// No repeat follows to show this last run dead.
