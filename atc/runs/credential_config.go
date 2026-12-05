@@ -22,6 +22,12 @@ type CredentialTransport interface {
 		runID int, lifetime time.Duration, credential []byte) error
 }
 
+// MaxCredentialSessionLifetime is the longest a Pod handed a credential may
+// live from its start: a worker's two-minute wait for its handoff and the
+// thirty minutes of the longest provider session. A handoff configured with
+// more is refused before anything is claimed.
+const MaxCredentialSessionLifetime = 32 * time.Minute
+
 // CredentialHandoffConfig is trusted startup configuration, never request data.
 type CredentialHandoffConfig struct {
 	Transport CredentialTransport

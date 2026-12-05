@@ -84,7 +84,7 @@ func (a *admitter) HandoffCredentials(ctx context.Context, ref TemplateRef, prin
 		return target.RunCredentialSession, err
 	}
 	config := a.credentialHandoff
-	if config.Transport == nil || config.Lifetime <= 0 || config.Lifetime > 32*time.Minute {
+	if config.Transport == nil || config.Lifetime <= 0 || config.Lifetime > MaxCredentialSessionLifetime {
 		return target.RunCredentialSession, ErrCredentialDelivery
 	}
 	data, err := io.ReadAll(io.LimitReader(input, 65537))
