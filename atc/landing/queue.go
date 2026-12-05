@@ -126,7 +126,7 @@ func (e *Engine) settle(ctx context.Context, queue db.LandingQueue, intent db.La
 }
 
 func (e *Engine) settleCompose(ctx context.Context, queue db.LandingQueue, intent db.LandingIntent) (bool, error) {
-	status, found, err := e.status(intent.ComposeRunID)
+	status, lost, found, err := e.statusAndInterruption(intent.ComposeRunID)
 	if err != nil {
 		return true, err
 	}
@@ -139,9 +139,52 @@ func (e *Engine) settleCompose(ctx context.Context, queue db.LandingQueue, inten
 		return e.admitGates(ctx, queue, intent)
 	case status == atc.RunStatusSucceeded:
 		return e.admitLand(ctx, queue, intent)
+	case status == atc.RunStatusErrored && lost != nil:
+		return e.composeInterrupted(ctx, intent, *lost)
 	default:
 		return e.eject(ctx, intent, fmt.Sprintf("compose Run %d %s", intent.ComposeRunID, status))
 	}
+}
+
+// composeInterrupted settles a candidate whose compose Run was interrupted
+// (atc.RunInterruption). A compose Run changes nothing outside itself: it
+// reads the trunk and the submit ref and publishes a composition. So the
+// entry is composed again, another compose Run in place of the lost one, at
+// most atc.InterruptedRunReadmissions times for the entry, and is not
+// ejected for a node it happened to be on.
+//
+// A Run that left a lost run possibly alive is not composed beside: the
+// queue is paused naming it, and the entry is composed again when a person
+// resumes the queue. With the entry's budget spent, or a compose template
+// whose job says repeat_on_node_loss: false, the entry is ejected, as it is
+// for any compose Run that did not succeed.
+func (e *Engine) composeInterrupted(ctx context.Context, intent db.LandingIntent, lost atc.RunInterruption) (bool, error) {
+	entry, err := e.Queues.Entry(ctx, intent.EntryRowID)
+	if err != nil {
+		return true, err
+	}
+	was := fmt.Sprintf("compose Run %d was lost with %s", intent.ComposeRunID, lostWith(lost))
+	switch {
+	case lost.LostRunMayBeAlive:
+		reason := fmt.Sprintf("%s; nothing is composed in its place: %s, so the queue is paused", was, lost.NotRepeated)
+		e.Logger.Info("landing-compose-held", lager.Data{"entry": entry.EntryID, "reason": reason})
+		// Reported as still open, so that this pass, which read the queue
+		// before it was paused, composes nothing after it.
+		return e.inTx(ctx, intent, func(tx db.Tx, intent db.LandingIntent) (bool, error) {
+			_, err := e.Queues.HoldCompose(ctx, tx, intent, reason)
+			return true, err
+		})
+	case lost.NotRepeated != "":
+		return e.eject(ctx, intent, fmt.Sprintf("%s; it is not composed again on that account: %s", was, lost.NotRepeated))
+	case entry.ComposeInterruptions >= atc.InterruptedRunReadmissions:
+		return e.eject(ctx, intent, fmt.Sprintf("%s; %d compose Runs were already admitted in place of interrupted ones", was, entry.ComposeInterruptions))
+	}
+	reason := fmt.Sprintf("%s; composing again in its place (%d of %d)", was, entry.ComposeInterruptions+1, atc.InterruptedRunReadmissions)
+	e.Logger.Info("landing-compose-readmitted", lager.Data{"entry": entry.EntryID, "reason": reason})
+	return e.inTx(ctx, intent, func(tx db.Tx, intent db.LandingIntent) (bool, error) {
+		_, err := e.Queues.ReadmitCompose(ctx, tx, intent, reason)
+		return false, err
+	})
 }
 
 func (e *Engine) settleLand(ctx context.Context, queue db.LandingQueue, intent db.LandingIntent) (bool, error) {
@@ -150,7 +193,7 @@ func (e *Engine) settleLand(ctx context.Context, queue db.LandingQueue, intent d
 		return e.admitLand(ctx, queue, intent)
 	}
 	landRun := *intent.LandRunID
-	status, found, err := e.status(landRun)
+	status, lost, found, err := e.statusAndInterruption(landRun)
 	if err != nil {
 		return true, err
 	}
@@ -159,6 +202,8 @@ func (e *Engine) settleLand(ctx context.Context, queue db.LandingQueue, intent d
 		return e.failLand(ctx, intent, "land Run is gone")
 	case status == atc.RunStatusRunning:
 		return true, nil
+	case status == atc.RunStatusErrored && lost != nil:
+		return e.landInterrupted(ctx, queue, intent, landRun, *lost)
 	case status != atc.RunStatusSucceeded:
 		return e.failLand(ctx, intent, fmt.Sprintf("land Run %d %s", landRun, status))
 	}
@@ -184,6 +229,33 @@ func (e *Engine) settleLand(ctx context.Context, queue db.LandingQueue, intent d
 	default:
 		return e.failLand(ctx, intent, fmt.Sprintf("land Run %d: %s %s", landRun, verdict.Outcome, verdict.Reason))
 	}
+}
+
+// landInterrupted settles a candidate whose land Run was interrupted
+// (atc.RunInterruption). A land Run is not admitted in its place.
+//
+// The land step pushes the trunk. A land Run lost with its node may have
+// pushed before it was lost, and the land step cannot find that out: it
+// compares the trunk with the candidate's base, so a trunk that this
+// candidate already moved reads to it exactly as a trunk that something
+// else moved, and its verdict is "moved". The engine would then compose
+// again an entry that has landed. So the queue is paused, naming the
+// interruption and what to look at, and the intent is freed for another land
+// Run of the same candidate, which is admitted when a person resumes the
+// queue. It is not an ordinary failed land, which is admitted again at once,
+// and the entry is not ejected.
+func (e *Engine) landInterrupted(ctx context.Context, queue db.LandingQueue, intent db.LandingIntent, landRun int, lost atc.RunInterruption) (bool, error) {
+	reason := fmt.Sprintf("land Run %d was lost with %s and may have pushed %s before it was lost; "+
+		"no land Run is admitted in its place, so the queue is paused. If %s already holds the candidate, eject the entry; "+
+		"resume the queue to land it again", landRun, lostWith(lost), queue.Config.Trunk, queue.Config.Trunk)
+	if lost.LostRunMayBeAlive {
+		reason += ". " + lost.NotRepeated + ": do not resume until its node is known to be gone"
+	}
+	e.Logger.Info("landing-land-held", lager.Data{"queue": queue.Name, "reason": reason})
+	return e.inTx(ctx, intent, func(tx db.Tx, intent db.LandingIntent) (bool, error) {
+		_, err := e.Queues.HoldLand(ctx, tx, intent, reason)
+		return true, err
+	})
 }
 
 // admitLand admits the land Run for a composed candidate, binding the compose
@@ -327,6 +399,16 @@ func (e *Engine) status(runID int) (atc.RunStatus, bool, error) {
 		return "", false, err
 	}
 	return run.Status(), true, nil
+}
+
+// statusAndInterruption is a Run's status and, for one that was interrupted,
+// what it was lost with.
+func (e *Engine) statusAndInterruption(runID int) (atc.RunStatus, *atc.RunInterruption, bool, error) {
+	run, found, err := e.Runs.GetRunByID(runID)
+	if err != nil || !found {
+		return "", nil, false, err
+	}
+	return run.Status(), run.Interruption(), true, nil
 }
 
 func (e *Engine) verdict(ctx context.Context, landRun int) (Verdict, error) {
