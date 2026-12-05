@@ -122,7 +122,19 @@ type StepEnvelopeHandler struct {
 	Clientset kubernetes.Interface
 	Namespace string
 	Envelopes *StepEnvelopes
+
+	// requestBudget replaces stepEnvelopeRequestBudget when set. Only a test
+	// sets it.
+	requestBudget time.Duration
 }
+
+// stepEnvelopeRequestBudget is how long a request for an envelope may take
+// from the moment its handler starts. Past it the connection's reads and
+// writes fail. The web's server sets no timeout of its own and this route
+// sits outside web auth, so nothing else bounds a caller that never reads the
+// envelope it is sent, or that promises a body and withholds it: the handler
+// reads no body, and the server drains an unread one before it answers.
+const stepEnvelopeRequestBudget = time.Minute
 
 // stepEnvelopeResponse is the body the launcher reads.
 type stepEnvelopeResponse struct {
@@ -135,6 +147,21 @@ const StepEnvelopePath = "/runtime/v1/step-envelope"
 
 func (h *StepEnvelopeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "private, no-store")
+	budget := h.requestBudget
+	if budget == 0 {
+		budget = stepEnvelopeRequestBudget
+	}
+	deadline := time.Now().Add(budget)
+	controller := http.NewResponseController(w)
+	// A writer that is no connection has none to bound, and says so; any
+	// other failure is a connection left unbounded, which is not served.
+	// That the web hands this route a connection's writer is atccmd's to
+	// keep, and its test's to show.
+	if err := errors.Join(controller.SetReadDeadline(deadline), controller.SetWriteDeadline(deadline)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		h.Logger.Error("step-envelope-connection-unbounded", err)
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
 	if r.Method != http.MethodPost {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
