@@ -161,8 +161,11 @@ func (l *LostRuns) EarlierRunNotAsked() bool {
 }
 
 // askedAboutEarlierRuns runs a step of the build, from the top, and tells the
-// build's LostRuns when the step may have a pod from before and ended in an
-// error before its runtime answered what its earlier runs left.
+// build's LostRuns when the step may have a pod from before and did not
+// succeed before its runtime answered what its earlier runs left. A step that
+// failed with no error counts as one that ended in an error: a put or a get
+// whose timeout expired while its runtime was reading that pod says so in
+// the build's log and fails, the timeout's error swallowed where it is logged.
 //
 // The step's runtime looks for a pod of an earlier run when it is about to
 // make one, and answers under the ctx given here. A step that ends before
@@ -183,7 +186,7 @@ func askedAboutEarlierRuns(ctx context.Context, run func(context.Context) (bool,
 	}
 	ctx, answered := runtime.WithEarlierRunsAnswer(ctx)
 	ok, err := run(ctx)
-	if err != nil && !answered() {
+	if (err != nil || !ok) && !answered() {
 		lostRuns.noteNotAsked()
 	}
 	return ok, err
