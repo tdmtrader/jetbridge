@@ -84,7 +84,9 @@ func (s *Server) credentialSession(pipeline db.Pipeline, deliver bool) http.Hand
 				w.WriteHeader(http.StatusNotFound)
 			case errors.Is(err, runs.ErrCredentialInput), errors.Is(err, output.ErrInvalidIdentity):
 				w.WriteHeader(http.StatusBadRequest)
-			case errors.Is(err, output.ErrConflict):
+			case errors.Is(err, output.ErrConflict), errors.Is(err, runs.ErrCredentialNotReady):
+				// Every 409 here is a handoff that claimed nothing: the Run
+				// or its producer was not in a state to take a credential.
 				w.WriteHeader(http.StatusConflict)
 			default:
 				if !errormap.Write(w, err) {
