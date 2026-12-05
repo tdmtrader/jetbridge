@@ -100,34 +100,146 @@ whoever admitted it and waits on it admits another Run in its place: a
   `run_pipeline` without `wait`) is not re-admitted. It carries its
   interruption for whoever reads it.
 
-## What this does not reach: a started exact execution
+## An exact execution lost with its node has a lost outcome
 
-A Run ends interrupted only when its build ends by an interruption, and for
-the commonest loss it does not end at all. An exact execution whose pod is
-lost after its command started is not reported as an interruption: its
-outcome is unresolved (ADR-0006, the runtime model's "Exact execution"),
-its build cannot finish while the execution has no closure
-(`atc.ErrRunExecutionOpen`), and a closure is only ever an authoritative
-finish, an authoritative stop or a never-started cancellation. Nothing
-records one for an execution whose ledger went with its node, so that build
-stays `started` and its Run `running`. A gate then sees a Run that overruns
-its `wait`: no verdict, the cancellation it asks for stays pending, one
-retry, pause.
+A Run ends interrupted only when its build ends by an interruption, and a
+build cannot end while an execution of it has no closure
+(`atc.ErrRunExecutionOpen`). An exact execution whose pod is lost after its
+command started is not reported as an interruption: its outcome is unresolved
+(ADR-0006, the runtime model's "Exact execution"). A closure used to be an
+authoritative finish, an authoritative stop or a never-started cancellation,
+and none of them can be had from a node that is gone. That build stayed
+`started` and its Run `running` until its gate's `wait` ran out. Most node
+losses are of this kind.
 
-Closing that needs a decision this one does not make: when the web may call
-an exact execution **lost** (Hangar's terminal `lost` classification, which
-no code records today) and close it, and what proves it. ADR-0015 refused a
-missing Node object as proof that a command ended; the proof that a ledger
-is gone cannot be weaker. Until that is ruled, re-admission covers a Run
-whose build was able to end by an interruption, and a Run lost under a
-started exact execution waits out its gate as before.
+So a fourth closure exists: **lost** (Hangar's `lost` classification, used
+as the closure's; migration 1789793174). The web writes it. The execution is
+never run again, by anyone; its build ends by the interruption, its Run
+publishes as interrupted, and the Run is what repeats, as a new Run with new
+exact executions that reuses nothing of the lost one.
+
+**Who decides, and when.** A Run build that ended `errored` and cannot
+finish over an open execution asks, once, at its finish
+(`engine.LostExecutionCloser`, `runs.LostExecutions`). For each open
+execution of the build:
+
+- *Its pod is not known dead and nothing is taking it.* It is not lost. It
+  stays open and the build is left to the tracker, as before. An unresolved
+  outcome on a pod that simply runs is not a lost node.
+- *Its pod is known dead* by the rule of ADR-0015, unchanged: the pod is
+  terminal, or it has left the API. A Node object that is gone proves nothing,
+  and a pod stuck terminating is not dead. The pod is the one the retained
+  start names; with no start retained, every pod of the step. The web only
+  reads: it removes nothing of an exact execution, a terminal pod included.
+  Then the node's ledger is asked, and:
+  - an outcome there is the execution's outcome. It is retained and the
+    execution is closed by what happened. This includes the outcome a dead
+    pod left that the node had not yet been told (the same recovery a
+    cancellation uses);
+  - the node answers and holds no outcome: lost;
+  - the node no longer exists (its Node object is gone or the name belongs to
+    another node): lost. The ledger went with it;
+  - the node exists and its ledger does not answer: it is asked again, every
+    second, for two minutes (`runs.LostExecutionGrace`, the grace a repeat
+    gives a lost run's pod), and is then lost;
+  - the node says it never started: not lost. Closing a start that never
+    happened is the cancellation worker's, by the node's stop fence.
+- *Its pod is being taken and is still not dead after the same two minutes.*
+  It is closed as lost with `pod_known_dead: false`. The build ends as one
+  whose lost run may be alive, so its Run says `lost_run_may_be_alive`: a
+  gate pauses the queue and nothing is admitted in its place. Before, such a
+  Run waited out its gate and got the no-verdict retry beside the command.
+
+A build whose plan ended on nothing but unresolved exact outcomes and
+interruptions (`exec.EndedOnLostExecutions`) is then finished by the
+interruption of the first execution closed as lost. One that also errored
+for a reason of its own has its executions closed and is errored like any
+other: its Run is not interrupted.
+
+**The outcome may exist and not be recorded yet.** An exact execution's
+outcome is recorded by the web at the node's ledger, from what the command's
+supervisor left in its pod (the exit journal, or a step Job's launcher
+record), and only then retained in the Run (ADR-0006). The daemon never calls
+the web (ADR-0009), so nothing arrives unasked: an outcome is only ever
+learnt by asking. A terminal pod was reported by a living kubelet, so its
+node may still hold or yield the outcome. That is why a dead pod alone
+closes nothing: the node is asked first, what the dead pod left is read
+through it, and an outcome found either way is retained. What bounds the wait
+on a node that exists and does not answer is the two-minute grace. After it
+the execution is lost although an outcome may sit in that ledger. That is
+accepted because the command is known dead, so nothing runs beside it, and
+because of what happens to that outcome next.
+
+**A late outcome.** A closure is immutable and there is one per execution. A
+node that was partitioned and comes back can only deliver its outcome if a
+web asks, and where the answer is retained (`RecordRunExecutionWitness`) a
+finish for an execution closed as lost is refused with a conflict: the lost
+closure stands. The interrupted Run is terminal, and a terminal Run's status
+and result manifest are immutable; its gate already points at the Run
+admitted in its place. Nothing of the superseded Run is read again, so a
+candidate cannot land on it. The replacement Run has its own executions and
+is not touched.
+
+**A web restart between "pod known dead" and "recorded lost".** Nothing is
+held in memory. The build is still `started`, the tracker runs its plan
+again, the plan ends again on the unresolved execution, and the finish asks
+again from the top: Kubernetes, the node, the Run's rows. A restart after the
+closure and before the build finished is the same from the other side: the
+step, run again, finds its execution closed as lost and ends by the
+interruption the closure records, before any node is asked or any pod made
+(`runs.ExecutionStarter.PrepareContainer`). A step run again whose
+execution's node is gone ends by the loss of that node. The two-minute grace
+starts again with each ask.
+
+**A capture.** A capturing execution that is lost leaves its capture row
+pending. Nothing here fails it: the capture deadline does, as for any
+capture whose step never sealed, and the build's finish waits for that as it
+always has. A lost task with a Run result therefore ends its Run when its
+capture deadline passes, not two minutes after the loss.
+
+## The landing queue's compose and land Runs
+
+- **A compose Run** changes nothing outside itself: it reads the trunk and
+  the submit ref and publishes a composition. An interrupted one is composed
+  again in its place, at most twice for one entry
+  (`landing_entries.compose_interruptions`), and the entry is not ejected
+  for the node its compose happened to be on. One that left a lost run
+  possibly alive pauses the queue naming it and is composed again when a
+  person resumes. With the budget spent, or a compose template that opted out,
+  the entry is ejected as for any compose Run that did not succeed.
+- **A land Run is not re-admitted.** The land step pushes the trunk, and it is
+  not idempotent in the way that matters: it compares the trunk with the
+  candidate's base, so a trunk that a lost land Run of this candidate already
+  moved reads to the next land Run exactly as a trunk something else moved,
+  and its verdict is `moved`. The engine would compose again an entry that
+  has landed. So an interrupted land Run pauses the queue, naming the
+  interruption and saying what to look at; the intent is freed for another
+  land Run of the same candidate, which the resumed queue admits. It is not
+  ejected, and it is not the ordinary failed land, which is given another
+  land Run at once. (That ordinary path has the same blind spot for a land
+  Run that pushed and then errored some other way; this decision does not
+  change it.)
 
 ## Consequences
 
 - Migration 1789793173 adds `pipeline_runs.interruption` (nullable jsonb)
-  and `landing_gates.interruptions` (integer, default 0). Nothing is
-  rewritten; an older web ignores both, so the web may roll. A gate Run
-  that an older web settles during the roll is settled the old way.
+  and `landing_gates.interruptions` (integer, default 0). Migration
+  1789793174 lets a Run execution's closure be `lost` and adds
+  `landing_entries.compose_interruptions` (integer, default 0). Nothing is
+  rewritten; an older web ignores the columns, so the web may roll. A gate
+  Run that an older web settles during the roll is settled the old way, and
+  an older web that meets a `lost` closure reads it as a closure, which is
+  all it asks of one.
+- A Run build that ends over an open execution now holds its finish for up
+  to two minutes per open execution while a pod is being taken or a ledger
+  does not answer. Before, it returned at once and the tracker ran the plan
+  again.
+- An execution on a node that stays registered but never answers again is
+  closed as lost after two minutes although its ledger still exists. Its
+  outcome, if it had one, is refused when it turns up.
+- A queue now pauses on an interrupted land Run, where it used to admit
+  another at once. That costs a person's look at the trunk for every land Run
+  lost to a node.
 - An interrupted gate Run that is re-admitted runs the gate's work again
   from the start, up to three times for one gate of one candidate, and the
   `wait` of each Run is its own. A queue's worst case for one gate grows

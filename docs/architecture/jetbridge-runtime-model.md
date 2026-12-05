@@ -120,7 +120,11 @@ stands.
   signal's exit out before the kubelet's status reaches the API server.
 - **Exact execution.** A pod lost under an exact execution's command is not
   reported as an interruption. The ledger is asked, and the outcome stays
-  unresolved; nothing runs the command again.
+  unresolved; nothing runs the command again. When the build then cannot
+  finish, the web asks what Kubernetes shows of the execution's pods
+  (`OutputSource.ExecutionPods`, which only reads) and closes the execution
+  as lost when its pod is known dead and its node holds no outcome
+  (ADR-0017).
 
 An interrupted task, get, put or check is run again in place, on another
 node, up to two times (ADR-0015). The build stays started and the step's log
@@ -328,6 +332,9 @@ admitted, started, outcome. The classification vocabulary belongs to
 Hangar's execution control; the runtime applies it. An unresolved outcome
 is not a failure and not terminal; a lost one is both. A stall of the
 ledger or the Run's witness is unresolved, never the step's own timeout.
+The runtime never calls an outcome lost: it reports unresolved
+(`runtime.ErrExactOutcomeUnresolved`), and the Run closes the execution as
+lost from what the cluster and the node say (ADR-0017).
 
 A Run retains the node's start acknowledgement, answered over mTLS, before
 any outcome is recorded. When it could not -- its database was down, or

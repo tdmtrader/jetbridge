@@ -125,10 +125,22 @@ builds are never rerun automatically. An interrupted run is recovered by a
 re-admission: whoever admitted it and waits on it (a landing queue's gate, a
 waited `run_pipeline` step) admits another run in its place, at most twice,
 unless the run says a lost run of one of its steps may still be running its
-command or a job of its template says `repeat_on_node_loss: false`. A run
-whose build cannot end is not interrupted: an exact execution lost after its
-command started has no closure, so its build stays started and its run
-running.
+command or a job of its template says `repeat_on_node_loss: false`.
+
+A run build cannot end while an execution of it has no closure. One that
+ended errored over such an execution asks, at its finish, whether the
+execution is lost: its pod known dead (terminal, or gone from the API) and no
+outcome held by its node, or its node gone. A lost execution is closed as
+lost and never run again, the build ends by that interruption, and the run is
+interrupted. One whose pod was being taken and was not shown dead in two
+minutes is closed as lost too, and its run says a lost run may be alive. An
+outcome the node delivers afterwards is refused: the closure is immutable
+(ADR-0017).
+
+The landing queue applies the same rule to its other Runs with one
+difference. An interrupted compose Run is composed again, at most twice for
+an entry. An interrupted land Run pauses the queue: it may have pushed the
+trunk, and the land step cannot tell.
 
 Reclamation, when a run is terminal and past its retention:
 

@@ -332,7 +332,10 @@ Deliberately not a failure and not terminal.
 
 **Lost outcome**:
 An exact execution whose fate can no longer be proven. Terminal, and a
-failure.
+failure. The runtime never decides it. The Run closes an execution as lost
+when its pod is known dead and its node holds no outcome or is gone, or
+when its pod was being taken and was not shown dead in time; the execution
+is never run again and an outcome delivered later is refused (ADR-0017).
 
 **Control init**:
 The first init container of a capture-selected step pod. It takes the source
