@@ -207,6 +207,8 @@ func (c *Container) ownStepEnvSecret(ctx context.Context, pod *corev1.Pod) {
 // the Secret it reads them from: the Secret first, since a container whose
 // Secret is missing fails to start; then the pod; then the Secret's owner.
 func (c *Container) createStepPod(ctx context.Context, pod *corev1.Pod) (*corev1.Pod, error) {
+	// Whatever this container makes after this is not the step's first pod.
+	defer c.madeRun.Store(true)
 	if !c.hasStepEnvSecret() {
 		return c.clientset.CoreV1().Pods(c.config.Namespace).Create(ctx, pod, metav1.CreateOptions{})
 	}

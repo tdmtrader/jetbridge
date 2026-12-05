@@ -34,6 +34,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 // repeatLabelKey marks the Job and pod of a step's repeat with the repeat's
@@ -43,7 +44,7 @@ const repeatLabelKey = "concourse.ci/interruption-repeat"
 // repeatIDLabelKey marks the Job and pod of a step's repeat with the ID of
 // the run that made them (runtime.Repeat.ID). Preparing a repeat leaves a Job
 // or pod that carries its own ID alone, and replaces any other, whatever
-// number it carries: a web that restarted counts its repeats from 1 again,
+// number it carries: a web that restarted and found nothing of the lost run counts from 1 again,
 // and a dead Job labelled repeat 1 is not its repeat 1.
 const repeatIDLabelKey = "concourse.ci/interruption-repeat-id"
 
@@ -225,6 +226,9 @@ func (e *lostRunError) ConfirmLostRunDead(ctx context.Context) error {
 	return e.container.confirmLostRunDead(ctx)
 }
 
+// LostRunRepeat is which run of the step was lost (runtime.LostRunCounter).
+func (e *lostRunError) LostRunRepeat() int { return e.container.lostRunRepeat() }
+
 // lostRun is err, what a run of this container ended with, carrying the way
 // to show the run dead when an interruption is its cause. An interruption
 // says the pod was being taken, not that its command has ended. A step that
@@ -268,10 +272,12 @@ func (c *Container) confirmLostRunDead(ctx context.Context) error {
 	return nil
 }
 
-// discardInterruptedRun deletes the Job (job step runtime) or the pause pod
-// (exec step runtime) of the step's earlier run, by an ordinary deletion, and
-// waits until that run is known dead. It returns the step directories of the
-// earlier repeats whose Job or pod was there to name one.
+// discardInterruptedRun deletes what the step's earlier runs left, by an
+// ordinary deletion, and waits until each is known dead: the step's Job (job
+// step runtime) and every pod that carries the step's handle, whichever step
+// runtime made it and whether or not a Job still owns it (stepPods). It
+// returns the step directories of the earlier runs whose Job or pod was
+// there to name one.
 //
 // A repeat's setup leaves what the repeat itself made. With own set, what
 // this container's own run made is disposed of as well: the run is over, and
@@ -286,7 +292,9 @@ func (c *Container) discardInterruptedRun(ctx context.Context, logger lager.Logg
 	}
 	pods := c.clientset.CoreV1().Pods(c.config.Namespace)
 
-	var left []corev1.Pod
+	// The step's Job goes first: while it is there its controller answers a
+	// deleted pod with another.
+	deletedJob := types.UID("")
 	if c.jobRuntime() {
 		job, err := c.clientset.BatchV1().Jobs(c.config.Namespace).Get(ctx, c.podName, metav1.GetOptions{})
 		switch {
@@ -301,27 +309,30 @@ func (c *Container) discardInterruptedRun(ctx context.Context, logger lager.Logg
 			if err := deleteStepJob(ctx, c.clientset, c.config.Namespace, job.Name, job.UID); err != nil {
 				return nil, err
 			}
+			deletedJob = job.UID
 		}
-		listed, err := pods.List(ctx, metav1.ListOptions{LabelSelector: jobNameLabelKey + "=" + c.podName})
-		if err != nil {
-			return nil, fmt.Errorf("listing the pods of the earlier run: %w", err)
+	}
+	// Every pod that carries the step's handle is an earlier run's: the
+	// Job's pod, a pod whose Job went before it did, a pause pod, and a pod
+	// the other step runtime made before the web was switched (stepPods).
+	listed, err := c.stepPods(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("listing the pods of the earlier run: %w", err)
+	}
+	var left []corev1.Pod
+	for _, pod := range listed {
+		if spared(pod.Labels) {
+			continue
 		}
-		for _, pod := range listed.Items {
-			if !spared(pod.Labels) {
-				left = append(left, pod)
+		// A Job still there that owns the pod (one the other step runtime
+		// made) is deleted before its pod is, for the same reason.
+		if job, uid := owningStepJobRef(pod.ObjectMeta); job != "" && uid != deletedJob && pod.DeletionTimestamp == nil {
+			logger.Info("deleting-interrupted-step-job", lager.Data{"job": job, "uid": uid})
+			if err := deleteStepJob(ctx, c.clientset, c.config.Namespace, job, uid); err != nil {
+				return nil, err
 			}
 		}
-	} else {
-		pod, err := pods.Get(ctx, c.podName, metav1.GetOptions{})
-		switch {
-		case apierrors.IsNotFound(err):
-			return nil, nil
-		case err != nil:
-			return nil, fmt.Errorf("reading the pod of the earlier run: %w", err)
-		case spared(pod.Labels):
-			return nil, nil
-		}
-		left = append(left, *pod)
+		left = append(left, pod)
 	}
 
 	for i := range left {
