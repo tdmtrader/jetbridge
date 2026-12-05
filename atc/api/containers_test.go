@@ -1071,6 +1071,42 @@ var _ = Describe("Containers API", func() {
 							})
 						})
 
+						// A runtime whose configuration takes no intercept (the job
+						// step runtime) is answered before any session: an HTTP
+						// refusal carrying the runtime's own words, and no process.
+						Context("when the runtime takes no intercept", func() {
+							const refusal = "intercept refused: the job step runtime\n  kubectl -n steps exec ..."
+
+							BeforeEach(func() {
+								expectBadHandshake = true
+								container.InterceptRefused = runtime.InterceptRefusedError{Message: refusal}
+							})
+
+							It("returns 409 Conflict with the runtime's refusal as plain text, and starts nothing", func() {
+								Expect(response.StatusCode).To(Equal(http.StatusConflict))
+								Expect(response.Header.Get("Content-Type")).To(Equal("text/plain; charset=utf-8"))
+								body, err := io.ReadAll(response.Body)
+								Expect(err).NotTo(HaveOccurred())
+								Expect(string(body)).To(Equal(refusal + "\n"))
+
+								Expect(container.RunningProcesses()).To(BeEmpty())
+								Expect(freshLastHijack()).To(BeZero())
+							})
+
+							Context("and the container is a check container the user may not intercept", func() {
+								BeforeEach(func() {
+									useFixture(createContainersAPICheckContainer(
+										realdb, deps, team, "refused-check-worker", atc.Source{"route": "source"},
+									))
+									scriptedAccess.admin = false
+								})
+
+								It("returns Forbidden, not the refusal that names where the pod is", func() {
+									Expect(response.StatusCode).To(Equal(http.StatusForbidden))
+								})
+							})
+						})
+
 						Context("when the request payload is invalid", func() {
 							BeforeEach(func() {
 								requestPayload = "ß"
