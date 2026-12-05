@@ -49,7 +49,7 @@ func TestStepEnvelopeHandlerRetriesTransientAPIFailures(t *testing.T) {
 			envelopes := NewStepEnvelopes()
 			envelopes.Register("job-a", StepEnvelope{Stdin: []byte(`{}`)})
 			handler := &StepEnvelopeHandler{Logger: lagertest.NewTestLogger("envelope"), Clientset: clientset, Namespace: "test-ns", Envelopes: envelopes}
-			request := httptest.NewRequest(http.MethodPost, StepEnvelopePath, strings.NewReader("{}"))
+			request := overStepChannel(httptest.NewRequest(http.MethodPost, StepEnvelopePath, strings.NewReader("{}")))
 			request.Header.Set("Authorization", "Bearer tok-a")
 			recorder := newConnRecorder()
 			handler.ServeHTTP(recorder, request)

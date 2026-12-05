@@ -108,7 +108,7 @@ var _ = Describe("a Run credential pulled by its producer", func() {
 		Ready      int
 	}
 	post := func(path, body string) *httptest.ResponseRecorder {
-		request := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body)).WithContext(ctx)
+		request := overStepChannel(httptest.NewRequest(http.MethodPost, path, strings.NewReader(body)).WithContext(ctx))
 		request.Header.Set("Authorization", "Bearer tok-producer")
 		recorder := newConnRecorder()
 		if path == RunCredentialReadyPath {

@@ -33,7 +33,8 @@ func jobRuntimeConfig() Config {
 	config := NewConfig("test-ns", "")
 	config.StepRuntime = StepRuntimeJob
 	config.LauncherImage = "registry.example/jetbridge:1"
-	config.StepEnvelopeURL = "http://web.test-ns.svc:8080/runtime/v1/step-envelope"
+	config.StepEnvelopeURL = stepChannelTestURL
+	config.StepChannelCA = stepChannelTestAnchor()
 	config.ArtifactDaemonHostPath = "/var/concourse/artifacts"
 	return config
 }
@@ -649,13 +650,13 @@ func exactJobRuntimeContainer(t *testing.T, kind db.ContainerType, spec runtime.
 	return container
 }
 
-// runCredentialPullEnvOf is the two variables of the Run credential pull on a
-// Job's main container, by name, and their positions in its env.
+// runCredentialPullEnvOf is the three variables of the Run credential pull on
+// a Job's main container, by name, and their positions in its env.
 func runCredentialPullEnvOf(job *batchv1.Job) (map[string]corev1.EnvVar, []int) {
 	found := map[string]corev1.EnvVar{}
 	var at []int
 	for i, env := range job.Spec.Template.Spec.Containers[0].Env {
-		if env.Name == RunCredentialURLEnv || env.Name == StepTokenFileEnv {
+		if env.Name == RunCredentialURLEnv || env.Name == StepTokenFileEnv || env.Name == StepCAFileEnv {
 			found[env.Name] = env
 			at = append(at, i)
 		}
@@ -665,13 +666,16 @@ func runCredentialPullEnvOf(job *batchv1.Job) (map[string]corev1.EnvVar, []int) 
 
 // A Run's result producer is an exact task, and under the job step runtime
 // it asks the web for its Run's credential (ADR-0017). Its command learns
-// where, and with which token, from two variables only the runtime sets. The
-// worker reads them by the names and the token path the wire golden pins.
+// where, with which token, and against which trust anchor it verifies the
+// web, from three variables only the runtime sets. The worker reads them by
+// the names and the paths the wire golden pins.
 func TestAnExactTasksStepJobTellsItsCommandWhereToPullItsRunCredential(t *testing.T) {
 	var golden struct {
 		URLEnv       string `json:"url_env"`
 		TokenFileEnv string `json:"token_file_env"`
 		TokenFile    string `json:"token_file"`
+		CAFileEnv    string `json:"ca_file_env"`
+		CAFile       string `json:"ca_file"`
 		Poll         struct {
 			Path string `json:"path"`
 		} `json:"poll"`
@@ -683,7 +687,7 @@ func TestAnExactTasksStepJobTellsItsCommandWhereToPullItsRunCredential(t *testin
 	if err := json.Unmarshal(raw, &golden); err != nil {
 		t.Fatal(err)
 	}
-	if golden.URLEnv == "" || golden.TokenFileEnv == "" || golden.TokenFile == "" || golden.Poll.Path == "" {
+	if golden.URLEnv == "" || golden.TokenFileEnv == "" || golden.TokenFile == "" || golden.CAFileEnv == "" || golden.CAFile == "" || golden.Poll.Path == "" {
 		t.Fatalf("the wire golden names nothing to hold the Job to: %+v", golden)
 	}
 
@@ -698,17 +702,25 @@ func TestAnExactTasksStepJobTellsItsCommandWhereToPullItsRunCredential(t *testin
 	}
 	main := job.Spec.Template.Spec.Containers[0]
 	pull, at := runCredentialPullEnvOf(job)
-	if len(at) != 2 || at[0] != len(main.Env)-2 || at[1] != len(main.Env)-1 {
-		t.Fatalf("the pull variables are at %v of %d env entries, want the last two, once each", at, len(main.Env))
+	if len(at) != 3 || at[0] != len(main.Env)-3 || at[1] != len(main.Env)-2 || at[2] != len(main.Env)-1 {
+		t.Fatalf("the pull variables are at %v of %d env entries, want the last three, once each", at, len(main.Env))
 	}
-	if main.Env[at[0]].Name != golden.URLEnv || main.Env[at[1]].Name != golden.TokenFileEnv {
-		t.Errorf("the pull variables are %s then %s, want %s then %s", main.Env[at[0]].Name, main.Env[at[1]].Name, golden.URLEnv, golden.TokenFileEnv)
+	if main.Env[at[0]].Name != golden.URLEnv || main.Env[at[1]].Name != golden.TokenFileEnv || main.Env[at[2]].Name != golden.CAFileEnv {
+		t.Errorf("the pull variables are %s, %s, %s, want %s, %s, %s", main.Env[at[0]].Name, main.Env[at[1]].Name, main.Env[at[2]].Name,
+			golden.URLEnv, golden.TokenFileEnv, golden.CAFileEnv)
 	}
-	if got, want := pull[golden.URLEnv].Value, "http://web.test-ns.svc:8080"+golden.Poll.Path; got != want {
+	if got, want := pull[golden.URLEnv].Value, "https://web-step.test-ns.svc:8444"+golden.Poll.Path; got != want {
 		t.Errorf("%s = %q, want %q", golden.URLEnv, got, want)
 	}
 	if got := pull[golden.TokenFileEnv].Value; got != golden.TokenFile {
 		t.Errorf("%s = %q, want the golden's %q", golden.TokenFileEnv, got, golden.TokenFile)
+	}
+	if got := pull[golden.CAFileEnv].Value; got != golden.CAFile || got != stepTrustAnchorPath {
+		t.Errorf("%s = %q, want the golden's %q, where the launcher init writes the anchor", golden.CAFileEnv, got, golden.CAFile)
+	}
+	// The file the worker verifies the web against is the one the launcher did.
+	if args := strings.Join(main.Args, " "); !strings.Contains(args, "--ca-file="+golden.CAFile+" ") {
+		t.Errorf("the launcher's arguments %q do not name %s", args, golden.CAFile)
 	}
 	for name, env := range pull {
 		if env.ValueFrom != nil {
@@ -775,7 +787,7 @@ func TestAnExactTasksStepJobIsRefusedWhereItsPullVariablesCouldNotBeTrue(t *test
 	})
 	t.Run("an envelope URL the credential URL cannot be derived from", func(t *testing.T) {
 		container := exactJobRuntimeContainer(t, db.ContainerTypeTask, runtime.ContainerSpec{Dir: "/tmp/build/task"})
-		container.config.StepEnvelopeURL = "http://web.test-ns.svc:8080/elsewhere"
+		container.config.StepEnvelopeURL = "https://web-step.test-ns.svc:8444/elsewhere"
 		if _, _, err := container.buildStepJob(runtime.ProcessSpec{Path: "sh"}, true); err == nil || !strings.Contains(err.Error(), "Run credential URL") {
 			t.Errorf("err = %v, want a refusal naming the Run credential URL", err)
 		}

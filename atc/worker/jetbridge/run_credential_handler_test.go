@@ -94,7 +94,7 @@ func newCredentialRoutes(t *testing.T) *credentialRoutes {
 
 func (c *credentialRoutes) request(method, path, token, body string) *httptest.ResponseRecorder {
 	c.t.Helper()
-	request := httptest.NewRequest(method, path, strings.NewReader(body))
+	request := overStepChannel(httptest.NewRequest(method, path, strings.NewReader(body)))
 	if token != "" {
 		request.Header.Set("Authorization", "Bearer "+token)
 	}
@@ -529,7 +529,7 @@ func TestTheRunCredentialRoutesServeNoConnectionTheyCannotBound(t *testing.T) {
 	}
 	defer offer.close()
 	for path, serve := range map[string]http.HandlerFunc{RunCredentialPath: c.handler.ServePoll, RunCredentialReadyPath: c.handler.ServeReady} {
-		request := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"run_id":7}`))
+		request := overStepChannel(httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"run_id":7}`)))
 		request.Header.Set("Authorization", "Bearer tok-a")
 		// A bare recorder takes no deadline.
 		recorder := httptest.NewRecorder()
@@ -551,7 +551,7 @@ func TestARunCredentialRequestIsOverAtItsBudgetHoweverSlowItsCaller(t *testing.T
 	serve := func(t *testing.T, c *credentialRoutes, path string) (address string, returned <-chan time.Duration) {
 		done := make(chan time.Duration, 1)
 		c.handler.requestBudget = budget
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		server := httptest.NewServer(servedOverStepChannel(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			began := time.Now()
 			if path == RunCredentialReadyPath {
 				c.handler.ServeReady(w, r)
@@ -559,7 +559,7 @@ func TestARunCredentialRequestIsOverAtItsBudgetHoweverSlowItsCaller(t *testing.T
 				c.handler.ServePoll(w, r)
 			}
 			done <- time.Since(began)
-		}))
+		})))
 		t.Cleanup(server.Close)
 		return server.Listener.Addr().String(), done
 	}
@@ -631,7 +631,7 @@ func TestAPollWhoseAnswerCouldNotBeWrittenIsNotLoggedAsTaken(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer offer.close()
-	request := httptest.NewRequest(http.MethodPost, RunCredentialPath, strings.NewReader(`{"run_id":7}`))
+	request := overStepChannel(httptest.NewRequest(http.MethodPost, RunCredentialPath, strings.NewReader(`{"run_id":7}`)))
 	request.Header.Set("Authorization", "Bearer tok-a")
 	c.handler.ServePoll(unwritable{newConnRecorder()}, request)
 	logged := string(c.logger.Buffer().Contents())

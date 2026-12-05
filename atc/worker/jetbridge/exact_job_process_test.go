@@ -219,7 +219,7 @@ var _ = Describe("An exact execution on the job step runtime", func() {
 
 	// fetch is the launcher asking for its envelope with token.
 	fetch := func(token string) int {
-		request := httptest.NewRequest(http.MethodPost, StepEnvelopePath, strings.NewReader("{}"))
+		request := overStepChannel(httptest.NewRequest(http.MethodPost, StepEnvelopePath, strings.NewReader("{}")))
 		request.Header.Set("Authorization", "Bearer "+token)
 		recorder := &servedRecorder{connRecorder: newConnRecorder(), log: events}
 		handler.ServeHTTP(recorder, request)
