@@ -170,6 +170,71 @@ func TestEveryPathThatRunsACommandOrReplacesAPodIsInventoried(t *testing.T) {
 	}
 }
 
+// execSitesUnderJobRuntime says, for every production call of the exec
+// transport, whether a web on the job step runtime can still reach it and
+// through what. The job runtime's web is to run with no exec transport at
+// all, so this is the list of what stands between it and that: a site added
+// to the package has to say which kind it is, and the day the kinds other
+// than "never" are empty, the transport need not be constructed under job.
+//
+// The kinds:
+//
+//	never       no path under job reaches it. For a volume: a production
+//	            worker's volumes are the artifact daemon's, never exec'd
+//	            into. For the rest: it is reached only from an execProcess
+//	            running a step's own command -- a resource command, or an
+//	            exact execution's recovery -- and a job web makes an
+//	            execProcess only for a looked-up container, which is neither
+//	intercept   the command of a looked-up container, which is fly
+//	            intercept: every step a job web starts is a step Job
+//	            (Container.jobRuntime), so nothing else gets an execProcess
+//	leftover    only for what a web on the exec runtime left behind when the
+//	            deployment switched (runtime_switch.go): a Run's interrupt or
+//	            recovery of a start whose process is a supervisor-v1: or
+//	            resource-v1: journal, or a pause pod still owed its end. With
+//	            no transport each answers that it cannot (output.ErrIncomplete,
+//	            an unresolved outcome, a no-op), never a nil dereference
+//	credential  the Run credential handoff, which execs a fixed helper into
+//	            the pod a Run's start names, whichever runtime made it
+var execSitesUnderJobRuntime = map[string]string{
+	"exec_process.go:Wait->ExecInPod":                              "intercept",
+	"resource_process.go:cancelResourceCommand->ExecInPod":         "never",
+	"process_outcome_recovery.go:closeUndeliveredStart->ExecInPod": "never",
+	"process_outcome_recovery.go:followJournaledTask->ExecInPod":   "never",
+	"process_outcome_recovery.go:readJournaledStdout->ExecInPod":   "never",
+	"process_outcome_recovery.go:readJournaledOutcome->ExecInPod":  "leftover",
+	"process_interrupt.go:requestSupervisorStop->ExecInPod":        "leftover",
+	"process_interrupt.go:requestResourceStop->ExecInPod":          "leftover",
+	"pause_pod_finish.go:finishPausePod->ExecInPod":                "leftover",
+	"bound_session.go:ExecBoundSession->ExecInPod":                 "credential",
+	"volume.go:StreamIn->ExecInPod":                                "never",
+	"volume.go:StreamOut->ExecInPod":                               "never",
+}
+
+// Every call of the exec transport says what reaches it under the job step
+// runtime, and nothing is said of a call that is no longer there.
+func TestEveryExecSiteSaysWhatReachesItUnderTheJobRuntime(t *testing.T) {
+	kinds := map[string]bool{"never": true, "intercept": true, "leftover": true, "credential": true}
+	for site, kind := range execSitesUnderJobRuntime {
+		if !kinds[kind] {
+			t.Errorf("%s is %q under the job runtime, which is not one of the kinds", site, kind)
+		}
+		if _, listed := commandOrPodSites[site]; !listed {
+			t.Errorf("%s is classified under the job runtime and is not in commandOrPodSites: the site is gone", site)
+		}
+	}
+	for site := range commandOrPodSites {
+		// The transport's own definition is not a call of it.
+		if !strings.HasSuffix(site, "->ExecInPod") {
+			continue
+		}
+		if _, classified := execSitesUnderJobRuntime[site]; !classified {
+			t.Errorf("%s calls the exec transport and does not say what reaches it under the job step runtime "+
+				"(execSitesUnderJobRuntime)", site)
+		}
+	}
+}
+
 // interesting names the four things this inventory tracks: creating a Pod,
 // replacing one, and issuing a command into one.
 func interesting(name string) bool {
