@@ -17,7 +17,8 @@ type Repeat struct {
 	// ID is unique to this one run of the step, in this process. A runtime
 	// marks what it makes for the repeat with it, and so knows its own Job
 	// or pod from one an earlier repeat left, whatever that one's number: a
-	// web that restarted counts its repeats from 1 again.
+	// web that restarted and found nothing of the lost run counts its
+	// repeats from 1 again.
 	ID string
 	// LostNodes are the nodes that took the pods of the step's earlier runs,
 	// each once, in the order they were lost. A run whose node the runtime
@@ -142,4 +143,23 @@ func LostRunsDisposed(ctx context.Context) {
 	if disposal, ok := ctx.Value(lostRunsDisposalKey{}).(*LostRunsDisposal); ok {
 		disposal.disposed.Store(true)
 	}
+}
+
+// LostRunCounter is implemented by the error a runtime returns for an
+// interruption when it knows which run of the step was lost: 0 for the first
+// run, a repeat's number for a repeat. A runtime that finds the lost run
+// after a web restart reads it from what that run left (its Job or pod), so
+// the step's repeats are counted on from it and not from 1 again.
+type LostRunCounter interface {
+	LostRunRepeat() int
+}
+
+// LostRunRepeat is which run of the step err, a step's interruption, took,
+// as far as the runtime that returned it knows: 0 when it says nothing.
+func LostRunRepeat(err error) int {
+	var counted LostRunCounter
+	if !errors.As(err, &counted) {
+		return 0
+	}
+	return max(counted.LostRunRepeat(), 0)
 }

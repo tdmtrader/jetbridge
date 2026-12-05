@@ -63,6 +63,9 @@ func (step RepeatInterruptedStep) Run(ctx context.Context, state RunState) (bool
 // repeat before it runs. It is the whole of RepeatInterruptedStep, and what a
 // check step uses around its own command (CheckStep.run).
 //
+// The count starts at the run the runtime says was lost
+// (runtime.LostRunRepeat), which after a web restart is not 0.
+//
 // The repeat a run is given (runtime.RepeatFrom) is this step's own. One that
 // ctx already carries belongs to a step this one runs inside, and is dropped:
 // a task's repeat is not its image check's. Each repeat has an ID of its own,
@@ -184,7 +187,20 @@ func repeatInterruptedRuns(
 		last = interruption
 		lastErr = err
 		lost = append(lost, interruption.Interruption().Node)
-		if repeat == InterruptionRepeats {
+		// The count is held here, in memory. A web that restarted starts at
+		// 0 again, and the runtime says which run the lost one was, from the
+		// Job or pod that run left (runtime.LostRunRepeat): the step counts
+		// on from it, so a restart gives no new budget while that Job or pod
+		// is there to read.
+		if spent := runtime.LostRunRepeat(err); spent > repeat {
+			repeat = spent
+		}
+		if repeat >= InterruptionRepeats {
+			nodes := nodeList(lost)
+			if len(lost) <= repeat {
+				nodes = fmt.Sprintf("the last %d on %s; the web restarted and does not know the nodes of the runs before them",
+					len(lost), nodeList(lost))
+			}
 			// No repeat follows to show this last run dead.
 			alive := runtime.ConfirmLostRunDead(ctx, err)
 			if alive != nil {
@@ -193,7 +209,7 @@ func repeatInterruptedRuns(
 			return ok, &InterruptedStepError{
 				interruption: last,
 				outcome: fmt.Sprintf("the step was run %d times and lost its pod each time (%s); it is not run again",
-					len(lost), nodeList(lost)),
+					repeat+1, nodes),
 				cause: alive,
 			}
 		}
