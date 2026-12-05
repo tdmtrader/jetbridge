@@ -1,7 +1,10 @@
 package jetbridge
 
 import (
+	"errors"
 	"fmt"
+	"net/url"
+	"path"
 	"time"
 
 	"github.com/concourse/concourse/hangar/output"
@@ -260,6 +263,27 @@ func NewConfig(namespace, kubeconfigPath string) Config {
 		PodStartupTimeout:      DefaultPodStartupTimeout,
 		OutputOperationTimeout: output.DefaultOperationTimeout,
 	}
+}
+
+// RunCredentialURL is where an exact task's command asks the web for its
+// Run's credential under StepRuntimeJob: StepEnvelopeURL with its last path
+// segment replaced, so the two routes are reached through the same Service
+// and no flag names the second.
+func (c Config) RunCredentialURL() (string, error) {
+	envelope, err := url.Parse(c.StepEnvelopeURL)
+	if err != nil {
+		return "", fmt.Errorf("the step envelope URL is not a URL: %w", err)
+	}
+	if (envelope.Scheme != "http" && envelope.Scheme != "https") || envelope.Host == "" {
+		return "", errors.New("the step envelope URL must be an http or https URL with a host")
+	}
+	route := path.Clean(envelope.Path)
+	if path.Base(route) != path.Base(StepEnvelopePath) {
+		return "", fmt.Errorf("the step envelope URL must end in %q for the Run credential URL to be derived from it", path.Base(StepEnvelopePath))
+	}
+	envelope.Path = path.Join(path.Dir(route), path.Base(RunCredentialPath))
+	envelope.RawPath, envelope.RawQuery, envelope.Fragment = "", "", ""
+	return envelope.String(), nil
 }
 
 // NewClientset creates a Kubernetes clientset from the Config. If
