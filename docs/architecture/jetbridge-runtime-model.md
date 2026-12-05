@@ -157,6 +157,16 @@ a repeat spends no attempt; the runtime only does what the repeat needs:
   recorded, ends the step with that pod's interruption, at once and with
   nothing made; the repeat that follows disposes of it as above. A first
   run's handle is new, so it lists nothing and its pod is unchanged.
+- **A build that was run before is asked about its pods.** A step that the
+  plan does not reach this time (a fail-fast `in_parallel` that stopped
+  scheduling, a sequence that ended earlier, an attempt replayed) never
+  comes to the look above. `BuildPods` answers for the whole build: it lists
+  the step Jobs and step pods that carry `concourse.ci/build-id`, and names
+  one that is not known dead, waiting up to `interruptedRunGrace` for what
+  is ending. A pause pod with its exit recorded has ended; one without has
+  not. The engine asks it before an automatic rerun, and, narrowed by handle
+  to the containers of one attempt, before the next attempt of `attempts:`.
+  A failed list is no answer and nothing is run on it.
 - **The repeat writes a step directory of its own.** A first run's is
   `steps/<handle>`; a repeat's is `steps/<handle>.repeat-<id>`, named on its
   Job and pod by the annotation `concourse.ci/step-directory`. A run that
