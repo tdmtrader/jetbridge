@@ -67,6 +67,28 @@ var ErrNeverRepeated = errors.New("an exact execution is never run again in plac
 // for the repeat still its cause.
 var ErrRepeatNotStarted = errors.New("the step could not be run again")
 
+// ErrNoNodeForRepeat is in the chain of the error a runtime returns when a
+// repeat was not started, or its pod was never scheduled, because no node
+// took it: none that can take a step pod but the lost ones, or none with
+// room. It is an ErrRepeatNotStarted as well, and says which of the reasons
+// a repeat is not started this one was (NoNodeForRepeat).
+var ErrNoNodeForRepeat = errors.New("no node took the repeat")
+
+// NoNodeForRepeat is err, marked as an ErrNoNodeForRepeat. It adds nothing
+// to what err says.
+func NoNodeForRepeat(err error) error {
+	if err == nil {
+		return nil
+	}
+	return noNodeForRepeat{err}
+}
+
+type noNodeForRepeat struct{ error }
+
+func (e noNodeForRepeat) Unwrap() error { return e.error }
+
+func (e noNodeForRepeat) Is(target error) bool { return target == ErrNoNodeForRepeat }
+
 // ErrEarlierRunMayBeAlive is in the chain of the error of a step whose lost
 // run could not be shown to be dead: its pod had not ended, or what it left
 // could not be removed. The node may still be running the command. Nothing

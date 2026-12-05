@@ -6,6 +6,7 @@ import (
 	"sync/atomic"
 
 	"github.com/concourse/concourse/atc"
+	"github.com/concourse/concourse/atc/metric"
 	"github.com/concourse/concourse/atc/runtime"
 )
 
@@ -160,21 +161,39 @@ func (l *LostRuns) BuildWasRunBefore(ask EarlierPods) {
 // the ones this run made and followed to their end. A nil LostRuns asks
 // nothing. A failed listing is not an answer, and neither is the end of ctx:
 // the caller of a cancelled build ends it by its cancellation.
+//
+// Each time the pods are asked about is counted, by the answer
+// (metric.EarlierPodsAsked): here as asked before the build's rerun.
 func (l *LostRuns) EarlierPodMayBeAlive(ctx context.Context, under []atc.PlanID) (string, bool) {
+	return l.earlierPodMayBeAlive(ctx, under, metric.EarlierPodsBeforeRerun)
+}
+
+// EarlierPodMayBeAliveBeforeAttempt is EarlierPodMayBeAlive as `attempts:`
+// asks it, of the pods of the attempt that just ended, and is counted as
+// asked before an attempt.
+func (l *LostRuns) EarlierPodMayBeAliveBeforeAttempt(ctx context.Context, under []atc.PlanID) (string, bool) {
+	return l.earlierPodMayBeAlive(ctx, under, metric.EarlierPodsBeforeAttempt)
+}
+
+func (l *LostRuns) earlierPodMayBeAlive(ctx context.Context, under []atc.PlanID, before string) (string, bool) {
 	for ; l != nil; l = l.within {
 		if !l.runBefore.Load() {
 			continue
 		}
 		if l.earlierPods == nil {
+			metric.EarlierPodsAsked(before, metric.EarlierPodsCouldNotAsk)
 			return "the build's pods could not be asked about (nothing asks the runtime)", true
 		}
 		found, err := l.earlierPods(ctx, under)
 		if err != nil {
+			metric.EarlierPodsAsked(before, metric.EarlierPodsCouldNotAsk)
 			return "the build's pods could not be asked about (" + err.Error() + ")", true
 		}
 		if found != "" {
+			metric.EarlierPodsAsked(before, metric.EarlierPodsNotKnownDead)
 			return found + " of the build is not known to have ended", true
 		}
+		metric.EarlierPodsAsked(before, metric.EarlierPodsDead)
 		return "", false
 	}
 	return "", false

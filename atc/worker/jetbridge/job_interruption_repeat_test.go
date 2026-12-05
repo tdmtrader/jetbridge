@@ -544,6 +544,9 @@ func TestARepeatThatCannotBePreparedSaysItWasNotStarted(t *testing.T) {
 	if !errors.Is(err, runtime.ErrRepeatNotStarted) || !strings.Contains(err.Error(), "the API server is away") {
 		t.Fatalf("prepareRepeat = %v, want runtime.ErrRepeatNotStarted carrying the cause", err)
 	}
+	if errors.Is(err, runtime.ErrNoNodeForRepeat) {
+		t.Errorf("prepareRepeat = %v, which says no node took the repeat", err)
+	}
 	// The earlier run could not be disposed of, so it is not known dead.
 	if !errors.Is(err, runtime.ErrEarlierRunMayBeAlive) {
 		t.Errorf("prepareRepeat = %v, want an error that is runtime.ErrEarlierRunMayBeAlive", err)
@@ -584,6 +587,8 @@ func TestARepeatWhosePodIsNeverScheduledSaysItWasNotStarted(t *testing.T) {
 	}
 	if err := wait(repeatOf(1, "node-1")); !errors.Is(err, runtime.ErrRepeatNotStarted) || !strings.Contains(err.Error(), "node-1") {
 		t.Errorf("a repeat never scheduled = %v, want runtime.ErrRepeatNotStarted naming the node it is kept off", err)
+	} else if !errors.Is(err, runtime.ErrNoNodeForRepeat) {
+		t.Errorf("a repeat never scheduled = %v, want an error that is runtime.ErrNoNodeForRepeat", err)
 	}
 	if err := wait(nil); errors.Is(err, runtime.ErrRepeatNotStarted) {
 		t.Errorf("a first run never scheduled = %v, which claims to be a repeat", err)
@@ -743,6 +748,11 @@ func TestWhereARepeatMayRun(t *testing.T) {
 			if test.refused != "" {
 				if !errors.Is(err, runtime.ErrRepeatNotStarted) || !strings.Contains(err.Error(), test.refused) {
 					t.Fatalf("prepareRepeat = %v, want runtime.ErrRepeatNotStarted saying %q", err, test.refused)
+				}
+				// Which of the reasons a repeat is not started this is: what
+				// the step is counted by.
+				if !errors.Is(err, runtime.ErrNoNodeForRepeat) {
+					t.Errorf("prepareRepeat = %v, want an error that is runtime.ErrNoNodeForRepeat", err)
 				}
 				// The earlier run was disposed of: no node taking the
 				// repeat leaves nothing alive.

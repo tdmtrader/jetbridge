@@ -98,6 +98,16 @@ func driveEveryMetric() {
 	metric.HangarOutputOrphanSweep(map[string]int{"orphan": 1}, false, false)
 	metric.HangarOutputOrphanSweep(map[string]int{"orphan": 0}, true, false)
 
+	// What the loss of a step's pod cost. The outcomes, the refusals and
+	// the questions are on the page from the start; the reasons appear as
+	// they are met.
+	metric.StepInterrupted("preempted", true)
+	metric.StepInterruptionRepeated("preempted", "task")
+	metric.StepInterruptionOutcome(metric.StepInterruptionRecovered)
+	metric.BuildInterruptionRerun("preempted")
+	metric.BuildInterruptionRerunRefused(db.RerunRefusedOptedOut)
+	metric.EarlierPodsAsked(metric.EarlierPodsBeforeRerun, metric.EarlierPodsDead)
+
 	// The periodic tick publishes the sampled tallies and the pool gauges. It
 	// runs until the spec ends, so the comparison waits for a tick rather than
 	// racing one.

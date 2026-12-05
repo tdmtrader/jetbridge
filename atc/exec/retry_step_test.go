@@ -139,10 +139,12 @@ var _ = Describe("Retry Step", func() {
 				lostRuns *LostRuns
 				asked    [][]atc.PlanID
 				answer   func(context.Context) (string, error)
+				counted  interruptionCounts
 			)
 
 			BeforeEach(func() {
 				asked = nil
+				counted = readInterruptionCounts()
 				answer = func(context.Context) (string, error) { return "", nil }
 				ctx, lostRuns = WithLostRuns(ctx)
 				lostRuns.BuildWasRunBefore(func(ctx context.Context, under []atc.PlanID) (string, error) {
@@ -164,6 +166,11 @@ var _ = Describe("Retry Step", func() {
 					Expect(stepOk).To(BeFalse())
 					Expect(attempt2.RunCallCount()).To(Equal(0))
 					Expect(asked).To(Equal([][]atc.PlanID{{"a1", "a1-task"}}))
+				})
+
+				It("counts the question as asked before an attempt, and answered with a pod not known dead", func() {
+					Expect(counted.since(earlierPodsQuestionsFamily, map[string]string{"before": "attempt", "answer": "not_known_dead"})).To(BeNumerically("==", 1))
+					Expect(counted.since(earlierPodsQuestionsFamily, nil)).To(BeNumerically("==", 1))
 				})
 			})
 

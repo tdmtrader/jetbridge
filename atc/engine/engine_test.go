@@ -801,8 +801,17 @@ var _ = Describe("Engine", func() {
 								}
 
 								Context("and nothing else went wrong", func() {
+									var created, refused float64
+
 									BeforeEach(func() {
 										fakeStep.RunReturns(false, interrupted())
+										created, refused = rerunsCreated("preempted"), rerunsRefused("lost_run_may_be_alive")
+									})
+
+									It("counts the rerun by the interruption's reason, and no refusal", func() {
+										waitGroup.Wait()
+										Expect(rerunsCreated("preempted") - created).To(BeNumerically("==", 1))
+										Expect(rerunsRefused("lost_run_may_be_alive") - refused).To(BeZero())
 									})
 
 									It("errors the build, records the interruption on it and reruns it", func() {
@@ -856,7 +865,16 @@ var _ = Describe("Engine", func() {
 								// pod had not ended: the node may still be running the
 								// command, and the build is not run beside it either.
 								Context("and the lost run may still be running its command", func() {
+									var created, refused float64
+
+									It("counts the refusal by why, and no rerun", func() {
+										waitGroup.Wait()
+										Expect(rerunsRefused("lost_run_may_be_alive") - refused).To(BeNumerically("==", 1))
+										Expect(rerunsCreated("preempted") - created).To(BeZero())
+									})
+
 									BeforeEach(func() {
+										created, refused = rerunsCreated("preempted"), rerunsRefused("lost_run_may_be_alive")
 										runs := 0
 										refused := exec.RepeatInterrupted(&scriptedStep{RunStub: func(context.Context, exec.RunState) (bool, error) {
 											runs++

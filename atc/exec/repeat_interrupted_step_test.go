@@ -39,6 +39,9 @@ var _ = Describe("RepeatInterruptedStep", func() {
 		step   Step
 		runOk  bool
 		runErr error
+
+		// counted is what the collectors read before the step ran.
+		counted interruptionCounts
 	)
 
 	lostOn := func(node string, reason runtime.InterruptionReason, started bool) error {
@@ -50,6 +53,7 @@ var _ = Describe("RepeatInterruptedStep", func() {
 	BeforeEach(func() {
 		ctx, cancel = context.WithCancel(context.Background())
 		repeats, results = nil, nil
+		counted = readInterruptionCounts()
 
 		inner = new(scriptedStep)
 		inner.RunStub = func(ctx context.Context, _ RunState) (bool, error) {
@@ -134,6 +138,12 @@ var _ = Describe("RepeatInterruptedStep", func() {
 						"this web saw the step's pod lost once (node spot-3); it is not run again")))
 				Expect(runErr).NotTo(MatchError(ContainSubstring("was run 3 times")))
 			})
+
+			It("is counted as a step whose repeats are spent, with the one loss this web saw", func() {
+				Expect(counted.since(stepInterruptionsFamily, nil)).To(BeNumerically("==", 1))
+				Expect(counted.since(stepRepeatsFamily, nil)).To(BeZero())
+				Expect(counted.since(stepOutcomesFamily, outcome("budget_spent"))).To(BeNumerically("==", 1))
+			})
 		})
 	})
 
@@ -165,6 +175,14 @@ var _ = Describe("RepeatInterruptedStep", func() {
 					"running the step again on another node (repeat 1 of 2)\n"))
 			Expect(execBuildErrorMessages(fixture, build)).To(BeEmpty())
 		})
+
+		It("counts the interruption by its reason, the repeat started, and the step as recovered", func() {
+			Expect(counted.since(stepInterruptionsFamily, map[string]string{"reason": "preempted", "command_started": "true"})).To(BeNumerically("==", 1))
+			Expect(counted.since(stepInterruptionsFamily, nil)).To(BeNumerically("==", 1))
+			Expect(counted.since(stepRepeatsFamily, map[string]string{"reason": "preempted", "type": "task"})).To(BeNumerically("==", 1))
+			Expect(counted.since(stepOutcomesFamily, outcome("recovered"))).To(BeNumerically("==", 1))
+			Expect(counted.since(stepOutcomesFamily, nil)).To(BeNumerically("==", 1))
+		})
 	})
 
 	Context("when the command had not started", func() {
@@ -179,6 +197,10 @@ var _ = Describe("RepeatInterruptedStep", func() {
 			Expect(runErr).ToNot(HaveOccurred())
 			Expect(runOk).To(BeTrue())
 			Expect(inner.RunCallCount()).To(Equal(2))
+		})
+
+		It("counts the interruption as one whose command had not started", func() {
+			Expect(counted.since(stepInterruptionsFamily, map[string]string{"reason": "node_lost", "command_started": "false"})).To(BeNumerically("==", 1))
 		})
 	})
 
@@ -195,6 +217,11 @@ var _ = Describe("RepeatInterruptedStep", func() {
 			Expect(runOk).To(BeFalse())
 			Expect(inner.RunCallCount()).To(Equal(2))
 		})
+
+		// The repeat did what a repeat is for: the command ran to its end.
+		It("counts the step as recovered: the failure is the command's own", func() {
+			Expect(counted.since(stepOutcomesFamily, outcome("recovered"))).To(BeNumerically("==", 1))
+		})
 	})
 
 	Context("when the pod is lost on every run", func() {
@@ -208,6 +235,15 @@ var _ = Describe("RepeatInterruptedStep", func() {
 
 		It("runs the step three times in all: twice again, and no more", func() {
 			Expect(inner.RunCallCount()).To(Equal(InterruptionRepeats + 1))
+		})
+
+		It("counts each interruption, the two repeats started, and the step once as one whose repeats are spent", func() {
+			Expect(counted.since(stepInterruptionsFamily, nil)).To(BeNumerically("==", 3))
+			Expect(counted.since(stepInterruptionsFamily, map[string]string{"reason": "preempted", "command_started": "false"})).To(BeNumerically("==", 1))
+			Expect(counted.since(stepRepeatsFamily, nil)).To(BeNumerically("==", 2))
+			Expect(counted.since(stepRepeatsFamily, map[string]string{"reason": "node_lost", "type": "task"})).To(BeNumerically("==", 1))
+			Expect(counted.since(stepOutcomesFamily, outcome("budget_spent"))).To(BeNumerically("==", 1))
+			Expect(counted.since(stepOutcomesFamily, nil)).To(BeNumerically("==", 1))
 		})
 
 		It("carries every lost node forward to the next run", func() {
@@ -285,6 +321,11 @@ var _ = Describe("RepeatInterruptedStep", func() {
 			Expect(runErr).To(Equal(disaster))
 			Expect(inner.RunCallCount()).To(Equal(1))
 		})
+
+		It("counts nothing: no pod was lost", func() {
+			Expect(counted.since(stepInterruptionsFamily, nil)).To(BeZero())
+			Expect(counted.since(stepOutcomesFamily, nil)).To(BeZero())
+		})
 	})
 
 	Context("when the step fails", func() {
@@ -315,6 +356,11 @@ var _ = Describe("RepeatInterruptedStep", func() {
 			Expect(interrupted).To(BeFalse())
 			Expect(inner.RunCallCount()).To(Equal(2))
 		})
+
+		It("counts the step as ended by an error of the repeat's own", func() {
+			Expect(counted.since(stepOutcomesFamily, outcome("errored"))).To(BeNumerically("==", 1))
+			Expect(counted.since(stepOutcomesFamily, nil)).To(BeNumerically("==", 1))
+		})
 	})
 
 	Context("when the build is aborted while the pod is lost", func() {
@@ -328,6 +374,12 @@ var _ = Describe("RepeatInterruptedStep", func() {
 			Expect(inner.RunCallCount()).To(Equal(1))
 			Expect(execBuildLog(fixture, build, event.OriginSourceStderr)).To(BeEmpty())
 			Expect(execBuildErrorMessages(fixture, build)).To(Equal([]string{"interrupted"}))
+		})
+
+		It("counts the interruption, no repeat, and the step as cancelled", func() {
+			Expect(counted.since(stepInterruptionsFamily, nil)).To(BeNumerically("==", 1))
+			Expect(counted.since(stepRepeatsFamily, nil)).To(BeZero())
+			Expect(counted.since(stepOutcomesFamily, outcome("cancelled"))).To(BeNumerically("==", 1))
 		})
 	})
 
@@ -345,6 +397,11 @@ var _ = Describe("RepeatInterruptedStep", func() {
 			Expect(inner.RunCallCount()).To(Equal(1))
 			Expect(execBuildErrorMessages(fixture, build)).To(Equal([]string{"timeout exceeded"}))
 		})
+
+		It("counts the step as timed out", func() {
+			Expect(counted.since(stepInterruptionsFamily, nil)).To(BeNumerically("==", 1))
+			Expect(counted.since(stepOutcomesFamily, outcome("timed_out"))).To(BeNumerically("==", 1))
+		})
 	})
 
 	Context("when a repeat cannot read an input that was held on the lost node", func() {
@@ -357,6 +414,11 @@ var _ = Describe("RepeatInterruptedStep", func() {
 
 		It("does not run the step a third time", func() {
 			Expect(inner.RunCallCount()).To(Equal(2))
+		})
+
+		It("counts the one repeat started and the step as one whose input was lost", func() {
+			Expect(counted.since(stepRepeatsFamily, nil)).To(BeNumerically("==", 1))
+			Expect(counted.since(stepOutcomesFamily, outcome("input_lost"))).To(BeNumerically("==", 1))
 		})
 
 		It("ends errored with the interruption still its typed cause", func() {
@@ -389,6 +451,10 @@ var _ = Describe("RepeatInterruptedStep", func() {
 			Expect(ok).To(BeTrue())
 			Expect(lost.Node).To(Equal("spot-1"))
 		})
+
+		It("counts the step as one that is never repeated", func() {
+			Expect(counted.since(stepOutcomesFamily, outcome("never_repeated"))).To(BeNumerically("==", 1))
+		})
 	})
 
 	// The runtime could not start the repeat: the earlier run could not be
@@ -417,6 +483,37 @@ var _ = Describe("RepeatInterruptedStep", func() {
 			Expect(runErr).To(MatchError(ContainSubstring("the step was not run again")))
 			Expect(runErr).To(MatchError(ContainSubstring("its node spot-1 still exists: the node may still be running the command")))
 			Expect(execBuildErrorMessages(fixture, build)).To(ConsistOf(ContainSubstring("may still be running the command")))
+		})
+
+		It("counts the step as one whose repeat was not started", func() {
+			Expect(counted.since(stepOutcomesFamily, outcome("not_started"))).To(BeNumerically("==", 1))
+			Expect(counted.since(stepOutcomesFamily, nil)).To(BeNumerically("==", 1))
+		})
+
+		Context("because the earlier run could not be shown dead", func() {
+			BeforeEach(func() {
+				results[1].err = fmt.Errorf("find or create container: %w: %w: pod task-spot-1 has not ended",
+					runtime.ErrRepeatNotStarted, runtime.ErrEarlierRunMayBeAlive)
+			})
+
+			It("counts it as an earlier run that may be alive", func() {
+				Expect(counted.since(stepOutcomesFamily, outcome("earlier_run_may_be_alive"))).To(BeNumerically("==", 1))
+				Expect(counted.since(stepOutcomesFamily, nil)).To(BeNumerically("==", 1))
+			})
+		})
+
+		Context("because no node could take it", func() {
+			BeforeEach(func() {
+				results[1].err = fmt.Errorf("find or create container: %w",
+					runtime.NoNodeForRepeat(fmt.Errorf("%w: no node is ready and schedulable with a ready artifact daemon, so its pod would never be scheduled", runtime.ErrRepeatNotStarted)))
+			})
+
+			It("counts it as no node, and says what it said", func() {
+				Expect(counted.since(stepOutcomesFamily, outcome("no_node"))).To(BeNumerically("==", 1))
+				Expect(counted.since(stepOutcomesFamily, nil)).To(BeNumerically("==", 1))
+				Expect(runErr).To(MatchError(ContainSubstring(
+					"(find or create container: the step could not be run again: no node is ready and schedulable with a ready artifact daemon, so its pod would never be scheduled)")))
+			})
 		})
 	})
 
@@ -491,6 +588,15 @@ var _ = Describe("RepeatInterruptedStep", func() {
 			_, ok := runtime.InterruptionOf(runErr)
 			Expect(ok).To(BeTrue())
 		})
+
+		// The inner step lost the pods and says how it ended; the step
+		// around it lost none of its own.
+		It("counts the inner step's three interruptions and one outcome, and nothing for the step around it", func() {
+			Expect(counted.since(stepInterruptionsFamily, nil)).To(BeNumerically("==", 3))
+			Expect(counted.since(stepRepeatsFamily, map[string]string{"reason": "preempted", "type": "get"})).To(BeNumerically("==", 2))
+			Expect(counted.since(stepOutcomesFamily, outcome("budget_spent"))).To(BeNumerically("==", 1))
+			Expect(counted.since(stepOutcomesFamily, nil)).To(BeNumerically("==", 1))
+		})
 	})
 
 	// A job that says `repeat_on_node_loss: false` has its steps made with
@@ -517,6 +623,14 @@ var _ = Describe("RepeatInterruptedStep", func() {
 			Expect(execBuildLog(fixture, build, event.OriginSourceStderr)).To(BeEmpty())
 			var ended *InterruptedStepError
 			Expect(errors.As(runErr, &ended)).To(BeFalse())
+		})
+
+		It("counts the interruption once, no repeat, and the step as one with repeats off", func() {
+			Expect(counted.since(stepInterruptionsFamily, map[string]string{"reason": "preempted", "command_started": "true"})).To(BeNumerically("==", 1))
+			Expect(counted.since(stepInterruptionsFamily, nil)).To(BeNumerically("==", 1))
+			Expect(counted.since(stepRepeatsFamily, nil)).To(BeZero())
+			Expect(counted.since(stepOutcomesFamily, outcome("repeats_off"))).To(BeNumerically("==", 1))
+			Expect(counted.since(stepOutcomesFamily, nil)).To(BeNumerically("==", 1))
 		})
 
 		Context("when a step it runs inside itself would repeat", func() {
@@ -1237,9 +1351,19 @@ var _ = Describe("The pods of a build that was run before", func() {
 
 	It("are every one known dead when the runtime names none", func() {
 		answer = func() (string, error) { return "", nil }
+		counted := readInterruptionCounts()
 		why, alive := lostRuns.EarlierPodMayBeAlive(ctx, nil)
 		Expect(alive).To(BeFalse())
 		Expect(why).To(BeEmpty())
+		Expect(counted.since(earlierPodsQuestionsFamily, map[string]string{"before": "rerun", "answer": "known_dead"})).To(BeNumerically("==", 1))
+		Expect(counted.since(earlierPodsQuestionsFamily, nil)).To(BeNumerically("==", 1))
+	})
+
+	It("are counted as not known dead when the runtime names one", func() {
+		counted := readInterruptionCounts()
+		lostRuns.EarlierPodMayBeAlive(ctx, nil)
+		Expect(counted.since(earlierPodsQuestionsFamily, map[string]string{"before": "rerun", "answer": "not_known_dead"})).To(BeNumerically("==", 1))
+		Expect(counted.since(earlierPodsQuestionsFamily, nil)).To(BeNumerically("==", 1))
 	})
 
 	It("are taken as possibly alive when they cannot be asked about", func() {
@@ -1247,6 +1371,19 @@ var _ = Describe("The pods of a build that was run before", func() {
 		why, alive := lostRuns.EarlierPodMayBeAlive(ctx, nil)
 		Expect(alive).To(BeTrue())
 		Expect(why).To(Equal("the build's pods could not be asked about (pods is forbidden)"))
+	})
+
+	It("are counted as not asked about when the listing fails, and when nothing asks the runtime", func() {
+		counted := readInterruptionCounts()
+		answer = func() (string, error) { return "", errors.New("pods is forbidden") }
+		lostRuns.EarlierPodMayBeAlive(ctx, nil)
+		Expect(counted.since(earlierPodsQuestionsFamily, map[string]string{"before": "rerun", "answer": "could_not_ask"})).To(BeNumerically("==", 1))
+
+		_, none := WithLostRuns(context.Background())
+		none.BuildWasRunBefore(nil)
+		none.EarlierPodMayBeAlive(ctx, nil)
+		Expect(counted.since(earlierPodsQuestionsFamily, map[string]string{"before": "rerun", "answer": "could_not_ask"})).To(BeNumerically("==", 2))
+		Expect(counted.since(earlierPodsQuestionsFamily, nil)).To(BeNumerically("==", 2))
 	})
 
 	It("are taken as possibly alive when nothing asks the runtime", func() {
@@ -1267,9 +1404,13 @@ var _ = Describe("The pods of a build that was run before", func() {
 		Expect(alive).To(BeFalse())
 
 		var none *LostRuns
+		counted := readInterruptionCounts()
 		_, alive = none.EarlierPodMayBeAlive(ctx, nil)
 		Expect(alive).To(BeFalse())
 		Expect(asked).To(BeEmpty())
+		_, alive = fresh.EarlierPodMayBeAlive(ctx, nil)
+		Expect(alive).To(BeFalse())
+		Expect(counted.since(earlierPodsQuestionsFamily, nil)).To(BeZero())
 	})
 
 	// A build its user aborted ends aborted, as it did: the cancellation is

@@ -91,6 +91,14 @@ func repeatInterruptedRuns(
 		noteUnsettledLostRuns(ctx, unsettled, err)
 		err = noteLostRun(ctx, err)
 	}()
+	// A step that lost a run of its own is counted once, by how it ended.
+	// spent is whether it ended with its repeats spent.
+	var interrupted, spent bool
+	defer func() {
+		if interrupted {
+			metric.StepInterruptionOutcome(interruptionOutcome(ctx, spent, err))
+		}
+	}()
 	ctx = runtime.WithoutRepeat(ctx)
 	if interruptionRepeatsOff(ctx) {
 		return run(ctx)
@@ -137,6 +145,9 @@ func repeatInterruptedRuns(
 		}
 		if err == nil {
 			return ok, nil
+		}
+		if countInterruptedRun(err) {
+			interrupted = true
 		}
 		// An abort or a timeout that came with the loss is reported as
 		// itself, and nothing is run for a build that is going away.
@@ -211,6 +222,7 @@ func repeatInterruptedRuns(
 					"this web saw the step's pod lost %s (%s); it is not run again",
 					repeat, InterruptionRepeats, seen, nodeList(lost))
 			}
+			spent = true
 			// No repeat follows to show this last run dead.
 			alive := runtime.ConfirmLostRunDead(ctx, err)
 			if alive != nil {
@@ -227,9 +239,52 @@ func repeatInterruptedRuns(
 		logger.Info("repeating-interrupted-step", lager.Data{
 			"kind": kind, "repeat": repeat + 1, "interruption": interruption.Interruption(),
 		})
-		metric.RecordStepInterruptionRepeat(ctx, string(interruption.InterruptionReason()), kind)
+		metric.StepInterruptionRepeated(string(interruption.InterruptionReason()), kind)
 		announce(logger, interruption.Interruption(), repeat+1)
 	}
+}
+
+// countInterruptedRun counts err, the error a run of a step ended with, when
+// it is an interruption that took that run, and reports whether it is one.
+// The error of a step that an interruption already ended
+// (InterruptedStepError) is that of a step this one ran inside itself, which
+// counted its own lost runs.
+func countInterruptedRun(err error) bool {
+	var ended *InterruptedStepError
+	var interruption runtime.InterruptionError
+	if err == nil || errors.As(err, &ended) || !errors.As(err, &interruption) {
+		return false
+	}
+	lost := interruption.Interruption()
+	metric.StepInterrupted(string(lost.Reason), lost.CommandStarted)
+	return true
+}
+
+// interruptionOutcome is how a step that lost a run of its own ended with
+// err, as it is counted (metric.StepInterruptionOutcome): by a repeat that
+// ran to its end, or by what stopped the step being run again.
+func interruptionOutcome(ctx context.Context, spent bool, err error) string {
+	switch {
+	case err == nil:
+		return metric.StepInterruptionRecovered
+	case errors.Is(ctx.Err(), context.DeadlineExceeded), isStepTimeout(err):
+		return metric.StepInterruptionTimedOut
+	case ctx.Err() != nil:
+		return metric.StepInterruptionCancelled
+	case spent:
+		return metric.StepInterruptionBudgetSpent
+	case errors.Is(err, runtime.ErrNeverRepeated):
+		return metric.StepInterruptionNeverRepeated
+	case errors.Is(err, runtime.ErrInputLost):
+		return metric.StepInterruptionInputLost
+	case errors.Is(err, runtime.ErrNoNodeForRepeat):
+		return metric.StepInterruptionNoNode
+	case errors.Is(err, runtime.ErrEarlierRunMayBeAlive):
+		return metric.StepInterruptionEarlierRunMayBeAlive
+	case errors.Is(err, runtime.ErrRepeatNotStarted):
+		return metric.StepInterruptionNotStarted
+	}
+	return metric.StepInterruptionErrored
 }
 
 // newRepeatID is an ID no other run of any step has.
@@ -258,6 +313,9 @@ func WithoutInterruptionRepeats(step Step) Step {
 
 func (step WithoutInterruptionRepeatsStep) Run(ctx context.Context, state RunState) (bool, error) {
 	ok, err := step.Step.Run(ContextWithoutInterruptionRepeats(ctx), state)
+	if countInterruptedRun(err) {
+		metric.StepInterruptionOutcome(metric.StepInterruptionRepeatsOff)
+	}
 	return ok, noteLostRun(ctx, lostRunShownDead(ctx, err))
 }
 

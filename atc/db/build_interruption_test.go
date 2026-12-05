@@ -108,6 +108,7 @@ var _ = Describe("a build finished by an interruption", func() {
 			rerun := outcome.Build
 			Expect(rerun).NotTo(BeNil())
 			Expect(outcome.NotRerun).To(BeEmpty())
+			Expect(outcome.Refusal).To(BeEmpty())
 			Expect(rerun.Name()).To(Equal(build.Name() + ".1"))
 			Expect(rerun.RerunOf()).To(Equal(build.ID()))
 			Expect(rerun.RerunNumber()).To(Equal(1))
@@ -436,15 +437,17 @@ var _ = Describe("a build finished by an interruption", func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(third.Build).To(BeNil())
 			Expect(third.NotRerun).To(ContainSubstring("build 1 was already rerun automatically 2 times"))
+			Expect(third.Refusal).To(Equal(db.RerunRefusedBudgetSpent))
 		})
 	})
 
 	Describe("what is never rerun", func() {
-		expectNotRerun := func(build db.Build, why string) {
+		expectNotRerun := func(build db.Build, why string, refusal db.InterruptionRerunRefusal) {
 			GinkgoHelper()
 			outcome, err := build.FinishInterrupted(db.InterruptedBuild{Interruption: spot1})
 			Expect(err).NotTo(HaveOccurred())
 			Expect(outcome.Build).To(BeNil())
+			Expect(outcome.Refusal).To(Equal(refusal))
 			Expect(automaticReruns()).To(BeZero())
 
 			reload(build)
@@ -468,7 +471,7 @@ var _ = Describe("a build finished by an interruption", func() {
 			_, _, err := defaultTeam.SavePipeline(defaultPipelineRef, config, defaultPipeline.ConfigVersion(), false)
 			Expect(err).NotTo(HaveOccurred())
 
-			expectNotRerun(startedBuild(), "its job says repeat_on_node_loss: false")
+			expectNotRerun(startedBuild(), "its job says repeat_on_node_loss: false", db.RerunRefusedOptedOut)
 		})
 
 		It("a build one of whose lost runs may still be running its command", func() {
@@ -478,6 +481,7 @@ var _ = Describe("a build finished by an interruption", func() {
 			Expect(outcome.Build).To(BeNil())
 			Expect(outcome.NotRerun).To(Equal("this build was lost with node spot-1 (preempted); it is not rerun automatically: " +
 				"a step's lost run could not be shown to have ended, and nothing is run beside a command that may still be running"))
+			Expect(outcome.Refusal).To(Equal(db.RerunRefusedLostRunMayBeAlive))
 			Expect(automaticReruns()).To(BeZero())
 			Expect(reload(build).Interruption()).To(Equal(&spot1))
 			Expect(errorEvents(build)[0].Message).To(Equal(outcome.NotRerun))
@@ -494,6 +498,7 @@ var _ = Describe("a build finished by an interruption", func() {
 			Expect(outcome.NotRerun).To(Equal("this build was lost with node spot-1 (preempted); it is not rerun automatically: " +
 				"pod task-abc of the build is not known to have ended, " +
 				"and nothing is run beside a command that may still be running"))
+			Expect(outcome.Refusal).To(Equal(db.RerunRefusedEarlierPods))
 			Expect(automaticReruns()).To(BeZero())
 			Expect(errorEvents(build)[0].Message).To(Equal(outcome.NotRerun))
 		})
@@ -510,6 +515,7 @@ var _ = Describe("a build finished by an interruption", func() {
 			Expect(outcome.Build).To(BeNil())
 			Expect(outcome.NotRerun).To(HavePrefix("this build was lost with node spot-1 (preempted); it is not rerun automatically: " +
 				"its job's config could not be read ("))
+			Expect(outcome.Refusal).To(Equal(db.RerunRefusedConfigUnreadable))
 			Expect(automaticReruns()).To(BeZero())
 			Expect(reload(build).Status()).To(Equal(db.BuildStatusErrored))
 			Expect(errorEvents(build)[0].Message).To(Equal(outcome.NotRerun))
@@ -518,13 +524,13 @@ var _ = Describe("a build finished by an interruption", func() {
 		It("a build its user aborted", func() {
 			build := startedBuild()
 			Expect(build.MarkAsAborted()).To(Succeed())
-			expectNotRerun(build, "")
+			expectNotRerun(build, "", db.RerunRefusedAborted)
 		})
 
 		It("a build of a paused job, and not when the job is unpaused either", func() {
 			build := startedBuild()
 			Expect(job.Pause("someone")).To(Succeed())
-			expectNotRerun(build, "its job is paused")
+			expectNotRerun(build, "its job is paused", db.RerunRefusedJobPaused)
 
 			Expect(job.Unpause()).To(Succeed())
 			Expect(automaticReruns()).To(BeZero())
@@ -533,13 +539,13 @@ var _ = Describe("a build finished by an interruption", func() {
 		It("a build of a paused pipeline", func() {
 			build := startedBuild()
 			Expect(defaultPipeline.Pause("someone")).To(Succeed())
-			expectNotRerun(build, "its pipeline is paused")
+			expectNotRerun(build, "its pipeline is paused", db.RerunRefusedPipelinePaused)
 		})
 
 		It("a build of an archived pipeline", func() {
 			build := startedBuild()
 			Expect(defaultPipeline.Archive()).To(Succeed())
-			expectNotRerun(build, "its pipeline is archived")
+			expectNotRerun(build, "its pipeline is archived", db.RerunRefusedPipelineArchived)
 		})
 
 		It("a build whose job has been removed from the pipeline", func() {
@@ -549,13 +555,13 @@ var _ = Describe("a build finished by an interruption", func() {
 			_, _, err := defaultTeam.SavePipeline(defaultPipelineRef, config, defaultPipeline.ConfigVersion(), false)
 			Expect(err).NotTo(HaveOccurred())
 
-			expectNotRerun(build, "its job is no longer in the pipeline")
+			expectNotRerun(build, "its job is no longer in the pipeline", db.RerunRefusedJobRemoved)
 		})
 
 		It("a build with no job", func() {
 			build, err := defaultTeam.CreateStartedBuild(plan, defaultBuildCreatedBy)
 			Expect(err).NotTo(HaveOccurred())
-			expectNotRerun(build, "")
+			expectNotRerun(build, "", db.RerunRefusedNoJob)
 		})
 
 		It("a Run's build, which records the interruption for its Run", func() {
@@ -576,7 +582,7 @@ var _ = Describe("a build finished by an interruption", func() {
 			_, owned := build.PipelineRunID()
 			Expect(owned).To(BeTrue())
 
-			expectNotRerun(build, "")
+			expectNotRerun(build, "", db.RerunRefusedRunBuild)
 		})
 	})
 })
