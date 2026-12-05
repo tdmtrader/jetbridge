@@ -76,7 +76,7 @@ func countingJobController(clientset *fake.Clientset, podFor func(n int, job *ba
 		}
 		if pod := podFor(n, job); pod != nil {
 			pod.Namespace = job.Namespace
-			pod.Labels = map[string]string{jobNameLabelKey: job.Name, jobUIDLabelKey: string(job.UID), runtimeLabelKey: StepRuntimeJob}
+			pod.Labels = jobPodLabels(job)
 			controller := true
 			pod.OwnerReferences = []metav1.OwnerReference{{APIVersion: "batch/v1", Kind: "Job", Name: job.Name, UID: job.UID, Controller: &controller}}
 			if err := clientset.Tracker().Add(pod); err != nil {

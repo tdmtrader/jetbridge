@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"code.cloudfoundry.org/lager/v3"
@@ -114,11 +115,19 @@ type Container struct {
 	// took the step's earlier runs (prepareRepeat). Empty for a first run.
 	excludedNodes []string
 
-	// stepDir names the step directory of a repeat, or of a repeat's pod this
-	// container found and follows; empty for a first run, whose step
-	// directory is named by the handle (stepDirectory).
+	// stepDir names the step directory of a repeat, of a run that may not be
+	// the step's first (nameLaterRunDirectory), or of a pod this container
+	// found and follows; empty for a first run, whose step directory is
+	// named by the handle (stepDirectory).
 	stepDirMu sync.RWMutex
 	stepDir   string
+
+	// madeRun is set once this container has made a Job or a pod: one it
+	// makes after that is not the step's first (mayHaveRunBefore).
+	madeRun atomic.Bool
+	// foundRepeat is the highest repeat number a Job or pod of this step
+	// carried when this container found it (noteRunFound).
+	foundRepeat atomic.Int32
 
 	// taskCacheIDs is the task_caches row of each of containerSpec.Caches, in
 	// order, as the worker found or made it (Worker.taskCacheIDs). Empty when
@@ -287,6 +296,12 @@ func (c *Container) Run(ctx context.Context, spec runtime.ProcessSpec, io runtim
 			// A live pod this Run reuses may be a repeat's, made by a web
 			// before this one: its step directory is the step's.
 			c.followStepDirectory(existingPod.Annotations)
+			// And its number is that run's. A check's pause pod is reused by
+			// every check after the one it was made for, and says nothing
+			// of this one.
+			if c.containerSpec.Type != db.ContainerTypeCheck {
+				c.noteRunFound(existingPod.Labels)
+			}
 		}
 		// A step with a params Secret makes one only for a pod that is not
 		// there: replacing it under a live pod whose read merely failed could
@@ -332,6 +347,21 @@ func (c *Container) Run(ctx context.Context, spec runtime.ProcessSpec, io runtim
 			process, recoverErr := recoverExecProcess(podName, processID, existingPod)
 			if recoverErr == nil {
 				return process, nil
+			}
+		}
+
+		// A pause pod that is being deleted, or one an interruption ended
+		// with no exit recorded, is an earlier run of the step that this one
+		// has no repeat for (earlier_run.go). The command is not exec'd into
+		// a pod that is going, and a lost pod is not replaced without a
+		// word: the step ends with the interruption, and its repeat disposes
+		// of the pod.
+		if getErr == nil && c.repeatedInPlace() && c.containerSpec.Repeat == nil &&
+			(podTerminal(existingPod) || existingPod.DeletionTimestamp != nil) {
+			if lost := earlierRunInterruption(existingPod); lost != nil {
+				c.noteRunFound(existingPod.Labels)
+				err = lost
+				return nil, err
 			}
 		}
 
@@ -392,6 +422,12 @@ func (c *Container) Run(ctx context.Context, spec runtime.ProcessSpec, io runtim
 		}
 
 		if needsCreate {
+			// A pod of an earlier run of the step may be there under another
+			// name; nothing is made beside it (earlier_run.go).
+			if err = c.earlierRunLeft(ctx, ""); err != nil {
+				return nil, err
+			}
+			c.nameLaterRunDirectory()
 			var pod *corev1.Pod
 			pod, err = c.createPausePod(ctx, spec)
 			if err != nil {
@@ -416,6 +452,10 @@ func (c *Container) Run(ctx context.Context, spec runtime.ProcessSpec, io runtim
 
 	// Fallback direct mode: only used when no executor is configured
 	// (e.g. tests that don't set up SPDY). Bakes command into Pod spec.
+	if err = c.earlierRunLeft(ctx, ""); err != nil {
+		return nil, err
+	}
+	c.nameLaterRunDirectory()
 	var pod *corev1.Pod
 	pod, err = c.createPod(ctx, spec)
 	if err != nil {
@@ -498,6 +538,9 @@ func (c *Container) attach(ctx context.Context, processID string, io runtime.Pro
 	// on web restart. Check the pod annotation for a persisted exit status.
 	if c.executor != nil {
 		c.followStepDirectory(pod.Annotations)
+		if c.containerSpec.Type != db.ContainerTypeCheck {
+			c.noteRunFound(pod.Labels)
+		}
 		// No annotation means the exec has not completed. The error makes
 		// the engine fall through to Run(), which detects the existing pod
 		// and re-execs the command.

@@ -105,6 +105,10 @@ func (p *execProcess) recreatePausePod(ctx context.Context, pod *corev1.Pod) err
 		}
 	}
 
+	// The pod that died may have staged the step's directory on its node,
+	// and the replacement may land on another: it writes one of its own, so
+	// what the dead pod left is under a name no later step resolves.
+	p.container.nameLaterRunDirectory()
 	created, createErr := p.container.createPausePod(ctx, p.processSpec)
 	if createErr != nil {
 		return fmt.Errorf("recreate pause pod %s: %w", p.podName, createErr)

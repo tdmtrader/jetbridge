@@ -350,6 +350,21 @@ func (c *Container) createStepJob(ctx context.Context, job *batchv1.Job, allowan
 		if created.Spec.Suspend == nil || !*created.Spec.Suspend {
 			return false, errors.New("step job was not created suspended")
 		}
+		// The Job is suspended: nothing of it runs yet. A pod of an earlier
+		// run of the step may be there with no Job of this name (an
+		// interrupted Wait deletes its Job on the way out, and the pod is
+		// still terminating). This Job is then never started: it is deleted
+		// again, and the step ends with that pod's interruption
+		// (earlier_run.go).
+		if lost := c.earlierRunLeft(ctx, created.UID); lost != nil {
+			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			if delErr := deleteStepJob(cleanupCtx, c.clientset, c.config.Namespace, created.Name, created.UID); delErr != nil {
+				logger.Error("failed-to-delete-step-job-not-started-beside-an-earlier-run", delErr)
+			}
+			cancel()
+			return false, lost
+		}
+		c.madeRun.Store(true)
 		c.mu.Lock()
 		c.jobUID = created.UID
 		c.jobPodName = ""
@@ -565,6 +580,7 @@ func (c *Container) awaitJobPod(ctx context.Context) (*corev1.Pod, error) {
 			c.jobPodName = pod.Name
 			c.mu.Unlock()
 			c.followStepDirectory(pod.Annotations)
+			c.noteRunFound(pod.Labels)
 			return pod, nil
 		}
 		if !errors.Is(err, errJobPodNotFound) {
@@ -661,6 +677,9 @@ func (c *Container) runAsJob(ctx context.Context, spec runtime.ProcessSpec, pio 
 	if c.envelopes != nil {
 		c.envelopes.Forget(c.podName)
 	}
+	// A run that may not be the step's first writes a step directory of its
+	// own; one that finds a Job to follow takes that Job's (earlier_run.go).
+	c.nameLaterRunDirectory()
 	job, allowance, err := c.buildStepJob(spec, hasEnvelope)
 	if err != nil {
 		// A step whose own composition is refused may come back to a Job made
@@ -685,7 +704,10 @@ func (c *Container) runAsJob(ctx context.Context, spec runtime.ProcessSpec, pio 
 		if hasEnvelope {
 			c.envelopes.Forget(c.podName)
 		}
-		metric.Metrics.FailedContainers.Inc()
+		// An earlier run's pod in the way is no failure to make a container.
+		if _, interrupted := runtime.InterruptionOf(err); !interrupted {
+			metric.Metrics.FailedContainers.Inc()
+		}
 		return nil, wrapIfTransient(err)
 	}
 	metric.Metrics.ContainersCreated.Inc()
@@ -716,6 +738,7 @@ func (c *Container) attachJob(ctx context.Context, processID string) (runtime.Pr
 	c.jobPodName = pod.Name
 	c.mu.Unlock()
 	c.followStepDirectory(pod.Annotations)
+	c.noteRunFound(pod.Labels)
 	// A pod lost with its node says so, and the exit the loss left on it is
 	// not the command's. An attach error here would send the step to Run,
 	// which replaces a finished Job and runs the command again.
@@ -759,6 +782,7 @@ func (c *Container) stepJobLostItsPod(ctx context.Context) runtime.InterruptionE
 	for _, condition := range job.Status.Conditions {
 		if condition.Type == batchv1.JobFailed && condition.Status == corev1.ConditionTrue &&
 			condition.Reason == batchv1.JobReasonPodFailurePolicy {
+			c.noteRunFound(job.Labels)
 			return runtime.NewInterruptionError(
 				// The command is counted as started: nothing is left to say it was not.
 				runtime.Interruption{Reason: runtime.InterruptionEvicted, CommandStarted: true},

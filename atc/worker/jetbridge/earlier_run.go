@@ -1,0 +1,212 @@
+package jetbridge
+
+// What the earlier runs of a step left, asked wherever the runtime is about
+// to make a pod or a Job for the step.
+//
+// A repeat is told it is one (runtime.Repeat) and disposes of the earlier
+// runs before it makes anything (prepareRepeat). A step run with no repeat
+// can meet an earlier run all the same: a web that restarted runs the step
+// from the top, and a check reuses its container. Such a step found what the
+// earlier run left only under the step's own Job or pod name. A Job's pod
+// that outlived its Job (an interrupted Wait deletes the Job on its way out,
+// and the pod terminates for as long as its node takes) was under no name it
+// looked at, and a new Job was made beside it.
+//
+// The rule is one, and the repeat's:
+//
+//   - Every pod of the step carries the step's handle (handleLabelKey), on
+//     either step runtime, with or without a Job. stepPods lists them, and it
+//     is what a repeat's setup disposes of (discardInterruptedRun) and what a
+//     creation with no repeat looks at (earlierRunLeft).
+//   - A creation with no repeat that finds a pod of an earlier run that may
+//     be alive, or that was lost, makes nothing. It ends with that pod's
+//     interruption. The step is then repeated like any interrupted step: the
+//     repeat's setup deletes the pod without force, waits until it is known
+//     dead, refuses when it is not, keeps the repeat off its node and names
+//     the repeat a step directory of its own. Nothing here waits, so an
+//     aborted build or a step past its timeout ends at once.
+//   - A run that may not be the step's first and found nothing writes a step
+//     directory of its own all the same (nameLaterRunDirectory): what a run
+//     before it left on another node is then under a name no later step is
+//     told to resolve.
+//
+// A first run pays nothing for this. Its container was made for it, so its
+// handle is new and no pod can carry it: nothing is listed, and its pod and
+// its directory are what they were. A container found already made (a web
+// before this one had it, or it is a check's) pays one list of pods by label
+// when a Job or pause pod is made for it.
+//
+// An exact execution is not looked at. Nothing of one is removed or run again
+// here, and its lost outcome stays unresolved.
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"fmt"
+	"strconv"
+	"time"
+
+	"github.com/concourse/concourse/atc/db"
+	"github.com/concourse/concourse/atc/runtime"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+)
+
+// stepPods lists every pod that carries this step's handle: the pause pod of
+// the exec step runtime, the pod of a step Job, and a Job's pod whose Job is
+// gone.
+func (c *Container) stepPods(ctx context.Context) ([]corev1.Pod, error) {
+	handle := c.handle
+	if len(handle) > 63 {
+		// As buildPodLabels cuts it.
+		handle = handle[:63]
+	}
+	listed, err := c.clientset.CoreV1().Pods(c.config.Namespace).List(ctx, metav1.ListOptions{
+		LabelSelector: handleLabelKey + "=" + handle,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return listed.Items, nil
+}
+
+// repeatedInPlace reports whether this container's step is one the engine
+// may run again in place: not an exact execution, and not a container that
+// was only looked up.
+func (c *Container) repeatedInPlace() bool {
+	return !c.lookedUp && c.containerSpec.ExecutionControl == nil
+}
+
+// mayHaveRunBefore reports whether a run of this step may have gone before
+// the one about to be made: its container was found already made, or this
+// container made a pod or a Job before.
+func (c *Container) mayHaveRunBefore() bool {
+	return c.reused || c.madeRun.Load()
+}
+
+// nameLaterRunDirectory gives a run that may not be the step's first, and is
+// not a repeat, a step directory of its own, before its pod is composed. A
+// first run keeps steps/<handle>, and a repeat has the directory its setup
+// named. So does a check: no later step reads a check's directory, and every
+// check of a resource reuses the one container.
+//
+// A Job or pod the step then finds and follows names its own directory, and
+// that one is taken instead (followStepDirectory).
+func (c *Container) nameLaterRunDirectory() {
+	if !c.mayHaveRunBefore() || !c.repeatedInPlace() || c.containerSpec.Repeat != nil {
+		return
+	}
+	if c.containerSpec.Type == db.ContainerTypeCheck || c.metadata.Type == db.ContainerTypeCheck {
+		return
+	}
+	c.stepDirMu.Lock()
+	c.stepDir = repeatStepDirectory(c.handle, newRunID())
+	c.stepDirMu.Unlock()
+}
+
+// newRunID is an ID no other run of any step has, fit to name a step
+// directory (validRepeatID).
+func newRunID() string {
+	var id [8]byte
+	if _, err := rand.Read(id[:]); err != nil {
+		return strconv.FormatInt(time.Now().UnixNano(), 36)
+	}
+	return hex.EncodeToString(id[:])
+}
+
+// earlierRunLeft is the interruption of a run of this step that went before
+// the one about to be made and left a pod, or nil. made is the UID of the
+// step Job this run has just created, still suspended; its pods are this
+// run's.
+//
+// The caller makes nothing when it is not nil. A pod that is not terminal is
+// preferred to one that is: it is the one that may be running the command.
+func (c *Container) earlierRunLeft(ctx context.Context, made types.UID) error {
+	if !c.mayHaveRunBefore() || !c.repeatedInPlace() || c.containerSpec.Repeat != nil {
+		return nil
+	}
+	pods, err := c.stepPods(ctx)
+	if err != nil {
+		return wrapIfTransient(fmt.Errorf("listing the pods the step's earlier runs left: %w", err))
+	}
+	var lost runtime.InterruptionError
+	terminal := true
+	for i := range pods {
+		pod := &pods[i]
+		if made != "" && pod.Labels[jobUIDLabelKey] == string(made) {
+			continue
+		}
+		interruption := earlierRunInterruption(pod)
+		if interruption == nil {
+			continue
+		}
+		c.noteRunFound(pod.Labels)
+		if lost == nil || (terminal && !podTerminal(pod)) {
+			lost, terminal = interruption, podTerminal(pod)
+		}
+	}
+	if lost == nil {
+		return nil
+	}
+	return lost
+}
+
+// earlierRunInterruption is the interruption that a pod of an earlier run of
+// a step stands for, when the step comes to it with no repeat:
+//
+//   - a pod that is not terminal may be running the command, whether or not
+//     it is being deleted. Nothing is run in it or beside it;
+//   - a terminal pod that an interruption took, with no exit recorded, is a
+//     lost run. It is known dead, and the run that follows it is a repeat;
+//   - any other terminal pod is a run that ended by itself, and stands for
+//     nothing: nil.
+//
+// A pause pod says nothing of the command exec'd into it, so its command is
+// counted as started.
+func earlierRunInterruption(pod *corev1.Pod) runtime.InterruptionError {
+	started := pod.Labels[runtimeLabelKey] != StepRuntimeJob || commandMayHaveStarted(pod)
+	if podTerminal(pod) {
+		if _, recorded := pod.Annotations[exitStatusAnnotationKey]; recorded {
+			return nil
+		}
+		return interruptionErrorForPod(pod, false, started, nil)
+	}
+	state := "is still there"
+	if pod.DeletionTimestamp != nil {
+		state = "is still being deleted"
+	}
+	return interruptionErrorForPod(pod, true, started,
+		fmt.Errorf("pod %s of an earlier run of the step %s (%s), so nothing is run in it or beside it", pod.Name, state, pod.Status.Phase))
+}
+
+// noteRunFound remembers the repeat number that a Job or pod of this step
+// carries, when the container found it and did not make it. It is the number
+// of the run an interruption of this container then reports (lostRunRepeat).
+func (c *Container) noteRunFound(labels map[string]string) {
+	number, err := strconv.Atoi(labels[repeatLabelKey])
+	if err != nil || number <= 0 {
+		return
+	}
+	for {
+		known := c.foundRepeat.Load()
+		if int32(number) <= known || c.foundRepeat.CompareAndSwap(known, int32(number)) {
+			return
+		}
+	}
+}
+
+// lostRunRepeat is which run of the step a run of this container is: 0 for a
+// first run, the repeat's number for a repeat, and for a run a web found
+// after a restart the number its Job or pod carries. The engine counts its
+// repeats from it (runtime.LostRunRepeat), so a web that restarted does not
+// give the step a new budget while the lost run's Job or pod is there to
+// read.
+func (c *Container) lostRunRepeat() int {
+	number := int(c.foundRepeat.Load())
+	if repeat := c.containerSpec.Repeat; repeat != nil && repeat.Number > number {
+		number = repeat.Number
+	}
+	return number
+}

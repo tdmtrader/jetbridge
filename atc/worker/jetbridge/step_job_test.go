@@ -181,6 +181,19 @@ func TestBuildStepJobForAResourceCommandCarriesTokenAndAnswer(t *testing.T) {
 	}
 }
 
+// jobPodLabels are the labels the Job controller gives a Job's pod: the pod
+// template's, which carry the step's handle, and its own two.
+func jobPodLabels(job *batchv1.Job) map[string]string {
+	labels := map[string]string{}
+	for key, value := range job.Spec.Template.Labels {
+		labels[key] = value
+	}
+	labels[jobNameLabelKey] = job.Name
+	labels[jobUIDLabelKey] = string(job.UID)
+	labels[runtimeLabelKey] = StepRuntimeJob
+	return labels
+}
+
 // jobControllerDouble stands in for the Job controller on the fake
 // clientset: a Job gets the pod the caller describes, labelled and owned the
 // way the controller does it, once it is not suspended (at its creation, or
@@ -192,7 +205,7 @@ func jobControllerDouble(clientset *fake.Clientset, podFor func(job *batchv1.Job
 			return nil
 		}
 		pod.Namespace = job.Namespace
-		pod.Labels = map[string]string{jobNameLabelKey: job.Name, jobUIDLabelKey: string(job.UID), runtimeLabelKey: StepRuntimeJob}
+		pod.Labels = jobPodLabels(job)
 		controller := true
 		pod.OwnerReferences = []metav1.OwnerReference{{APIVersion: "batch/v1", Kind: "Job", Name: job.Name, UID: job.UID, Controller: &controller}}
 		return clientset.Tracker().Add(pod)
@@ -235,11 +248,18 @@ func jobControllerDouble(clientset *fake.Clientset, podFor func(job *batchv1.Job
 	clientset.PrependReactor("delete", "jobs", func(action k8stesting.Action) (bool, k8sruntime.Object, error) {
 		// The tracker, not the clientset: a reactor runs under the fake's
 		// lock, and a clientset call from inside it deadlocks.
+		// The garbage collector takes the pods the Job owns, by its UID: a
+		// pod of a Job of this name that went before is not this Job's.
 		name := action.(k8stesting.DeleteAction).GetName()
+		stored, err := clientset.Tracker().Get(jobs, action.GetNamespace(), name)
+		if err != nil {
+			return false, nil, nil
+		}
+		uid := string(stored.(*batchv1.Job).UID)
 		listed, _ := clientset.Tracker().List(schema.GroupVersionResource{Version: "v1", Resource: "pods"}, schema.GroupVersionKind{Version: "v1", Kind: "Pod"}, action.GetNamespace(), metav1.ListOptions{})
 		if pods, ok := listed.(*corev1.PodList); ok {
 			for _, pod := range pods.Items {
-				if pod.Labels[jobNameLabelKey] == name {
+				if pod.Labels[jobNameLabelKey] == name && pod.Labels[jobUIDLabelKey] == uid {
 					_ = clientset.Tracker().Delete(schema.GroupVersionResource{Version: "v1", Resource: "pods"}, pod.Namespace, pod.Name)
 				}
 			}

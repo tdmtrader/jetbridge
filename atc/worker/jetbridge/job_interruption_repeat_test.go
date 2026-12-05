@@ -378,7 +378,7 @@ func TestARepeatRunsOnlyWhenTheEarlierRunIsKnownDead(t *testing.T) {
 	lostPod := func(name string) *corev1.Pod {
 		pod := terminatedJobPod("lost-pod", 0)
 		pod.Namespace = "test-ns"
-		pod.Labels = map[string]string{jobNameLabelKey: name}
+		pod.Labels = map[string]string{jobNameLabelKey: name, handleLabelKey: "step-handle"}
 		pod.Status = corev1.PodStatus{Phase: corev1.PodRunning}
 		deleting := metav1.Now()
 		pod.DeletionTimestamp = &deleting
@@ -798,7 +798,7 @@ func TestARepeatDeletesTheEarlierRunsStepDirectoriesFromALostNodeThatAnswers(t *
 		container.storageBackend = repeatBackend(t, transport, map[string]string{"node-1": "10.0.0.1", "node-2": "10.0.0.2"})
 		earlier := terminatedJobPod("earlier-repeat", 143)
 		earlier.Namespace = "test-ns"
-		earlier.Labels = map[string]string{jobNameLabelKey: container.podName, repeatIDLabelKey: "run-1"}
+		earlier.Labels = map[string]string{jobNameLabelKey: container.podName, handleLabelKey: container.handle, repeatIDLabelKey: "run-1"}
 		earlier.Annotations = map[string]string{stepDirectoryAnnotation: "step-handle.repeat-run-1"}
 		if _, err := clientset.CoreV1().Pods("test-ns").Create(context.Background(), earlier, metav1.CreateOptions{}); err != nil {
 			t.Fatal(err)

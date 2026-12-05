@@ -282,7 +282,7 @@ func TestAnExactExecutionsInterruptionCarriesNoWayToRemoveIt(t *testing.T) {
 	})
 	pod := terminatedJobPod("lost-pod", 143)
 	pod.Namespace = "test-ns"
-	pod.Labels = map[string]string{jobNameLabelKey: exact.podName}
+	pod.Labels = map[string]string{jobNameLabelKey: exact.podName, handleLabelKey: exact.handle}
 	if _, err := clientset.CoreV1().Pods("test-ns").Create(ctx, pod, metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
 	}
