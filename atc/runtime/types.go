@@ -323,6 +323,11 @@ type ContainerSpec struct {
 
 	// Sidecars defines service containers to run alongside the main container.
 	Sidecars []atc.SidecarConfig
+
+	// Repeat is set when the step is being run again in place after an
+	// interruption (repeat.go). Nil for a step's first run, and always nil
+	// for a put.
+	Repeat *Repeat
 }
 
 // Param is one of a task's params: the environment variable Name set to Value.

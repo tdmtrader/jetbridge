@@ -1,0 +1,416 @@
+package exec_test
+
+import (
+	"context"
+	"errors"
+	"fmt"
+
+	"code.cloudfoundry.org/clock"
+	"github.com/concourse/concourse/atc"
+	"github.com/concourse/concourse/atc/db"
+	"github.com/concourse/concourse/atc/engine"
+	"github.com/concourse/concourse/atc/event"
+	. "github.com/concourse/concourse/atc/exec"
+	"github.com/concourse/concourse/atc/runtime"
+	"github.com/concourse/concourse/vars"
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
+)
+
+// A step interrupted by the loss of its pod is run again in place, on another
+// node, up to InterruptionRepeats times. The build goes on: nothing is logged
+// as an error unless the step ends with one.
+var _ = Describe("RepeatInterruptedStep", func() {
+	var (
+		ctx    context.Context
+		cancel func()
+
+		inner *scriptedStep
+		// repeats is the repeat each run of the inner step was told it is.
+		repeats []*runtime.Repeat
+		// results is what each run of the inner step returns, in order.
+		results []scriptedResult
+
+		fixture         *execDBFixture
+		build           db.Build
+		delegateFactory BuildStepDelegateFactory
+		state           RunState
+
+		step   Step
+		runOk  bool
+		runErr error
+	)
+
+	lostOn := func(node string, reason runtime.InterruptionReason, started bool) error {
+		return fmt.Errorf("run task: %w", runtime.NewInterruptionError(runtime.Interruption{
+			Reason: reason, Pod: "task-" + node, Node: node, CommandStarted: started,
+		}, errors.New("pod interrupted")))
+	}
+
+	BeforeEach(func() {
+		ctx, cancel = context.WithCancel(context.Background())
+		repeats, results = nil, nil
+
+		inner = new(scriptedStep)
+		inner.RunStub = func(ctx context.Context, _ RunState) (bool, error) {
+			repeats = append(repeats, runtime.RepeatFrom(ctx))
+			result := results[len(repeats)-1]
+			if result.then != nil {
+				result.then()
+			}
+			return result.ok, result.err
+		}
+
+		fixture = useExecDB()
+		_, _, _, build = createExecJobBuild(
+			fixture,
+			"repeat-interrupted-team",
+			atc.PipelineRef{Name: "some-pipeline"},
+			atc.Config{Jobs: atc.JobConfigs{{Name: "some-job"}}},
+			"some-user",
+		)
+		delegateFactory = buildStepDelegateFactory(func(state RunState) BuildStepDelegate {
+			return engine.NewBuildStepDelegate(build, "some-plan-id", state, clock.NewClock(), false)
+		})
+		state = NewRunState(noopStepper, vars.StaticVariables{})
+
+		step = LogError(RepeatInterrupted(inner, "task", delegateFactory), delegateFactory)
+	})
+
+	AfterEach(func() { cancel() })
+
+	JustBeforeEach(func() {
+		runOk, runErr = step.Run(ctx, state)
+	})
+
+	Context("when the step's pod is lost once and the second run succeeds", func() {
+		BeforeEach(func() {
+			results = []scriptedResult{
+				{err: lostOn("spot-1", runtime.InterruptionPreempted, true)},
+				{ok: true},
+			}
+		})
+
+		It("runs the step again and returns the second run's result", func() {
+			Expect(runErr).ToNot(HaveOccurred())
+			Expect(runOk).To(BeTrue())
+			Expect(inner.RunCallCount()).To(Equal(2))
+		})
+
+		It("tells the first run nothing and the second that it is repeat 1, with the lost node", func() {
+			Expect(repeats).To(HaveLen(2))
+			Expect(repeats[0]).To(BeNil())
+			Expect(repeats[1]).To(Equal(&runtime.Repeat{Number: 1, LostNodes: []string{"spot-1"}}))
+		})
+
+		It("says so in the build log in one line, and logs no error", func() {
+			Expect(execBuildLog(fixture, build, event.OriginSourceStderr)).To(Equal(
+				"the step's pod task-spot-1 was lost: it was preempted on node spot-1; its command had started; " +
+					"running the step again on another node (repeat 1 of 2)\n"))
+			Expect(execBuildErrorMessages(fixture, build)).To(BeEmpty())
+		})
+	})
+
+	Context("when the command had not started", func() {
+		BeforeEach(func() {
+			results = []scriptedResult{
+				{err: lostOn("spot-1", runtime.InterruptionNodeLost, false)},
+				{ok: true},
+			}
+		})
+
+		It("runs the step again all the same", func() {
+			Expect(runErr).ToNot(HaveOccurred())
+			Expect(runOk).To(BeTrue())
+			Expect(inner.RunCallCount()).To(Equal(2))
+		})
+	})
+
+	Context("when the second run fails", func() {
+		BeforeEach(func() {
+			results = []scriptedResult{
+				{err: lostOn("spot-1", runtime.InterruptionEvicted, true)},
+				{ok: false},
+			}
+		})
+
+		It("returns the failure and runs nothing more", func() {
+			Expect(runErr).ToNot(HaveOccurred())
+			Expect(runOk).To(BeFalse())
+			Expect(inner.RunCallCount()).To(Equal(2))
+		})
+	})
+
+	Context("when the pod is lost on every run", func() {
+		BeforeEach(func() {
+			results = []scriptedResult{
+				{err: lostOn("spot-1", runtime.InterruptionPreempted, true)},
+				{err: lostOn("spot-2", runtime.InterruptionNodeLost, true)},
+				{err: lostOn("spot-3", runtime.InterruptionPreempted, false)},
+			}
+		})
+
+		It("runs the step three times in all: twice again, and no more", func() {
+			Expect(inner.RunCallCount()).To(Equal(InterruptionRepeats + 1))
+		})
+
+		It("carries every lost node forward to the next run", func() {
+			Expect(repeats[1]).To(Equal(&runtime.Repeat{Number: 1, LostNodes: []string{"spot-1"}}))
+			Expect(repeats[2]).To(Equal(&runtime.Repeat{Number: 2, LostNodes: []string{"spot-1", "spot-2"}}))
+		})
+
+		It("ends errored with the last interruption still its typed cause", func() {
+			Expect(runErr).To(HaveOccurred())
+			lost, ok := runtime.InterruptionOf(runErr)
+			Expect(ok).To(BeTrue())
+			Expect(lost).To(Equal(runtime.Interruption{
+				Reason: runtime.InterruptionPreempted, Pod: "task-spot-3", Node: "spot-3",
+			}))
+		})
+
+		It("names every lost node in the error the build shows, and records the interruption on it", func() {
+			var messages []string
+			var recorded []*event.Interruption
+			for _, e := range execBuildEvents(fixture, build) {
+				if errored, ok := e.(event.Error); ok {
+					messages = append(messages, errored.Message)
+					recorded = append(recorded, errored.Interruption)
+				}
+			}
+			Expect(messages).To(Equal([]string{
+				"the step's pod task-spot-3 was lost: it was preempted on node spot-3; its command had not started; " +
+					"the step was run 3 times and lost its pod each time (nodes spot-1, spot-2, spot-3); it is not run again",
+			}))
+			Expect(recorded).To(Equal([]*event.Interruption{{Reason: "preempted", Pod: "task-spot-3", Node: "spot-3"}}))
+		})
+
+		It("logs one line for each repeat", func() {
+			Expect(execBuildLog(fixture, build, event.OriginSourceStderr)).To(Equal(
+				"the step's pod task-spot-1 was lost: it was preempted on node spot-1; its command had started; " +
+					"running the step again on another node (repeat 1 of 2)\n" +
+					"the step's pod task-spot-2 was lost: node spot-2 was lost; its command had started; " +
+					"running the step again on another node (repeat 2 of 2)\n"))
+		})
+	})
+
+	Context("when the same node is lost twice", func() {
+		BeforeEach(func() {
+			results = []scriptedResult{
+				{err: lostOn("spot-1", runtime.InterruptionPodDeleted, true)},
+				{err: lostOn("spot-1", runtime.InterruptionPodDeleted, true)},
+				{ok: true},
+			}
+		})
+
+		It("names it once among the nodes to keep away from", func() {
+			Expect(repeats[2]).To(Equal(&runtime.Repeat{Number: 2, LostNodes: []string{"spot-1"}}))
+		})
+	})
+
+	Context("when the step errors for any other reason", func() {
+		disaster := errors.New("disaster")
+
+		BeforeEach(func() {
+			results = []scriptedResult{{err: disaster}}
+		})
+
+		It("is not run again", func() {
+			Expect(runErr).To(Equal(disaster))
+			Expect(inner.RunCallCount()).To(Equal(1))
+		})
+	})
+
+	Context("when the step fails", func() {
+		BeforeEach(func() {
+			results = []scriptedResult{{ok: false}}
+		})
+
+		It("is not run again", func() {
+			Expect(runErr).ToNot(HaveOccurred())
+			Expect(runOk).To(BeFalse())
+			Expect(inner.RunCallCount()).To(Equal(1))
+		})
+	})
+
+	Context("when a repeat errors for another reason", func() {
+		disaster := errors.New("disaster")
+
+		BeforeEach(func() {
+			results = []scriptedResult{
+				{err: lostOn("spot-1", runtime.InterruptionPreempted, true)},
+				{err: disaster},
+			}
+		})
+
+		It("ends with that error, which is not an interruption", func() {
+			Expect(runErr).To(Equal(disaster))
+			_, interrupted := runtime.InterruptionOf(runErr)
+			Expect(interrupted).To(BeFalse())
+			Expect(inner.RunCallCount()).To(Equal(2))
+		})
+	})
+
+	Context("when the build is aborted while the pod is lost", func() {
+		BeforeEach(func() {
+			results = []scriptedResult{
+				{err: lostOn("spot-1", runtime.InterruptionPreempted, true), then: func() { cancel() }},
+			}
+		})
+
+		It("is not run again, and says nothing of a repeat", func() {
+			Expect(inner.RunCallCount()).To(Equal(1))
+			Expect(execBuildLog(fixture, build, event.OriginSourceStderr)).To(BeEmpty())
+			Expect(execBuildErrorMessages(fixture, build)).To(Equal([]string{"interrupted"}))
+		})
+	})
+
+	Context("when the step is past its timeout", func() {
+		BeforeEach(func() {
+			var expire func()
+			ctx, expire = context.WithTimeout(ctx, 0)
+			DeferCleanup(expire)
+			results = []scriptedResult{
+				{err: lostOn("spot-1", runtime.InterruptionPreempted, true)},
+			}
+		})
+
+		It("is not run again", func() {
+			Expect(inner.RunCallCount()).To(Equal(1))
+			Expect(execBuildErrorMessages(fixture, build)).To(Equal([]string{"timeout exceeded"}))
+		})
+	})
+
+	Context("when a repeat cannot read an input that was held on the lost node", func() {
+		BeforeEach(func() {
+			results = []scriptedResult{
+				{err: lostOn("spot-1", runtime.InterruptionNodeLost, true)},
+				{err: fmt.Errorf("streaming input: %w: artifact not found on node spot-1 or any peer (key=abc)", runtime.ErrInputLost)},
+			}
+		})
+
+		It("does not run the step a third time", func() {
+			Expect(inner.RunCallCount()).To(Equal(2))
+		})
+
+		It("ends errored with the interruption still its typed cause", func() {
+			lost, ok := runtime.InterruptionOf(runErr)
+			Expect(ok).To(BeTrue())
+			Expect(lost.Node).To(Equal("spot-1"))
+			Expect(errors.Is(runErr, runtime.ErrInputLost)).To(BeTrue())
+		})
+
+		It("says the input was lost with the node", func() {
+			Expect(execBuildErrorMessages(fixture, build)).To(Equal([]string{
+				"the step's pod task-spot-1 was lost: node spot-1 was lost; its command had started; " +
+					"the step could not be run again because an input it reads was lost with node spot-1 " +
+					"(streaming input: an input is no longer readable: artifact not found on node spot-1 or any peer (key=abc))",
+			}))
+		})
+	})
+
+	Context("when the runtime refuses to run the step again", func() {
+		BeforeEach(func() {
+			results = []scriptedResult{
+				{err: lostOn("spot-1", runtime.InterruptionNodeLost, false)},
+				{err: fmt.Errorf("find or create container: %w", runtime.ErrNeverRepeated)},
+			}
+		})
+
+		It("ends errored with the interruption its typed cause, having run nothing a second time", func() {
+			Expect(inner.RunCallCount()).To(Equal(2))
+			lost, ok := runtime.InterruptionOf(runErr)
+			Expect(ok).To(BeTrue())
+			Expect(lost.Node).To(Equal("spot-1"))
+		})
+	})
+
+	// A step that runs other steps (a task fetching its image) reaches the
+	// end of an inner step's repeats as an interruption of its own. It does
+	// not multiply the budget.
+	Context("when a step inside this one already spent its repeats", func() {
+		BeforeEach(func() {
+			spent := new(scriptedStep)
+			spent.RunReturns(false, lostOn("spot-1", runtime.InterruptionPreempted, true))
+			image := RepeatInterrupted(spent, "get", delegateFactory)
+			results = []scriptedResult{{}}
+			inner.RunStub = func(ctx context.Context, state RunState) (bool, error) {
+				repeats = append(repeats, runtime.RepeatFrom(ctx))
+				return image.Run(ctx, state)
+			}
+		})
+
+		It("is not run again", func() {
+			Expect(inner.RunCallCount()).To(Equal(1))
+			_, ok := runtime.InterruptionOf(runErr)
+			Expect(ok).To(BeTrue())
+		})
+	})
+
+	Describe("with attempts", func() {
+		var attempt2 *scriptedStep
+
+		BeforeEach(func() {
+			attempt2 = new(scriptedStep)
+			attempt2.RunReturns(true, nil)
+			step = Retry(
+				LogError(RepeatInterrupted(inner, "task", delegateFactory), delegateFactory),
+				LogError(RepeatInterrupted(attempt2, "task", delegateFactory), delegateFactory),
+			)
+		})
+
+		Context("when the first attempt's pod is lost and its repeat succeeds", func() {
+			BeforeEach(func() {
+				results = []scriptedResult{
+					{err: lostOn("spot-1", runtime.InterruptionPreempted, true)},
+					{ok: true},
+				}
+			})
+
+			It("spends no attempt on the interruption", func() {
+				Expect(runErr).ToNot(HaveOccurred())
+				Expect(runOk).To(BeTrue())
+				Expect(inner.RunCallCount()).To(Equal(2))
+				Expect(attempt2.RunCallCount()).To(Equal(0))
+			})
+		})
+
+		Context("when the first attempt's pod is lost and its repeat fails", func() {
+			BeforeEach(func() {
+				results = []scriptedResult{
+					{err: lostOn("spot-1", runtime.InterruptionPreempted, true)},
+					{ok: false},
+				}
+			})
+
+			It("counts one failed attempt, not two, and goes on to the next", func() {
+				Expect(inner.RunCallCount()).To(Equal(2))
+				Expect(attempt2.RunCallCount()).To(Equal(1))
+				Expect(runOk).To(BeTrue())
+			})
+		})
+
+		Context("when the first attempt spends its repeats", func() {
+			BeforeEach(func() {
+				results = []scriptedResult{
+					{err: lostOn("spot-1", runtime.InterruptionPreempted, true)},
+					{err: lostOn("spot-2", runtime.InterruptionPreempted, true)},
+					{err: lostOn("spot-3", runtime.InterruptionPreempted, true)},
+				}
+			})
+
+			It("is one errored attempt, and the next attempt starts with its own repeats", func() {
+				Expect(inner.RunCallCount()).To(Equal(3))
+				Expect(attempt2.RunCallCount()).To(Equal(1))
+				attemptCtx, _ := attempt2.RunArgsForCall(0)
+				Expect(runtime.RepeatFrom(attemptCtx)).To(BeNil())
+				Expect(runOk).To(BeTrue())
+			})
+		})
+	})
+})
+
+type scriptedResult struct {
+	ok   bool
+	err  error
+	then func()
+}

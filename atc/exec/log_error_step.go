@@ -6,7 +6,6 @@ import (
 
 	"code.cloudfoundry.org/lager/v3"
 	"code.cloudfoundry.org/lager/v3/lagerctx"
-	"github.com/concourse/concourse/atc/runtime"
 )
 
 const AbortedLogMessage = "interrupted"
@@ -52,12 +51,14 @@ func (step LogErrorStep) Run(ctx context.Context, state RunState) (bool, error) 
 
 	// A step whose pod was lost with its node says so in the interruption's
 	// own words, without what the layers in between wrapped around it, and
-	// its error event records what was lost. An abort or a timeout that came
+	// its error event records what was lost; one that was not run again says
+	// that too (InterruptedStepError). An abort or a timeout that came
 	// with it is reported as itself, above.
-	var interruption runtime.InterruptionError
-	if message != AbortedLogMessage && message != TimeoutLogMessage && errors.As(runErr, &interruption) {
-		delegate.Interrupted(logger, interruption.Interruption(), interruption.Error())
-		return runOk, runErr
+	if message != AbortedLogMessage && message != TimeoutLogMessage {
+		if interruption, lost, ok := InterruptionMessage(runErr); ok {
+			delegate.Interrupted(logger, interruption, lost)
+			return runOk, runErr
+		}
 	}
 
 	delegate.Errored(logger, message)
