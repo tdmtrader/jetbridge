@@ -3,7 +3,9 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"code.cloudfoundry.org/lager/v3"
@@ -12,8 +14,19 @@ import (
 	"k8s.io/client-go/kubernetes"
 )
 
+// errNodeLabelRemoved is what a labeler answers once its label was taken off
+// for the daemon to stop.
+var errNodeLabelRemoved = errors.New("the node's label was removed for the daemon to stop")
+
 // NodeLabeler manages the node label that indicates a healthy DaemonSet pod.
+//
+// It sends one patch at a time, and RemoveLabel is the last: once the daemon
+// has taken its label off to stop, by whichever way out, nothing it still
+// runs can advertise the node again.
 type NodeLabeler struct {
+	mu      sync.Mutex
+	removed bool
+
 	logger     lager.Logger
 	client     kubernetes.Interface
 	nodeName   string
@@ -38,6 +51,11 @@ func NewNodeLabeler(logger lager.Logger, client kubernetes.Interface, nodeName, 
 // machine's, on a Node object that outlived it.
 func (n *NodeLabeler) AddLabel(ctx context.Context) error {
 	logger := n.logger.Session("add-node-label", lager.Data{"node": n.nodeName, "label": n.labelKey})
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.removed {
+		return errNodeLabelRemoved
+	}
 
 	patch := map[string]interface{}{
 		"metadata": map[string]interface{}{
@@ -66,9 +84,13 @@ func (n *NodeLabeler) AddLabel(ctx context.Context) error {
 	return nil
 }
 
-// RemoveLabel removes the node label on shutdown.
+// RemoveLabel removes the node label on shutdown. It waits for a patch that
+// is on its way, and no AddLabel or Withdraw is sent after it.
 func (n *NodeLabeler) RemoveLabel(ctx context.Context) error {
 	logger := n.logger.Session("remove-node-label", lager.Data{"node": n.nodeName, "label": n.labelKey})
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.removed = true
 
 	patch := map[string]interface{}{
 		"metadata": map[string]interface{}{
@@ -100,6 +122,11 @@ func (n *NodeLabeler) RemoveLabel(ctx context.Context) error {
 // node.
 func (n *NodeLabeler) Withdraw(ctx context.Context, noticed time.Time) error {
 	logger := n.logger.Session("withdraw-node", lager.Data{"node": n.nodeName, "label": n.labelKey})
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.removed {
+		return errNodeLabelRemoved
+	}
 
 	patchBytes, err := json.Marshal(map[string]interface{}{
 		"metadata": map[string]interface{}{

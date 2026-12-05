@@ -573,7 +573,7 @@ func (c *Container) removeStaleStepDirs(ctx context.Context, logger lager.Logger
 
 // nodesToKeepOff is the lost nodes, which the repeat's pod is required to
 // keep off when another node can take it, and every node that is being
-// terminated, which it is kept off in any case.
+// terminated, a lost one included, which it is kept off in any case.
 //
 // A node can take a step pod when it exists, is Ready and schedulable, is not
 // being terminated (it carries no notice of its preemption and no taint of a
@@ -585,7 +585,8 @@ func (c *Container) removeStaleStepDirs(ctx context.Context, logger lager.Logger
 //
 //   - Another node can take it: the lost nodes are kept off.
 //   - Only lost nodes can (one node, back and ready): the repeat is let back
-//     onto them, for there is nowhere else.
+//     onto those of them that can, for there is nowhere else. A lost node
+//     that cannot take it is still kept off.
 //   - No node can: an error, at once. The repeat's pod would only wait.
 //
 // Nodes are read only where the web may list them (it may with execution
@@ -632,9 +633,10 @@ func (c *Container) nodesToKeepOff(ctx context.Context, logger lager.Logger) ([]
 		for i := range listed.Items {
 			node := &listed.Items[i]
 			if nodeBeingTerminated(node, now) {
-				if !slices.Contains(lost, node.Name) {
-					terminating = append(terminating, node.Name)
-				}
+				// Whether or not it is also among the lost: the lost are let
+				// go of when only they can take the repeat, and this one is
+				// not to be.
+				terminating = append(terminating, node.Name)
 				continue
 			}
 			if node.Spec.Unschedulable || !nodeReady(node) {
@@ -649,9 +651,18 @@ func (c *Container) nodesToKeepOff(ctx context.Context, logger lager.Logger) ([]
 	if nodes == nil && daemons == nil {
 		return lost, nil
 	}
+	if nodes == nil {
+		// The nodes could not be listed, but the lost ones are known by name
+		// and the web may read a node by name.
+		for _, name := range lost {
+			if node, err := c.clientset.CoreV1().Nodes().Get(discoveryCtx, name, metav1.GetOptions{}); err == nil && nodeBeingTerminated(node, now) {
+				terminating = append(terminating, name)
+			}
+		}
+	}
 
 	canTake := func(node string) bool {
-		return (nodes == nil || nodes[node]) && (daemons == nil || daemons[node])
+		return !slices.Contains(terminating, node) && (nodes == nil || nodes[node]) && (daemons == nil || daemons[node])
 	}
 	isLost := map[string]bool{}
 	for _, node := range lost {
@@ -667,13 +678,29 @@ func (c *Container) nodesToKeepOff(ctx context.Context, logger lager.Logger) ([]
 			continue
 		}
 		if !isLost[node] {
-			return append(slices.Clone(lost), terminating...), nil
+			// The lost and the terminating, each named once.
+			keepOff := slices.Clone(lost)
+			for _, node := range terminating {
+				if !isLost[node] {
+					keepOff = append(keepOff, node)
+				}
+			}
+			return keepOff, nil
 		}
 		backOnLost = true
 	}
 	if backOnLost {
-		logger.Info("no-other-node-for-repeat", lager.Data{"lost-nodes": lost, "terminating": terminating})
-		return terminating, nil
+		// Let back onto the lost nodes that can take it, and onto no other:
+		// one that is being terminated, or cannot take a step pod for any
+		// other reason, is still kept off.
+		keepOff := slices.Clone(terminating)
+		for _, node := range lost {
+			if !canTake(node) && !slices.Contains(keepOff, node) {
+				keepOff = append(keepOff, node)
+			}
+		}
+		logger.Info("no-other-node-for-repeat", lager.Data{"lost-nodes": lost, "kept-off": keepOff})
+		return keepOff, nil
 	}
 	which := "no node is ready and schedulable with a ready artifact daemon"
 	if required != nil {

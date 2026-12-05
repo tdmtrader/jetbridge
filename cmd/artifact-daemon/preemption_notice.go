@@ -334,32 +334,62 @@ type Evacuator interface {
 	Evacuate(context.Context) EvacuationResult
 }
 
+// NodeAdvertiser is what a NodeLabeler does for the handler: it says on the
+// Node that it takes step pods, or that it is being taken and since when.
+type NodeAdvertiser interface {
+	AddLabel(context.Context) error
+	Withdraw(context.Context, time.Time) error
+}
+
 // NoticeHandler holds the node withdrawn while any source gives notice.
+//
+// One goroutine (reconcile) writes the Node, and it is the only writer the
+// daemon has between its start and its stop. It brings the Node to what it
+// should say now -- withdrawn while any source gives notice, advertised
+// otherwise -- one patch at a time: when a patch has returned and what the
+// Node should say has changed meanwhile, it patches again. So a patch that is
+// slow on its way is never overtaken by a later one. It asserts the same
+// again every Refresh, with a notice and without one, which keeps the time
+// of a notice fresh and puts right a label somebody else changed. A patch
+// that fails is tried again for as long as it fails.
 type NoticeHandler struct {
 	Logger lager.Logger
 	// Labeler withdraws the node and puts it back; nil for a daemon that
 	// labels no node.
-	Labeler *NodeLabeler
+	Labeler NodeAdvertiser
 	// Mirror is evacuated when a notice begins; nil for a daemon that
 	// mirrors nothing.
 	Mirror Evacuator
-	// Window bounds the evacuation, and how long a withdrawal that fails is
-	// tried again at RetryDelay.
+	// Window bounds the evacuation, and how long a patch that fails is tried
+	// again at short intervals before it is tried at long ones.
 	Window time.Duration
 	// RetryDelay is the first pause after a patch of the Node that failed.
 	RetryDelay time.Duration
-	// Refresh is how often the notice is written again while it holds.
+	// Refresh is how often what the Node should say is written again.
 	Refresh time.Duration
 
 	mu sync.Mutex
 	// active is the sources that give notice now, and why.
 	active map[string]string
-	// generation changes each time the notice begins or ends; work started
-	// for an earlier one stops.
+	// generation changes each time the notice begins or ends, at changed.
 	generation int
+	changed    time.Time
 	noticed    bool
-	stopped    chan struct{}
-	work       sync.WaitGroup
+	// settled is the generation the Node was last brought to, or that was
+	// tried for the whole window without success.
+	settled int
+	// moved is signalled when settled changes or the handler is closed.
+	moved *sync.Cond
+	// kick wakes the reconciler when the generation changes.
+	kick chan struct{}
+	// ctx ends when the handler is closed.
+	ctx    context.Context
+	cancel context.CancelFunc
+	// running is whether the reconciler is; done is closed when it has ended.
+	running bool
+	done    chan struct{}
+	// work is the evacuations in flight.
+	work sync.WaitGroup
 }
 
 func (h *NoticeHandler) window() time.Duration {
@@ -383,6 +413,34 @@ func (h *NoticeHandler) refresh() time.Duration {
 	return noticeRefresh
 }
 
+// begin makes the handler ready and starts its reconciler, once. It is
+// called with mu held and reports whether the handler is still open.
+func (h *NoticeHandler) begin() bool {
+	if h.ctx == nil {
+		h.ctx, h.cancel = context.WithCancel(context.Background())
+		h.moved = sync.NewCond(&h.mu)
+		h.kick = make(chan struct{}, 1)
+		h.active = map[string]string{}
+	}
+	if h.ctx.Err() != nil {
+		return false
+	}
+	if h.done == nil && h.Labeler != nil {
+		h.running = true
+		h.done = make(chan struct{})
+		go h.reconcile()
+	}
+	return true
+}
+
+// Run starts the reconciler for a Node that already says what it should: it
+// asserts that again at each Refresh, and at once when a report changes it.
+func (h *NoticeHandler) Run() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.begin()
+}
+
 // SetMirror gives the handler the mirror to evacuate, once there is one.
 func (h *NoticeHandler) SetMirror(mirror Evacuator) {
 	h.mu.Lock()
@@ -397,22 +455,14 @@ func (h *NoticeHandler) Noticed() bool {
 	return h.noticed
 }
 
-// Report takes what one source says now. The first source to give notice
-// withdraws the node and evacuates the mirror, in parallel; the last to take
-// its notice back puts the node back. It returns at once.
+// Report takes what one source says now. The first source to give notice has
+// the node withdrawn and the mirror evacuated, in parallel; the last to take
+// its notice back has the node put back. It returns at once.
 func (h *NoticeHandler) Report(source string, active bool, why string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.stopped == nil {
-		h.stopped = make(chan struct{})
-	}
-	select {
-	case <-h.stopped:
+	if !h.begin() {
 		return
-	default:
-	}
-	if h.active == nil {
-		h.active = map[string]string{}
 	}
 	if active {
 		h.active[source] = why
@@ -425,21 +475,17 @@ func (h *NoticeHandler) Report(source string, active bool, why string) {
 	}
 	h.noticed = noticed
 	h.generation++
-	generation := h.generation
+	h.changed = time.Now()
+	select {
+	case h.kick <- struct{}{}:
+	default:
+	}
 	if !noticed {
 		h.Logger.Info("preemption-notice-over", lager.Data{"source": source})
-		if h.Labeler != nil {
-			h.work.Add(1)
-			go h.restore(generation)
-		}
 		return
 	}
-	at := time.Now()
+	at := h.changed
 	h.Logger.Info("preemption-notice", lager.Data{"source": source, "why": why, "window": h.window().String()})
-	if h.Labeler != nil {
-		h.work.Add(1)
-		go h.withdraw(generation, at)
-	}
 	if mirror := h.Mirror; mirror != nil {
 		h.work.Add(1)
 		go func() {
@@ -455,106 +501,138 @@ func (h *NoticeHandler) Report(source string, active bool, why string) {
 	}
 }
 
-// current reports whether generation is still the handler's and the handler
-// has not been closed.
-func (h *NoticeHandler) current(generation int) bool {
+// settle records that the Node was brought to generation, or that the window
+// was spent trying, and reports whether generation is still the handler's.
+func (h *NoticeHandler) settle(generation int) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	select {
-	case <-h.stopped:
+	if generation != h.generation {
 		return false
-	default:
 	}
-	return generation == h.generation
+	if h.settled != generation {
+		h.settled = generation
+		h.moved.Broadcast()
+	}
+	return true
 }
 
-// pause waits, and reports whether generation is still current after.
-func (h *NoticeHandler) pause(generation int, wait time.Duration) bool {
-	select {
-	case <-h.stopped:
-		return false
-	case <-time.After(wait):
+// reconcile is the one writer of the Node (see NoticeHandler).
+func (h *NoticeHandler) reconcile() {
+	defer func() {
+		h.mu.Lock()
+		h.running = false
+		h.moved.Broadcast()
+		h.mu.Unlock()
+		close(h.done)
+	}()
+	h.mu.Lock()
+	upToDate := h.settled == h.generation
+	h.mu.Unlock()
+	// next is how long to wait before the next patch.
+	next := time.Duration(0)
+	if upToDate {
+		next = h.refresh()
 	}
-	return h.current(generation)
-}
-
-// withdraw takes the label off and writes the notice. A patch that fails is
-// tried again, at a pause that doubles to two seconds, for the length of the
-// window. After that, and after it succeeds, the notice is written again
-// every Refresh for as long as it holds.
-func (h *NoticeHandler) withdraw(generation int, at time.Time) {
-	settled := false
-	settle := func() {
-		if !settled {
-			settled = true
-			h.work.Done()
-		}
-	}
-	defer settle()
 	wait := h.retryDelay()
-	for h.current(generation) {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		err := h.Labeler.Withdraw(ctx, at)
-		cancel()
-		if err == nil {
-			break
+	last, written, gaveUp := -1, false, false
+	for {
+		if next > 0 {
+			select {
+			case <-h.ctx.Done():
+			case <-h.kick:
+			case <-time.After(next):
+			}
 		}
-		if time.Since(at) > h.window() {
-			h.Logger.Error("failed-to-withdraw-node", err, lager.Data{"tried-for": h.window().String()})
-			break
-		}
-		h.Logger.Info("withdraw-node-failed", lager.Data{"error": err.Error(), "retry-in": wait.String()})
-		if !h.pause(generation, wait) {
+		if h.ctx.Err() != nil {
 			return
 		}
-		wait = min(2*wait, 2*time.Second)
-	}
-	settle()
-	for h.pause(generation, h.refresh()) {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		if err := h.Labeler.Withdraw(ctx, time.Now()); err != nil {
-			h.Logger.Info("refresh-notice-failed", lager.Data{"error": err.Error()})
+		// What the Node should say, as of now; a change after this is seen
+		// when the patch has returned.
+		select {
+		case <-h.kick:
+		default:
 		}
-		cancel()
-	}
-}
+		h.mu.Lock()
+		generation, noticed, changed := h.generation, h.noticed, h.changed
+		h.mu.Unlock()
+		if generation != last {
+			last, written, gaveUp, wait = generation, false, false, h.retryDelay()
+		}
 
-// restore puts the label back and clears the notice, trying again at a pause
-// that doubles to thirty seconds until it succeeds or a notice begins again.
-func (h *NoticeHandler) restore(generation int) {
-	defer h.work.Done()
-	wait := h.retryDelay()
-	for h.current(generation) {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		err := h.Labeler.AddLabel(ctx)
+		ctx, cancel := context.WithTimeout(h.ctx, 5*time.Second)
+		var err error
+		switch {
+		case !noticed:
+			err = h.Labeler.AddLabel(ctx)
+		case written:
+			// The notice still holds: its time is kept fresh.
+			err = h.Labeler.Withdraw(ctx, time.Now())
+		default:
+			err = h.Labeler.Withdraw(ctx, changed)
+		}
 		cancel()
-		if err == nil {
+		if h.ctx.Err() != nil {
 			return
 		}
-		h.Logger.Info("restore-node-failed", lager.Data{"error": err.Error(), "retry-in": wait.String()})
-		if !h.pause(generation, wait) {
+		if errors.Is(err, errNodeLabelRemoved) {
+			// The daemon is on its way out and has said its last on the Node.
 			return
 		}
-		wait = min(2*wait, 30*time.Second)
+		if err != nil {
+			// Tried again soon for the window, and seldom after it, until it
+			// succeeds or what the Node should say changes.
+			limit := 2 * time.Second
+			if time.Since(changed) > h.window() {
+				limit = 30 * time.Second
+				if !gaveUp {
+					gaveUp = true
+					h.Logger.Error("failed-to-patch-node", err, lager.Data{"withdrawn": noticed, "tried-for": h.window().String()})
+					h.settle(generation)
+				}
+			}
+			h.Logger.Info("patch-node-failed", lager.Data{"withdrawn": noticed, "error": err.Error(), "retry-in": wait.String()})
+			next = wait
+			wait = min(2*wait, max(limit, h.retryDelay()))
+			continue
+		}
+		written, wait = true, h.retryDelay()
+		if h.settle(generation) {
+			next = h.refresh()
+		} else {
+			next = 0
+		}
 	}
 }
 
 // Wait returns when what the last change of notice started has settled: the
-// evacuation has ended and the Node was patched, or the patch was given up.
-func (h *NoticeHandler) Wait() { h.work.Wait() }
+// evacuation has ended, and the Node says what it should or the window was
+// spent trying to make it.
+func (h *NoticeHandler) Wait() {
+	h.mu.Lock()
+	for h.running && h.settled != h.generation && h.ctx.Err() == nil {
+		h.moved.Wait()
+	}
+	h.mu.Unlock()
+	h.work.Wait()
+}
 
-// Close stops the handler: it takes no further report, and its retries and
-// refreshes end. What is on the Node stays as it is.
+// Close stops the handler: it takes no further report, and when it returns
+// the reconciler has ended and writes the Node no more. What is on the Node
+// stays as it is.
 func (h *NoticeHandler) Close() {
 	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.stopped == nil {
-		h.stopped = make(chan struct{})
+	if h.ctx == nil {
+		h.ctx, h.cancel = context.WithCancel(context.Background())
+		h.moved = sync.NewCond(&h.mu)
+		h.kick = make(chan struct{}, 1)
+		h.active = map[string]string{}
 	}
-	select {
-	case <-h.stopped:
-	default:
-		close(h.stopped)
+	h.cancel()
+	h.moved.Broadcast()
+	done := h.done
+	h.mu.Unlock()
+	if done != nil {
+		<-done
 	}
 }
 
@@ -611,8 +689,11 @@ func StartPreemptionNotice(ctx context.Context, config PreemptionNoticeConfig) (
 	}
 	logger := config.Logger.Session("preemption-notice")
 	notice := &PreemptionNotice{config: config, handler: &NoticeHandler{
-		Logger: logger, Labeler: config.Labeler, Window: config.Window, RetryDelay: config.RetryDelay,
+		Logger: logger, Window: config.Window, RetryDelay: config.RetryDelay,
 	}}
+	if config.Labeler != nil {
+		notice.handler.Labeler = config.Labeler
+	}
 	taints := &NodeTaintNotice{Client: config.Client, Node: config.Node, Interval: config.TaintInterval}
 
 	// What the sources say now, before the node is advertised.
@@ -641,6 +722,8 @@ func StartPreemptionNotice(ctx context.Context, config PreemptionNoticeConfig) (
 			notice.handler.Report(source, true, why)
 		}
 	}
+	// From here on the handler's reconciler is the one writer of the Node.
+	notice.handler.Run()
 
 	watchCtx, stop := context.WithCancel(context.Background())
 	notice.stop = stop
