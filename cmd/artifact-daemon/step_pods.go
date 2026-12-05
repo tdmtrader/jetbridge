@@ -8,10 +8,13 @@ import (
 // StepPods is the sweeper's view of the step pods on this node;
 // outputplane.NodePods is the in-cluster one.
 type StepPods interface {
-	// Present returns the handles of this node's step pods whose Pod object
-	// is still on the node, terminal or not: a container of each may still
-	// read its inputs or write its outputs under steps/<handle>, or the step
-	// finished and the later steps of its build still read them.
+	// Present returns the names of the step directories of this node's step
+	// pods whose Pod object is still on the node, terminal or not: a
+	// container of each may still read its inputs or write its outputs under
+	// steps/<name>, or the step finished and the later steps of its build
+	// still read them. The name is the pod's handle, and for the pod of a
+	// step run again after an interruption also the directory of its own that
+	// run writes.
 	Present(ctx context.Context) (map[string]struct{}, error)
 }
 
