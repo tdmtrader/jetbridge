@@ -313,7 +313,7 @@ as its author.
 | Parameter | Default | Description |
 |-----------|---------|-------------|
 | `web.tls.enabled` | `false` | Enable native HTTPS on the web container. |
-| `web.tls.bindPort` | `443` | HTTPS listen port. |
+| `web.tls.bindPort` | `443` | HTTPS listen port. Not 8444 under `kubernetes.stepRuntime: job`: that is the step channel's. |
 | `web.tls.secretName` | `concourse-web-tls` | K8s Secret containing TLS cert and key. |
 | `web.tls.mountPath` | `/concourse-tls` | Mount path for TLS secret. |
 | `web.tls.certFilename` | `tls.crt` | Key in Secret for the certificate. |
@@ -336,6 +336,33 @@ as its author.
 | `kubernetes.stepPrivilege` | `any` | Which step pods may run a privileged container (a step pod that adds a capability or joins a host namespace is refused in both modes, under every grant). `any`: as the task's or resource type's `privileged:` asks, whatever `kubernetes.stepPodGrants` declare, as before this value existed. `granted`: only a step pod whose owner's grant declares `privileged: true`; any other privileged step, and every privileged check no resource-type grant covers, fails when its pod is created, naming its owner and the grant it lacks. Before choosing `granted`, run `hack/step-pod-audit pods` and add the grants it shows; under `any` it cannot show a check's owner, so read each pipeline's `resource_types` for the privileged types its checks run. Only `granted` renders a flag (`--kubernetes-step-privilege=granted`). |
 | `kubernetes.stepPodGrants` | `[]` | Each entry (`name`, `owner`, `serviceAccount`, `privileged`) is one `--kubernetes-step-pod-grant`. `owner` is `<team>/<pipeline>/<job>` of a non-instanced pipeline or `main/one-off`, and the owner's step pods run under `serviceAccount` (left out: the default step pod identity). `owner` may instead be `<team>/<pipeline>/resource-type/<type>`, with `privileged: true` and no `serviceAccount`: under `granted`, the checks that run that pipeline's resource type, and the image fetches of their check builds, may run privileged. In a job build, a task image of a privileged custom type needs both: the job's grant for its image get and the resource-type grant for its image check. A type built on a privileged type needs the privileged type's grant. The type must be a lowercase identifier. Runs, one-off builds, instanced pipelines and base types cannot hold one. `privileged` is read only under `kubernetes.stepPrivilege: granted`. |
 | `kubernetes.imageRegistrySecret` | `""` | Pull secret name for resource type images. |
+
+#### The step channel under `job`
+
+Under `kubernetes.stepRuntime: job` the web has one more listener, the step
+channel: TLS 1.3, port 8444, serving only the routes a step Job's pod calls
+for itself (its step envelope, and a Run's credential), under a certificate
+whose authority the web derives from the session signing key
+([ADR-0019](../../docs/adr/0019-the-step-channel-is-the-webs-own-tls-listener.md)).
+The chart has no value for it. It renders:
+
+- a Service of its own, `<fullname>-web-step`, always `ClusterIP`, in the
+  release namespace. The web's main Service, which may be a `LoadBalancer`,
+  never carries the port.
+- the web container's `step` port, 8444. The number is the default of the
+  web's `--kubernetes-step-channel-bind-port`, which the chart never passes;
+  `web.tls.bindPort` and `metrics.port` may not be 8444 under `job`, and the
+  render says so.
+- with `networkPolicy.enabled`, port 8444 beside 8080 in the rule that
+  admits step pods to the web, and with `networkPolicy.taskEgressTo` the
+  same two ports in the rule that lets step pods out to it.
+
+The web logs `step-channel-listening` at startup, with the address, the host
+its certificate names and the SHA-256 of its trust anchor; every replica
+logs the same anchor. **The chart does not send step pods there yet**: the
+step envelope URL it renders is still the web's main Service over plain
+HTTP, so step pods verify nothing and the listener serves nobody. See
+`MIGRATING.md`, "The step channel over TLS", for the order this lands in.
 
 ### Storage
 
@@ -545,7 +572,7 @@ the flag exits on: set it once the image carrying the flag is running.
 | Parameter | Default | Description |
 |-----------|---------|-------------|
 | `metrics.enabled` | `true` | Expose Prometheus metrics on a dedicated port. |
-| `metrics.port` | `9391` | Port for the metrics listener. |
+| `metrics.port` | `9391` | Port for the metrics listener. Not 8444 under `kubernetes.stepRuntime: job`: that is the step channel's. |
 | `artifactDaemon.metrics.port` | `""` | Plain-HTTP metrics-only listener on the artifact daemon, e.g. `9392`. Empty: none, and nothing scrapes the daemon. |
 | `serviceMonitor.enabled` | `false` | Create ServiceMonitor CRD (requires prometheus-operator). |
 | `serviceMonitor.interval` | `30s` | Scrape interval. |
