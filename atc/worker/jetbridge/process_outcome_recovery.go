@@ -234,6 +234,17 @@ const (
 	exactResourceStoppedExit = 130
 )
 
+// exactStoppedExit is the exit an exact command stopped before its producer
+// ran is closed with, by kind. Both step runtimes close an undelivered start
+// with it: the exec runtime in the Pod's journal (exactCloseBody), the job
+// runtime from the launcher's never-received record (jobPodExit).
+func exactStoppedExit(resource bool) int {
+	if resource {
+		return exactResourceStoppedExit
+	}
+	return exactTaskStoppedExit
+}
+
 const exactCloseUndeliveredFragment = `if ( set -C; umask 077; printf 'started\n' >"$S/start" ) 2>/dev/null; then
   printf '%s\n' __STOPPED_CODE__ >"$S/exit.tmp" && mv "$S/exit.tmp" "$S/exit" || exit 125
 fi
@@ -260,12 +271,8 @@ func exactJournalCommand(state string, resource bool, name, body string) []strin
 // exactCloseBody closes an undelivered start and stops nothing: it is safe
 // against a running command, whose start is already claimed.
 func exactCloseBody(resource bool) string {
-	code := exactTaskStoppedExit
-	if resource {
-		code = exactResourceStoppedExit
-	}
 	return `( umask 077; mkdir -p "$S" ) || exit 125
-` + strings.ReplaceAll(exactCloseUndeliveredFragment, "__STOPPED_CODE__", strconv.Itoa(code))
+` + strings.ReplaceAll(exactCloseUndeliveredFragment, "__STOPPED_CODE__", strconv.Itoa(exactStoppedExit(resource)))
 }
 
 // exactStopBody requests the stop FIRST -- the supervisor's stop marker, or
