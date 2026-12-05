@@ -1,11 +1,14 @@
 package jetbridge
 
 // On the exec runtime the web waits on the exec stream. A pause pod lost with
-// its node is told apart from the command's own exit by the pod's state.
+// its node is told apart from the command's own exit by the pod's state, and
+// a watch beside the command ends the wait when the pod goes, so the step
+// reports the classified interruption instead of hanging on the stream.
 
 import (
 	"bytes"
 	"context"
+	"sync"
 	"testing"
 	"time"
 
@@ -18,6 +21,9 @@ import (
 	"github.com/concourse/concourse/atc/db"
 	"github.com/concourse/concourse/atc/runtime"
 )
+
+// A test does not wait out the production settle.
+func init() { execLossSettle = 300 * time.Millisecond }
 
 func execProcessOn(clientset *fake.Clientset, executor PodExecutor) *execProcess {
 	config := NewConfig("test-ns", "")
@@ -121,6 +127,27 @@ func TestExecCommandKilledWithItsPodIsAnInterruptionThatHadStarted(t *testing.T)
 		})
 	})
 
+	// The stream carries the signal's exit out before the kubelet's status
+	// reaches the API server. The exit is not believed until the pod has had
+	// a moment to say what happened to it.
+	t.Run("exit 143 whose cause reaches the API a moment later", func(t *testing.T) {
+		clientset := fake.NewSimpleClientset(runningPausePod())
+		var late sync.WaitGroup
+		executor := &destroyingExecutor{exitCode: 143, onExec: func() {
+			late.Add(1)
+			go func() {
+				defer late.Done()
+				time.Sleep(50 * time.Millisecond)
+				updatePausePod(t, clientset, nodeShutdownInFlight)
+			}()
+		}}
+		result, err := execProcessOn(clientset, executor).Wait(ctx)
+		late.Wait()
+		wantInterruption(t, result, err, runtime.Interruption{
+			Reason: runtime.InterruptionNodeLost, Pod: "destroyed-pod", Node: "node-1", CommandStarted: true,
+		})
+	})
+
 	// The controls: nothing happened to the pod, so the exit is the command's.
 	for _, exit := range []int{143, 137, 1} {
 		clientset := fake.NewSimpleClientset(runningPausePod())
@@ -128,5 +155,90 @@ func TestExecCommandKilledWithItsPodIsAnInterruptionThatHadStarted(t *testing.T)
 		if err != nil || result.ExitStatus != exit {
 			t.Errorf("Wait = (exit %d, %v), want the command's own exit %d", result.ExitStatus, err, exit)
 		}
+	}
+}
+
+func TestExecWaitEndsWhenThePodIsLostWhileTheCommandRuns(t *testing.T) {
+	for name, tc := range map[string]struct {
+		lose func(t *testing.T, clientset *fake.Clientset)
+		want runtime.InterruptionReason
+	}{
+		"deleted": {
+			lose: func(t *testing.T, clientset *fake.Clientset) {
+				if err := clientset.CoreV1().Pods("test-ns").Delete(context.Background(), "destroyed-pod", metav1.DeleteOptions{}); err != nil {
+					t.Errorf("deleting the pause pod: %v", err)
+				}
+			},
+			want: runtime.InterruptionPodDeleted,
+		},
+		"failed by a node shutdown": {
+			lose: func(t *testing.T, clientset *fake.Clientset) {
+				updatePausePod(t, clientset, func(pod *corev1.Pod) {
+					pod.Status.Phase = corev1.PodFailed
+					pod.Status.Reason = "Shutdown"
+				})
+			},
+			want: runtime.InterruptionNodeLost,
+		},
+		"being deleted after a preemption notice": {
+			lose: func(t *testing.T, clientset *fake.Clientset) {
+				updatePausePod(t, clientset, func(pod *corev1.Pod) {
+					pod.Annotations = map[string]string{preemptionAnnotation: "true"}
+					deleting := metav1.Now()
+					pod.DeletionTimestamp = &deleting
+				})
+			},
+			want: runtime.InterruptionPreempted,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			clientset := fake.NewSimpleClientset(runningPausePod())
+			watching := signalOnPodWatch(clientset)
+			started := make(chan struct{}, 1)
+			go func() {
+				<-started
+				// Readiness saw the pod Running on its first read and opened
+				// no watch, so the first one opened is beside the command.
+				select {
+				case <-watching:
+				case <-time.After(10 * time.Second):
+					t.Error("no pod watch was opened beside the running command")
+					return
+				}
+				tc.lose(t, clientset)
+			}()
+
+			// The stream never ends on its own: only the watch can end the wait.
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			result, err := execProcessOn(clientset, cancelledOutputExecutor{started: started}).Wait(ctx)
+			if ctx.Err() != nil {
+				t.Fatalf("Wait hung on the exec stream until the test's deadline: %v", err)
+			}
+			wantInterruption(t, result, err, runtime.Interruption{
+				Reason: tc.want, Pod: "destroyed-pod", Node: "node-1", CommandStarted: true,
+			})
+		})
+	}
+}
+
+// The control: a pod that is fine is left to its command.
+func TestExecPodWatchLeavesARunningCommandAlone(t *testing.T) {
+	clientset := fake.NewSimpleClientset(runningPausePod())
+	watching := signalOnPodWatch(clientset)
+	started := make(chan struct{}, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		<-started
+		<-watching
+		// An update that takes nothing away.
+		updatePausePod(t, clientset, func(pod *corev1.Pod) { pod.Labels = map[string]string{"touched": "true"} })
+		time.Sleep(200 * time.Millisecond)
+		cancel()
+	}()
+	_, err := execProcessOn(clientset, cancelledOutputExecutor{started: started}).Wait(ctx)
+	if _, lost := runtime.InterruptionOf(err); lost {
+		t.Fatalf("Wait = %v: a surviving pod was reported lost", err)
 	}
 }
