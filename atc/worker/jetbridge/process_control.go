@@ -658,7 +658,7 @@ func (c *Container) refuseIfCaptureHeld(ctx context.Context, why string) error {
 	//
 	// An ordinary step has no capture and the handle is still the right
 	// question: its whole workspace is `steps/<handle>`.
-	asked := c.handle
+	asked := c.stepDirectory()
 	if reserved := c.captureStepDirectoryOf(ctx); reserved != "" {
 		asked = reserved
 	}

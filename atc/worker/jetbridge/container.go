@@ -114,6 +114,12 @@ type Container struct {
 	// took the step's earlier runs (prepareRepeat). Empty for a first run.
 	excludedNodes []string
 
+	// stepDir names the step directory of a repeat, or of a repeat's pod this
+	// container found and follows; empty for a first run, whose step
+	// directory is named by the handle (stepDirectory).
+	stepDirMu sync.RWMutex
+	stepDir   string
+
 	// taskCacheIDs is the task_caches row of each of containerSpec.Caches, in
 	// order, as the worker found or made it (Worker.taskCacheIDs). Empty when
 	// the worker has no task cache factory or the step has no task cache
@@ -274,6 +280,11 @@ func (c *Container) Run(ctx context.Context, spec runtime.ProcessSpec, io runtim
 		}
 		existingPod, getErr := c.clientset.CoreV1().Pods(c.config.Namespace).Get(ctx, podName, metav1.GetOptions{})
 		needsCreate := getErr != nil // pod doesn't exist
+		if getErr == nil && !c.lookedUp && !podTerminal(existingPod) {
+			// A live pod this Run reuses may be a repeat's, made by a web
+			// before this one: its step directory is the step's.
+			c.followStepDirectory(existingPod.Annotations)
+		}
 		// A step with a params Secret makes one only for a pod that is not
 		// there: replacing it under a live pod whose read merely failed could
 		// take it from that pod's main container before it starts.
@@ -478,6 +489,7 @@ func (c *Container) Attach(ctx context.Context, processID string, io runtime.Pro
 	// For exec-mode containers (pause pods), in-memory properties are lost
 	// on web restart. Check the pod annotation for a persisted exit status.
 	if c.executor != nil {
+		c.followStepDirectory(pod.Annotations)
 		// No annotation means the exec has not completed. The error makes
 		// the engine fall through to Run(), which detects the existing pod
 		// and re-execs the command.
@@ -804,7 +816,7 @@ func (c *Container) buildPod(processSpec runtime.ProcessSpec, command []string, 
 }
 
 func (c *Container) stepPodRoots() stepPodRoots {
-	return stepPodRootsFor(c.config, c.handle, captureStepDirectory(c.containerSpec))
+	return stepPodRootsFor(c.config, c.stepDirectory(), captureStepDirectory(c.containerSpec))
 }
 
 func strictlyWithin(parent, child string) bool {
@@ -895,7 +907,7 @@ func (c *Container) buildArtifactInitContainers(podVolumes []corev1.Volume, main
 	if c.storageBackend == nil {
 		return nil, nil
 	}
-	return c.storageBackend.BuildFetchInitContainers(c.handle, c.containerSpec.Inputs, podVolumes, mainMounts)
+	return c.storageBackend.BuildFetchInitContainers(c.stepDirectory(), c.containerSpec.Inputs, podVolumes, mainMounts)
 }
 
 // buildCleanupInitContainer creates an init container that removes stale data
@@ -905,7 +917,7 @@ func (c *Container) buildCleanupInitContainer() (*corev1.Container, error) {
 	if c.storageBackend == nil {
 		return nil, nil
 	}
-	return c.storageBackend.BuildCleanupInitContainer(c.handle, c.containerSpec.Type, c.reused)
+	return c.storageBackend.BuildCleanupInitContainer(c.stepDirectory(), c.containerSpec.Type, c.reused)
 }
 
 // buildSidecarContainers converts SidecarConfig entries into K8s container
@@ -1129,6 +1141,12 @@ func (c *Container) buildPodAnnotations() map[string]string {
 	annotations := map[string]string{}
 	if reserved := captureStepDirectory(c.containerSpec); reserved != "" {
 		annotations[captureStepAnnotation] = reserved
+	}
+	// A repeat's pod says which step directory it writes, for a web that
+	// finds the pod after a restart and for the node's sweeper. A first
+	// run's is named by its handle and says nothing.
+	if directory := c.stepDirectory(); directory != c.handle {
+		annotations[stepDirectoryAnnotation] = directory
 	}
 	// Every task pod this web makes says whether it reads a params Secret:
 	// the Secret's name, or empty for a task with no params. A task pod with
@@ -1402,7 +1420,7 @@ func stableCacheKey(identity atc.TaskCacheIdentity, stepName string, cachePath s
 // the same container handle is reused for every check of the same resource.
 func (c *Container) stepVolume(name, subdir string) corev1.Volume {
 	if c.storageBackend != nil && c.metadata.Type != db.ContainerTypeCheck {
-		return c.storageBackend.StepVolume(name, c.handle, subdir)
+		return c.storageBackend.StepVolume(name, c.stepDirectory(), subdir)
 	}
 	return emptyDirVolume(name)
 }

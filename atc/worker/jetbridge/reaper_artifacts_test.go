@@ -109,7 +109,7 @@ func newReapFixture(t *testing.T) *reapFixture {
 func (f *reapFixture) run(t *testing.T, handle string, spec runtime.ContainerSpec) []string {
 	t.Helper()
 	_, volumes := buildVolumeMounts("k8s-test-ns", "test-ns", nil, handle, spec)
-	f.backend.RecordOutputs(context.Background(), handle, "node-1", volumes, spec)
+	f.backend.RecordOutputs(context.Background(), handle, handle, "node-1", volumes, spec)
 
 	var keys []string
 	for _, vol := range volumes {

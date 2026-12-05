@@ -114,9 +114,9 @@ func (c *Container) exactTaskOnJobRuntime() bool {
 }
 
 // stepAnswerKey is the artifact key the daemon serves a step's answer
-// directory under.
-func stepAnswerKey(handle string) string {
-	return "steps/" + handle + "/" + answerSubdir
+// directory under, given the name of its step directory.
+func stepAnswerKey(stepDirectory string) string {
+	return "steps/" + stepDirectory + "/" + answerSubdir
 }
 
 // buildStepJob composes the suspended Job for one step. The pod template is
@@ -219,7 +219,7 @@ func (c *Container) buildStepJob(spec runtime.ProcessSpec, hasEnvelope bool) (*b
 		pod.Spec.Volumes = append(pod.Spec.Volumes, corev1.Volume{
 			Name: answerVolumeName,
 			VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{
-				Path: filepath.Join(stepHostPath(c.config.ArtifactDaemonHostPath, c.handle), answerSubdir),
+				Path: filepath.Join(stepHostPath(c.config.ArtifactDaemonHostPath, c.stepDirectory()), answerSubdir),
 				Type: &dirType,
 			}},
 		})
@@ -326,6 +326,9 @@ func (c *Container) createStepJob(ctx context.Context, job *batchv1.Job, allowan
 				return false, err
 			}
 			if !finished {
+				// The Job may be a repeat's, made by a web before this one:
+				// its step directory is the step's.
+				c.followStepDirectory(existing.Annotations)
 				if err := c.readmitStepJob(ctx, existing, allowance); err != nil {
 					return false, err
 				}
@@ -561,6 +564,7 @@ func (c *Container) awaitJobPod(ctx context.Context) (*corev1.Pod, error) {
 			c.mu.Lock()
 			c.jobPodName = pod.Name
 			c.mu.Unlock()
+			c.followStepDirectory(pod.Annotations)
 			return pod, nil
 		}
 		if !errors.Is(err, errJobPodNotFound) {
@@ -711,6 +715,7 @@ func (c *Container) attachJob(ctx context.Context, processID string) (runtime.Pr
 	c.mu.Lock()
 	c.jobPodName = pod.Name
 	c.mu.Unlock()
+	c.followStepDirectory(pod.Annotations)
 	// A pod lost with its node says so, and the exit the loss left on it is
 	// not the command's. An attach error here would send the step to Run,
 	// which replaces a finished Job and runs the command again.

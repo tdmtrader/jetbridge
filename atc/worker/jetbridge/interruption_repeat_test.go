@@ -155,6 +155,8 @@ var _ = Describe("Running an interrupted step again on the exec runtime", func()
 		Expect(string(pod.UID)).To(Equal("pod-uid-second"), "the lost run's pod is gone and the step's pod is the new one")
 		Expect(pod.Labels).To(HaveKeyWithValue("concourse.ci/interruption-repeat", "1"))
 		Expect(pod.Labels).To(HaveKeyWithValue("concourse.ci/interruption-repeat-id", "r1"))
+		Expect(pod.Annotations).To(HaveKeyWithValue("concourse.ci/step-directory", handle+".repeat-r1"),
+			"the repeat writes a step directory of its own")
 
 		terms := pod.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms
 		Expect(terms).ToNot(BeEmpty())
@@ -202,7 +204,7 @@ var _ = Describe("Running an interrupted step again on the exec runtime", func()
 		interruptFirstRun()
 		fetchFails.Store(true)
 
-		_, err := run(&runtime.Repeat{Number: 1, LostNodes: []string{"node-1"}})
+		_, err := run(&runtime.Repeat{Number: 1, ID: "r1", LostNodes: []string{"node-1"}})
 		Expect(errors.Is(err, runtime.ErrInputLost)).To(BeTrue(), "got %v", err)
 		Expect(executor.callCount()).To(Equal(1), "only the first run's command ran")
 		Expect(podsCreated.Load()).To(BeEquivalentTo(2), "the pod whose fetch failed is not replaced")
@@ -224,7 +226,7 @@ var _ = Describe("Running an interrupted step again on the exec runtime", func()
 	It("refuses to repeat an exact execution, and leaves its pod", func() {
 		interruptFirstRun()
 
-		exact := spec(&runtime.Repeat{Number: 1, LostNodes: []string{"node-1"}})
+		exact := spec(&runtime.Repeat{Number: 1, ID: "r1", LostNodes: []string{"node-1"}})
 		exact.ExecutionControl = &runtime.ExecutionControl{}
 		_, _, err := worker.FindOrCreateContainer(ctx, db.NewFixedHandleContainerOwner(handle),
 			db.ContainerMetadata{Type: db.ContainerTypeTask}, exact, &noopDelegate{})

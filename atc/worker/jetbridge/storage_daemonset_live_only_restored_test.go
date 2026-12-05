@@ -80,7 +80,7 @@ func TestDaemonSetBackend_RecordOutputs_CallsDaemon(t *testing.T) {
 		Type:    db.ContainerTypeTask,
 	}
 
-	b.RecordOutputs(context.Background(), "handle", "node-1", volumes, spec)
+	b.RecordOutputs(context.Background(), "handle", "handle", "node-1", volumes, spec)
 
 	// Verify locator was updated
 	if _, found := locator.Locate("vol-1"); !found {
@@ -157,7 +157,7 @@ func TestDaemonSetBackend_RecordOutputs_TriggersMirrorAfterAlias(t *testing.T) {
 		Type:    db.ContainerTypeTask,
 	}
 
-	b.RecordOutputs(context.Background(), "handle", "node-1", volumes, spec)
+	b.RecordOutputs(context.Background(), "handle", "handle", "node-1", volumes, spec)
 
 	// Locator entry still recorded (existing behavior).
 	if _, found := locator.Locate("vol-1"); !found {
@@ -271,7 +271,7 @@ func TestDaemonSetBackend_RecordOutputs_MultipleOutputs_TriggersMirrorForEach(t 
 		Type: db.ContainerTypeTask,
 	}
 
-	b.RecordOutputs(context.Background(), "multi-handle", "node-1", volumes, spec)
+	b.RecordOutputs(context.Background(), "multi-handle", "multi-handle", "node-1", volumes, spec)
 
 	mu.Lock()
 	defer mu.Unlock()
@@ -340,7 +340,7 @@ func TestDaemonSetBackend_RecordOutputs_TriggerMirrorFailureDoesNotPanic(t *test
 	}
 
 	// Must not panic.
-	b.RecordOutputs(context.Background(), "handle", "node-1", volumes, spec)
+	b.RecordOutputs(context.Background(), "handle", "handle", "node-1", volumes, spec)
 
 	if _, found := locator.Locate("vol-1"); !found {
 		t.Error("expected locator entry even when mirror trigger failed")

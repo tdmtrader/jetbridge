@@ -155,7 +155,8 @@ func TestAPutJobLostWithItsNodeIsRunAgainAndAnswersFromTheNewNode(t *testing.T) 
 	if got := stdout.String(); got != `{"version":{"ref":"v2"}}` {
 		t.Errorf("the put answered %q, want the answer the repeat wrote on node-2", got)
 	}
-	if want := "/artifacts/" + stepAnswerKey(again.handle); len(asked) != 1 || asked[0] != want {
+	// The repeat's answer is in the repeat's own step directory.
+	if want := "/artifacts/steps/step-handle.repeat-run-1/answer"; len(asked) != 1 || asked[0] != want {
 		t.Errorf("the answer was read from %v on node-2, want [%s]", asked, want)
 	}
 	job, err := clientset.BatchV1().Jobs("test-ns").Get(ctx, again.podName, metav1.GetOptions{})
@@ -750,10 +751,11 @@ func TestWhereARepeatMayRun(t *testing.T) {
 	}
 }
 
-// The lost run may have written part of an output into the step's directory
-// on the lost node. A daemon serves a key from its own disk before it asks a
-// peer, so that directory is deleted from a lost node that still answers.
-func TestARepeatDeletesTheLostRunsStepDirectoryFromALostNodeThatAnswers(t *testing.T) {
+// The lost run's step directory is deleted from a lost node that still
+// answers: the first run's, and that of an earlier repeat whose pod is still
+// there to name it. Disk hygiene only; the repeat writes a directory of its
+// own (repeat_step_directory_test.go).
+func TestARepeatDeletesTheEarlierRunsStepDirectoriesFromALostNodeThatAnswers(t *testing.T) {
 	var deleted []string
 	daemon := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodDelete {
@@ -764,12 +766,36 @@ func TestARepeatDeletesTheLostRunsStepDirectoryFromALostNodeThatAnswers(t *testi
 	defer daemon.Close()
 	transport := routingTransport{routes: map[string]string{"10.0.0.1:7780": daemon.URL}}
 
-	container := jobRuntimeContainer(t, fake.NewSimpleClientset(), db.ContainerTypeTask, runtime.ContainerSpec{Dir: "/d", Repeat: repeatOf(1, "node-1")})
-	container.storageBackend = repeatBackend(t, transport, map[string]string{"node-1": "10.0.0.1", "node-2": "10.0.0.2"})
-	if err := container.prepareRepeat(context.Background()); err != nil {
-		t.Fatalf("prepareRepeat: %v", err)
-	}
-	if len(deleted) != 1 || deleted[0] != "/artifacts/steps/step-handle" {
-		t.Errorf("deleted %v from the lost node's daemon, want [/artifacts/steps/step-handle]", deleted)
-	}
+	t.Run("after the first run", func(t *testing.T) {
+		deleted = nil
+		container := jobRuntimeContainer(t, fake.NewSimpleClientset(), db.ContainerTypeTask, runtime.ContainerSpec{Dir: "/d", Repeat: repeatOf(1, "node-1")})
+		container.storageBackend = repeatBackend(t, transport, map[string]string{"node-1": "10.0.0.1", "node-2": "10.0.0.2"})
+		if err := container.prepareRepeat(context.Background()); err != nil {
+			t.Fatalf("prepareRepeat: %v", err)
+		}
+		if len(deleted) != 1 || deleted[0] != "/artifacts/steps/step-handle" {
+			t.Errorf("deleted %v from the lost node's daemon, want [/artifacts/steps/step-handle]", deleted)
+		}
+	})
+
+	t.Run("after an earlier repeat whose pod is still there", func(t *testing.T) {
+		deleted = nil
+		clientset := fake.NewSimpleClientset()
+		container := jobRuntimeContainer(t, clientset, db.ContainerTypeTask, runtime.ContainerSpec{Dir: "/d", Repeat: repeatOf(2, "node-1")})
+		container.storageBackend = repeatBackend(t, transport, map[string]string{"node-1": "10.0.0.1", "node-2": "10.0.0.2"})
+		earlier := terminatedJobPod("earlier-repeat", 143)
+		earlier.Namespace = "test-ns"
+		earlier.Labels = map[string]string{jobNameLabelKey: container.podName, repeatIDLabelKey: "run-1"}
+		earlier.Annotations = map[string]string{stepDirectoryAnnotation: "step-handle.repeat-run-1"}
+		if _, err := clientset.CoreV1().Pods("test-ns").Create(context.Background(), earlier, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		if err := container.prepareRepeat(context.Background()); err != nil {
+			t.Fatalf("prepareRepeat: %v", err)
+		}
+		want := []string{"/artifacts/steps/step-handle", "/artifacts/steps/step-handle.repeat-run-1"}
+		if len(deleted) != 2 || deleted[0] != want[0] || deleted[1] != want[1] {
+			t.Errorf("deleted %v from the lost node's daemon, want %v", deleted, want)
+		}
+	})
 }

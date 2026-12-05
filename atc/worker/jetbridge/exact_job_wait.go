@@ -312,7 +312,7 @@ func (p *jobProcess) completeExact(ctx context.Context, podName string, stopped 
 	if p.storageBackend != nil && p.container != nil {
 		recordCtx, cancelRecord := context.WithTimeout(context.WithoutCancel(ctx), outputRecordBudget)
 		defer cancelRecord()
-		p.storageBackend.RecordOutputs(recordCtx, p.container.handle, nodeName, p.container.volumes, p.container.containerSpec)
+		p.storageBackend.RecordOutputs(recordCtx, p.container.handle, p.container.stepDirectory(), nodeName, p.container.volumes, p.container.containerSpec)
 	}
 	p.container.SetProperty(exitStatusPropertyName, strconv.Itoa(exit))
 	return runtime.ProcessResult{ExitStatus: exit}, nil

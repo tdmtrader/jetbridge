@@ -593,7 +593,11 @@ func (b *DaemonSetBackend) preferredInputNode(inputs []runtime.Input) string {
 	return bestNode
 }
 
-func (b *DaemonSetBackend) RecordOutputs(ctx context.Context, handle, nodeName string, volumes []*Volume, spec runtime.ContainerSpec) {
+// RecordOutputs files each output of a finished run under its volume key,
+// naming the directory the run wrote it in: steps/<stepDirectory>/<output>.
+// Only a run that ended files anything, so a directory an interrupted run
+// left is a key nothing is told to resolve.
+func (b *DaemonSetBackend) RecordOutputs(ctx context.Context, handle, stepDirectory, nodeName string, volumes []*Volume, spec runtime.ContainerSpec) {
 	if b.artifactLocator == nil {
 		return
 	}
@@ -642,7 +646,7 @@ func (b *DaemonSetBackend) RecordOutputs(ctx context.Context, handle, nodeName s
 		// where the sweeper gets a handle — so the next step's fetch 400s on
 		// the one node holding the data, and the mirror was refused the same
 		// way and swallowed. Slash-separated key, so path and not filepath.
-		daemonKey := path.Join(handle, subdir)
+		daemonKey := path.Join(stepDirectory, subdir)
 
 		// The ONE selected output lives somewhere else, and capture is
 		// ADDITIVE: it is still an ordinary output and downstream steps still
@@ -659,8 +663,9 @@ func (b *DaemonSetBackend) RecordOutputs(ctx context.Context, handle, nodeName s
 			// exists to refuse.
 			readOnly = true
 		}
-		// Filed under the container handle, which names steps/<handle> -- the
-		// directory the Reaper deletes when this container is destroyed.
+		// Filed under the container handle, which is what the Reaper is
+		// handed when this container is destroyed; it deletes steps/<handle>
+		// and the repeat's directory a key names (ArtifactLocator.Step).
 		b.artifactLocator.RecordStepOutput(handle, key, nodeName, daemonKey)
 
 		if nodeName != "" {
