@@ -2082,6 +2082,75 @@ var _ = Describe("An exact execution on the job step runtime", func() {
 		})
 	})
 
+	Describe("the node asked whether a step's source is held", func() {
+		var classifier *heldClassifier
+
+		BeforeEach(func() {
+			classifier = &heldClassifier{class: captureClassUnmanaged}
+		})
+
+		ask := func(asker *Container) {
+			GinkgoHelper()
+			asker.config.OutputPlaneEnabled = true
+			asker.captureClass = classifier
+			Expect(asker.refuseIfCaptureHeld(ctx, "replacing the pod")).To(Succeed())
+		}
+
+		// The Job's pod has a name the web did not choose, and for an
+		// execution the scheduler places it is the only thing that names the
+		// node.
+		It("is the node of the Job's pod for an execution the scheduler placed", func() {
+			run()
+			Expect(boundExecutionNode(container.containerSpec.ExecutionControl)).To(BeNil(), "the fixture bound the execution to a node")
+			ask(container)
+			Expect(classifier.nodes).To(Equal([]string{"node-1"}), "the ledger was asked on no node, which production refuses")
+		})
+
+		It("is the node the Run bound the execution to once the Job's pod is gone", func() {
+			pinnedNode = &runtime.ExecutionNode{Name: "node-9", UID: executioncontrol.NodeUID(harnessNodeUID)}
+			container = newWeb()
+			run()
+			ask(container)
+			Expect(classifier.nodes).To(Equal([]string{"node-1"}), "a pod that names its node was not believed")
+
+			Expect(clientset.CoreV1().Pods("test-ns").Delete(ctx, mainPod, metav1.DeleteOptions{})).To(Succeed())
+			classifier.nodes = nil
+			ask(container)
+			Expect(classifier.nodes).To(Equal([]string{"node-9"}), "the ledger was asked on no node, which production refuses")
+		})
+
+		// fly intercept reaches a step with a handle and no spec, so the
+		// capture's step directory is read off the pod: the Job's pod.
+		It("is asked about the capture's step directory by an intercept, read from the Job's pod", func() {
+			webStep = func(spec *runtime.ContainerSpec, config *Config) {
+				spec.Outputs = runtime.OutputPaths{"result": "/tmp/build/result"}
+				Expect(spec.ExecutionControl.SelectCapture(runtime.DurableOutputCapture{
+					Version: runtime.DurableOutputCaptureVersion, Identity: identity, Output: "result",
+					SourceControlGrant: "source-control-grant", CaptureDeadline: time.Now().Add(time.Hour),
+					Node: "node-1", NodeUID: executioncontrol.NodeUID(harnessNodeUID),
+				})).To(Succeed())
+				config.ArtifactDaemonResolveCapabilityKey = capKey()
+				config.ArtifactHelperImage = "busybox:latest"
+				config.ArtifactDaemonPort = 7780
+				config.OutputPlaneEnabled = true
+			}
+			webBackend = func(config Config) StorageBackend { return NewDaemonSetBackend(config, nil, nil, nil) }
+			container = newWeb()
+			podFor = templatePod
+			run()
+
+			intercept := &Container{
+				handle: container.handle, podName: jobName, metadata: container.metadata,
+				clientset: clientset, config: container.config, properties: map[string]string{},
+				lookedUp: true,
+			}
+			ask(intercept)
+			Expect(classifier.asked).To(Equal([]string{container.containerSpec.ExecutionControl.Capture.Directory()}),
+				"the intercept asked about the handle, a sibling of the directory the hold protects")
+			Expect(classifier.nodes).To(Equal([]string{"node-1"}))
+		})
+	})
+
 	Describe("a pod its node took after the start", func() {
 		// shutDown is the kubelet's graceful node shutdown ending the pod:
 		// Failed, with the shutdown's reason, and main's exit beside the
