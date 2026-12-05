@@ -77,17 +77,55 @@ interrupted.
   not only of the Job or pause pod under the step's name. A step that is
   about to make a Job or a pod with no repeat (a web that restarted runs the
   step from the top; a check reuses its container) asks the same list first.
-  If a pod of an earlier run is there and is not terminal, or is terminal
+  If a pod of an earlier run is there and is being deleted, or is terminal
   because an interruption took it and has no exit recorded, the step makes
   nothing and ends with that pod's interruption. It is then repeated like any
   interrupted step, by the rule above: the pod is deleted without force, the
   repeat waits until it is known dead and is refused when it is not. Nothing
   waits where the earlier run is found, so an aborted build and a step past
   its `timeout:` end at once.
+- **A pod of an earlier run that is merely alive is followed, or deleted
+  before it is said to be.** A step follows its earlier run by its own Job or
+  pause pod name, and a live Job or pause pod under that name is followed as
+  before. A pause pod whose read failed is not taken for one that is gone:
+  only the API's "not found" makes a pod, and any other read error is the
+  step's error, a transient one tried again. A pod that is running, with no
+  deletion asked of it, and that the step meets only by its handle cannot be
+  followed: it is a Job's pod met by the `exec` step runtime or a pause pod
+  met by the `job` step runtime (the step runtime was changed under the
+  build), or a Job's pod whose Job is gone and that the garbage collector
+  has not reached. No wait of this web can read its outcome, and nothing is
+  run beside it. The web deletes it, without force and by its UID, and only
+  then reports `pod_deleted`, in words that say the web deleted it. That
+  interruption names no node: the pod was not lost with its node, and the
+  repeat is not kept off it. If the delete fails the step ends with that
+  error and no interruption.
+- **A step that never asked keeps its build from being rerun.** The look
+  above is the only thing that finds a pod a web before this one made, and a
+  step can end before it: cancelled by a failed sibling of a fail-fast
+  `in_parallel` while it fetches its image, or in the middle of the list.
+  Its error is the cancellation, which the `in_parallel` drops, and the build
+  would end by the sibling's interruption and be rerun (ADR-0016) beside a
+  pod nobody looked for. So the engine notes, when it starts a build's plan,
+  whether the build already has a container for a step: such a build was run
+  before, by a web before this one or by this one on an earlier tracking.
+  Each task, get, put and check of that build is run under a context on
+  which its runtime says when it has answered (it made a pod with nothing in
+  its way, it follows an earlier run, or it ended with an earlier pod's
+  interruption). A step that ends in an error without that answer tells the
+  build's record (`exec.LostRuns`), and the build is not rerun. The step's
+  error is left as it is, so an aborted build still ends aborted. A step
+  that succeeds is not asked about. A build with no container yet is not
+  watched: its steps have no pod from before.
 - **The count survives a restart where the lost run's Job or pod does.** The
   repeat number is a label on the Job and pod of each repeat. The
   interruption a web reports for a Job or pod it found says that number, and
-  the step counts its repeats on from it.
+  the step counts its repeats on from it. A step whose count came from a pod
+  says so when its repeats are spent: which repeat the lost pod was, and how
+  many times this web saw the step's pod lost. It does not say this web ran
+  the step three times. A check is never counted from a pod it finds: a
+  check reuses its container, and a pod it meets there was made for a check
+  before it.
 - **A step directory of its own.** A first run writes `steps/<handle>` on
   its node, as before. Each repeat writes `steps/<handle>.repeat-<id>`, and
   its pod says so in the annotation `concourse.ci/step-directory`. So does
@@ -176,9 +214,29 @@ outcome is asked of the ledger, not inferred.
   restarts mid-step reads it back from the lost run's Job or pod. Where that
   run left neither (its pod had already left the API when the web came
   back), the web cannot know a run was lost: the step runs as a first run,
-  with two repeats, in a step directory of its own. A check found in a
-  reused pause pod on the `exec` step runtime is not counted either: that
-  pod's label is the number of the check it was made for.
+  with two repeats, in a step directory of its own. A check is not counted
+  from a pod it finds on either step runtime, by its name or by its handle:
+  that pod's label is the number of the check it was made for.
+- The rule that a step which never asked keeps its build from being rerun
+  costs some builds a rerun they could have had. It applies only to a build
+  that already had a container when this tracking of it began, so never to
+  a build that one web runs from start to end. In such a build, a rerun is
+  lost when the build ends by an interruption alone and some task, get, put
+  or check ended in an error before its runtime answered: a sibling of a
+  fail-fast `in_parallel` cancelled before it reached its pod (fetching its
+  image, waiting on a lock, or listing its pods), or a step that ended by
+  the interruption of a step inside it (its image's get) before its own pod
+  was looked for. The rule does not ask whether that one step had a
+  container before, only whether the build had any; a step this web would
+  have started for the first time loses the rerun too. A person can still
+  rerun the build.
+- Deleting a running pod that cannot be followed stops a command that may
+  have been healthy. That is what changing the step runtime under a running
+  build costs: the step is repeated under the new runtime, or, for a job
+  that says `repeat_on_node_loss: false`, ends with the interruption.
+- The Job a step starts and the finished Job it replaces are named by UID
+  in the patch that unsuspends and in the delete, so a Job made under the
+  step's name in between is neither started nor deleted.
 - An interrupted `Wait` on the `job` step runtime still deletes its Job on
   the way out. Keeping the Job as the record of the lost run was weighed and
   rejected: a Job left alive is one whose controller may answer a deleted pod

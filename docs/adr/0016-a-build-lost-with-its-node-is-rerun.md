@@ -126,7 +126,10 @@ original had, made exactly as a rerun a person asks for.
   way to the runtime — waits on no pod, and is recorded as one whose run may
   be alive: it was never shown dead. `attempts:` makes no further attempt
   after one that ended beside such a run, which would be the command run
-  beside it.
+  beside it. The same record is told of a step that may have a pod from
+  before a web restart and ended before its runtime looked for it
+  (ADR-0015): the build is not rerun, its log says that this is why, and
+  `attempts:` makes no further attempt after it either.
 - **A timeout that drops an interruption tells the build first.** A step
   past its timeout ends as a timeout, with no error, whatever its error was
   (a check, a get and a put say so themselves; `timeout:` drops the error of
