@@ -361,7 +361,7 @@ func (c *Container) discardInterruptedRun(ctx context.Context, logger lager.Logg
 
 	// The step's Job goes first: while it is there its controller answers a
 	// deleted pod with another.
-	deletedJob := types.UID("")
+	deletedJobs := map[types.UID]bool{}
 	if c.jobRuntime() {
 		job, err := c.clientset.BatchV1().Jobs(c.config.Namespace).Get(ctx, c.podName, metav1.GetOptions{})
 		switch {
@@ -376,7 +376,7 @@ func (c *Container) discardInterruptedRun(ctx context.Context, logger lager.Logg
 			if err := deleteStepJob(ctx, c.clientset, c.config.Namespace, job.Name, job.UID); err != nil {
 				return nil, err
 			}
-			deletedJob = job.UID
+			deletedJobs[job.UID] = true
 		}
 	}
 	// Every pod that carries the step's handle is an earlier run's: the
@@ -387,19 +387,41 @@ func (c *Container) discardInterruptedRun(ctx context.Context, logger lager.Logg
 		return nil, fmt.Errorf("listing the pods of the earlier run: %w", err)
 	}
 	var left []corev1.Pod
+	seen := map[types.UID]bool{}
+	deletedOwner := false
 	for _, pod := range listed {
 		if spared(pod.Labels) {
 			continue
 		}
+		seen[pod.UID] = true
 		// A Job still there that owns the pod (one the other step runtime
-		// made) is deleted before its pod is, for the same reason.
-		if job, uid := owningStepJobRef(pod.ObjectMeta); job != "" && uid != deletedJob && pod.DeletionTimestamp == nil {
+		// made) is deleted before its pod is, for the same reason. A pod
+		// that is already terminating says nothing of its Job: the web
+		// deletes the pod alone when it meets one it cannot follow, and the
+		// Job is then still there to answer.
+		if job, uid := owningStepJobRef(pod.ObjectMeta); job != "" && !deletedJobs[uid] {
 			logger.Info("deleting-interrupted-step-job", lager.Data{"job": job, "uid": uid})
 			if err := deleteStepJob(ctx, c.clientset, c.config.Namespace, job, uid); err != nil {
 				return nil, err
 			}
+			deletedJobs[uid] = true
+			deletedOwner = true
 		}
 		left = append(left, pod)
+	}
+	// A Job that was there when the pods were listed may have made a pod
+	// since. With the Job gone nothing makes another, so one more list is
+	// the whole of what the earlier runs left.
+	if deletedOwner {
+		again, err := c.stepPods(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("listing the pods of the earlier run: %w", err)
+		}
+		for _, pod := range again {
+			if !spared(pod.Labels) && !seen[pod.UID] {
+				left = append(left, pod)
+			}
+		}
 	}
 
 	for i := range left {

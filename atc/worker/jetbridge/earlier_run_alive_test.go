@@ -4,6 +4,7 @@ package jetbridge
 // pod it could not read, and of the question itself: whether it was answered.
 
 import (
+	"code.cloudfoundry.org/lager/v3/lagertest"
 	"context"
 	"errors"
 	"strings"
@@ -465,4 +466,78 @@ func TestALostRunAskedAboutAfterItsRepeatTakesNothingOfTheRepeats(t *testing.T) 
 			t.Errorf("Job %q is left, want the lost run's Job gone", jobs[0].Name)
 		}
 	})
+}
+
+// A web switched from the job step runtime to exec meets a Job's pod, deletes
+// it and ends the step by its interruption. The repeat then finds that pod
+// terminating, and its Job still there: a Job answers a pod that went with
+// another, so the Job goes before the pod's end is taken for the end of the
+// earlier run.
+func TestARepeatOnTheExecRuntimeDeletesTheJobOfATerminatingPodTheJobRuntimeMade(t *testing.T) {
+	ctx := context.Background()
+	clientset := fake.NewSimpleClientset()
+	container := resumedExecContainer(clientset, &destroyingExecutor{}, db.ContainerTypeTask)
+
+	job := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: "the-job", Namespace: "test-ns", UID: "uid-of-the-job"}}
+	if err := clientset.Tracker().Add(job); err != nil {
+		t.Fatal(err)
+	}
+	left := terminatedJobPod("the-job-abcde", 143)
+	left.Namespace = "test-ns"
+	left.Labels = map[string]string{handleLabelKey: container.handle, jobNameLabelKey: "the-job", runtimeLabelKey: StepRuntimeJob}
+	left.OwnerReferences = []metav1.OwnerReference{{APIVersion: "batch/v1", Kind: "Job", Name: "the-job", UID: "uid-of-the-job"}}
+	deleting := metav1.Now()
+	left.DeletionTimestamp = &deleting
+	left.Finalizers = []string{"test/kept-terminating"}
+	if err := clientset.Tracker().Add(left); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := container.discardInterruptedRun(ctx, lagertest.NewTestLogger("test"), false); err != nil {
+		t.Fatalf("discardInterruptedRun: %v", err)
+	}
+	if jobs := stepJobs(t, clientset); len(jobs) != 0 {
+		t.Errorf("Job %q is left with its pod terminating: its controller can make another pod beside the repeat", jobs[0].Name)
+	}
+}
+
+// The Job may have made a pod between the list of the step's pods and its
+// own deletion. That pod is an earlier run's too, and it is disposed of like
+// the one that was listed.
+func TestARepeatDisposesOfAPodTheJobMadeAfterTheStepsPodsWereListed(t *testing.T) {
+	ctx := context.Background()
+	clientset := fake.NewSimpleClientset()
+	container := resumedExecContainer(clientset, &destroyingExecutor{}, db.ContainerTypeTask)
+
+	owner := []metav1.OwnerReference{{APIVersion: "batch/v1", Kind: "Job", Name: "the-job", UID: "uid-of-the-job"}}
+	labels := map[string]string{handleLabelKey: container.handle, jobNameLabelKey: "the-job", runtimeLabelKey: StepRuntimeJob}
+	job := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: "the-job", Namespace: "test-ns", UID: "uid-of-the-job"}}
+	if err := clientset.Tracker().Add(job); err != nil {
+		t.Fatal(err)
+	}
+	listed := terminatedJobPod("the-job-abcde", 143)
+	listed.Namespace, listed.UID, listed.Labels, listed.OwnerReferences = "test-ns", "uid-listed", labels, owner
+	if err := clientset.Tracker().Add(listed); err != nil {
+		t.Fatal(err)
+	}
+	// The Job's last act: a pod made as the Job is deleted.
+	clientset.PrependReactor("delete", "jobs", func(k8stesting.Action) (bool, k8sruntime.Object, error) {
+		late := terminatedJobPod("the-job-fghij", 143)
+		late.Namespace, late.UID, late.Labels, late.OwnerReferences = "test-ns", "uid-late", labels, owner
+		if err := clientset.Tracker().Add(late); err != nil && !apierrors.IsAlreadyExists(err) {
+			t.Error(err)
+		}
+		return false, nil, nil
+	})
+
+	if _, err := container.discardInterruptedRun(ctx, lagertest.NewTestLogger("test"), false); err != nil {
+		t.Fatalf("discardInterruptedRun: %v", err)
+	}
+	pods, err := clientset.CoreV1().Pods("test-ns").List(ctx, metav1.ListOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, pod := range pods.Items {
+		t.Errorf("pod %s of the earlier run is left: the repeat would be made beside it", pod.Name)
+	}
 }
