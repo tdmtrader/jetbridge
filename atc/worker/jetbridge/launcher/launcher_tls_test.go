@@ -314,7 +314,9 @@ func TestATrustAnchorWithAURLThatIsNotHTTPSIsRefusedBeforeAnyRequest(t *testing.
 // would then be accepted for the web's name. What a system root pool holds
 // differs by platform and is read once per process, so a served certificate
 // cannot show this the same way everywhere; the pool the client was given is
-// read instead.
+// read instead. On Linux the system pool carries no mark of being one, so a
+// client that added the anchor to it is caught here only where the image has
+// roots on disk; where it has none, that client's roots are the anchor alone.
 func TestTheTrustAnchorIsTheOnlyRootOfTheEnvelopeFetch(t *testing.T) {
 	anchor := newHandMadeAuthority(t).anchorPEM()
 	client, err := newHTTPClient("https://web-step.ci.svc:8444/runtime/v1/step-envelope", writeAnchor(t, anchor))

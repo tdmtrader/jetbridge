@@ -85,7 +85,10 @@ func pulledFrom(t *testing.T, credential string, route string) (*credentialPull,
 // web's name, and the worker would tell it its step token and take its
 // credential. What a system root pool holds differs by platform and is read
 // once per process, so a served certificate cannot show this the same way
-// everywhere; the pool the client was given is read instead.
+// everywhere; the pool the client was given is read instead. On Linux the
+// system pool carries no mark of being one, so a client that added the
+// anchor to it is caught here only where the image has roots on disk; where
+// it has none, that client's roots are the anchor alone.
 func TestTheTrustAnchorFileIsTheOnlyRootOfThePulledHandoff(t *testing.T) {
 	public, key, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
