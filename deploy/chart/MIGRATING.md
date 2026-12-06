@@ -735,12 +735,15 @@ Two things can stop a web from this step starting, both by name:
 pod logs one line when it does:
 
     kubectl -n <release namespace> logs -l app.kubernetes.io/component=web \
-      --tail=-1 --prefix --max-log-requests=<at least web.replicas> \
+      --tail=-1 --prefix --max-log-requests=<at least the number of web pods> \
       | grep step-channel-listening
 
 `--prefix` puts the pod's name before each line, so the output shows which
 pods logged it; `--max-log-requests` is needed with more than five web pods,
-which is as many as `kubectl logs` reads by default.
+which is as many as `kubectl logs` reads by default. Count the pods, not
+`web.replicas`: a rollout runs more than that for a while, and `kubectl`
+fails with an error when there are more pods than the number given; it does
+not read some of them.
 
 Every running web pod must have logged it, and every line must carry the
 same `anchor_sha256`: that is the SHA-256 of the trust anchor, and replicas
