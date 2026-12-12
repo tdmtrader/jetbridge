@@ -330,6 +330,7 @@ as its author.
 | `kubernetes.defaultTaskCPURequest` | `0` | CPU request (millicores) for a task step that names none; 0 leaves such pods BestEffort. |
 | `kubernetes.baseResourceTypes` | `{}` | Base resource type images, `name: image`. Overrides a built-in type (`git`, `registry-image`, ...) or adds one, e.g. `git-with-ado`. Renders `--kubernetes-base-resource-type=name=image` per entry. |
 | `kubernetes.preferredStepNode` | `""` | Node label `key=value` every step pod prefers but does not require. Step pods also tolerate the taint `key=value:NoSchedule`, so tainting the node reserves it for builds. |
+| `kubernetes.requiredStepNode` | `""` | Node label `key=value` every step pod must land on, e.g. `cloud.google.com/gke-spot=true`. A step with no such node free waits Pending (`kubernetes.podSchedulingTimeout`). Step pods and the artifact daemon tolerate the taint `key=value:NoSchedule`. `postgresql.nodeSelector` and `hangarStorage.disk.nodeSelector` may not select it. See [Running steps on spot nodes](#running-steps-on-spot-nodes). |
 | `kubernetes.imagePullSecrets` | `[]` | Pull secrets for task pod images. |
 | `kubernetes.artifactHelperImage` | `alpine:3.24.4@sha256:93b41ef40b1677fce8fcc64ff4af09daddfacf5040afde618bc46c1e2d1cc7d4` | Image for init containers and sidecar. Must have `tar`. Pinned by digest; mirror it for a cluster that cannot reach Docker Hub. |
 | `kubernetes.stepRuntime` | `exec` | How a step's command reaches its pod. `exec`: a pause pod the web execs into (needs `pods/exec`). `job`: one suspended `batch/v1` Job per step with the command in the pod spec, run under the jb-launcher from the jetbridge image, so admission control sees every command; adds the rest of `batch/jobs` to the Role and `tokenreviews` to the ClusterRole. `batch/jobs` `list` and `delete` are granted under `exec` too, so the reaper can collect step Jobs left behind after a switch back from `job`. A Run-owned exact execution still uses exec in this release, so `pods/exec` stays granted in both. |
@@ -412,6 +413,8 @@ pre-1.21 loopback profile is not included.
 | `postgresql.persistence.enabled` | `true` | Enable persistent storage (bundled mode). |
 | `postgresql.persistence.size` | `8Gi` | Database storage size. |
 | `postgresql.persistence.storageClass` | `""` | Storage class. |
+| `postgresql.nodeSelector` | `{}` | Node selector for the bundled PostgreSQL pod. Must not select `kubernetes.requiredStepNode`. |
+| `postgresql.tolerations` | `[]` | Tolerations for the bundled PostgreSQL pod. |
 
 #### PostgreSQL Security Context
 
@@ -524,7 +527,7 @@ different encryption key restores the database from a backup taken under it.
 
 | Parameter | Default | Description |
 |-----------|---------|-------------|
-| `pdb.enabled` | `false` | Enable PDB (only useful when `web.replicas > 1`). |
+| `pdb.enabled` | `false` | Enable PDB (only useful when `web.replicas > 1`). Set it with `web.replicas: 2` when the web runs on nodes that are drained or preempted. |
 | `pdb.minAvailable` | `1` | Minimum available pods during disruption. |
 
 ### Prometheus Monitoring
@@ -588,6 +591,55 @@ the flag exits on: set it once the image carrying the flag is running.
 Nothing is shared between nodes, so no `ReadWriteMany` storage class is needed.
 The chart always deploys the artifact daemon and wires its host path into web.
 
+## Running steps on spot nodes
+
+Step pods can run on nodes the cloud takes away (GKE spot) while the state
+stays on nodes it does not. On GKE, every spot node carries the label
+`cloud.google.com/gke-spot=true`, and a spot pool created with a taint carries
+`cloud.google.com/gke-spot=true:NoSchedule`. Name the label as the required
+step node, and place the bundled database on an on-demand pool:
+
+```yaml
+kubernetes:
+  requiredStepNode: cloud.google.com/gke-spot=true
+postgresql:
+  nodeSelector: {cloud.google.com/gke-nodepool: control-plane}   # your on-demand pool
+```
+
+With an external database (`postgresql.enabled=false`) and a tainted spot
+pool, the first two lines are the whole change: nothing but step pods and the
+artifact daemon tolerates the taint, so everything else stays off the pool.
+
+What the chart derives from `kubernetes.requiredStepNode`:
+
+- The web is handed `--kubernetes-required-step-node`, so every step pod
+  requires the label and tolerates the taint `key=value:NoSchedule`. That is
+  exactly GKE's spot taint. No tolerations are listed anywhere.
+- The artifact daemon DaemonSet gets the same toleration. A step pod only
+  schedules on a node whose daemon is ready, so the daemon has to follow the
+  steps. `artifactDaemon.tolerations` adds to it. (A tainted
+  `kubernetes.preferredStepNode` is not followed; list its toleration in
+  `artifactDaemon.tolerations`.) If you set `artifactDaemon.nodeSelector`, it
+  must still cover the step pool.
+- The render fails if `postgresql.nodeSelector` or
+  `hangarStorage.disk.nodeSelector` selects the required step node.
+
+What is safe where:
+
+| Workload | On spot | Why |
+|----------|---------|-----|
+| Step pods | Yes | That is what the required step node is for. A step whose node is taken is an interruption; what the build does next is described under "Interruption" in `docs/architecture/jetbridge-runtime-model.md`. |
+| Artifact daemon | Yes | It runs on every node. What it holds on a lost node is a cache; step outputs are mirrored to peer daemons (`artifactDaemon.mirror`). |
+| Web | Only with `web.replicas: 2` (on different nodes) and `pdb.enabled: true` | One web on a preempted node is an outage of the UI, the API and scheduling until its replacement starts. With an untainted spot pool, keep it off with `web.nodeSelector`. |
+| Bundled PostgreSQL | No | One pod, one disk. Pin it with `postgresql.nodeSelector` / `postgresql.tolerations`, or use a managed database. |
+| Hangar disk store | No | One pod owns the disk. Pin it with `hangarStorage.disk.nodeSelector` / `tolerations`. |
+
+If the spot pool is not tainted, nothing keeps other pods off it: set
+`web.nodeSelector`, `postgresql.nodeSelector` and
+`hangarStorage.disk.nodeSelector` to the on-demand pool. A step waits Pending
+for a spot node for `kubernetes.podSchedulingTimeout` (15m by default) before
+it fails, which is the time the autoscaler has to replace a preempted node.
+
 ## Production Notes
 
 - **Secrets:** Add OIDC/OAuth through `web.env` (`CONCOURSE_OIDC_*` and the like); keep any `web.localUsers` to strong credentials, or leave it empty for SSO only. The signing-key Secret named in `secrets.signingKeySecret` is required; generate the key once, outside the chart.
@@ -595,4 +647,5 @@ The chart always deploys the artifact daemon and wires its host path into web.
 - **TLS:** For native HTTPS, set `web.tls.enabled=true` and create a K8s Secret with your cert/key. Alternatively, terminate TLS at the ingress layer with `ingress.enabled=true`.
 - **Ingress:** Enable `ingress.enabled=true` with your ingress controller and TLS.
 - **Resources:** Tune `web.resources` based on pipeline count. The web node is the control plane and doesn't run builds.
+- **Spot nodes:** See [Running steps on spot nodes](#running-steps-on-spot-nodes) for what may run on nodes that are taken away and what may not.
 - **Connection pools:** For N replicas, ensure PostgreSQL `max_connections >= N * (apiMaxConns + backendMaxConns + 7)`.
