@@ -166,7 +166,7 @@ var _ = Describe("Build", func() {
 				"job_name": "some-job", "pipeline_id": %d, "pipeline_name": "some-pipeline",
 				"start_time": %d, "end_time": %d,
 				"created_by": "some-user",
-				"interruption": {"reason": "preempted", "pod": "task-abc", "node": "spot-1", "command_started": true}
+				"interruption": {"reason": "preempted", "pod": "task-abc", "node": "spot-1", "command_started": true, "lost_run_may_be_alive": false}
 			}`, original.ID(), original.ID(), original.PipelineID(), original.StartTime().Unix(), original.EndTime().Unix())))
 
 			presented, err = json.Marshal(present.Build(rerun, nil, nil))

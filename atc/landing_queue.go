@@ -151,11 +151,15 @@ const (
 // the template, its latest Run's number, its verdict, how many Runs it has
 // had, and why the last one did not count.
 type LandingGate struct {
-	Template  string             `json:"template"`
-	Run       int                `json:"run,omitempty"`
-	Verdict   LandingGateVerdict `json:"verdict"`
-	Attempts  int                `json:"attempts"`
-	LastError string             `json:"last_error,omitempty"`
+	Template string             `json:"template"`
+	Run      int                `json:"run,omitempty"`
+	Verdict  LandingGateVerdict `json:"verdict"`
+	Attempts int                `json:"attempts"`
+	// Interruptions is how many of the gate's Runs were interrupted -- lost
+	// with a node, and for no other reason -- and had another Run admitted
+	// in their place.
+	Interruptions int    `json:"interruptions,omitempty"`
+	LastError     string `json:"last_error,omitempty"`
 }
 
 // LandingEntry is one entry as the API presents it, with its settle record

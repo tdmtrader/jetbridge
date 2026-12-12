@@ -58,6 +58,7 @@ jobs:
 			get := atc.Plan{Get: &atc.GetPlan{Name: "repo"}}
 			put := atc.Plan{Put: &atc.PutPlan{Name: "image"}}
 			hook := atc.Plan{Task: &atc.TaskPlan{Name: "notify"}}
+			child := atc.Plan{RunPipeline: &atc.RunPipelinePlan{Name: "unit-tests", Wait: true}}
 			attempts := atc.RetryPlan{
 				{Task: &atc.TaskPlan{Name: "flaky"}},
 				{Task: &atc.TaskPlan{Name: "flaky"}},
@@ -68,6 +69,7 @@ jobs:
 						get,
 						{InParallel: &atc.InParallelPlan{Steps: []atc.Plan{task, put}}},
 						{Timeout: &atc.TimeoutPlan{Step: atc.Plan{Retry: &attempts}}},
+						child,
 					}},
 					Next: hook,
 				},
@@ -82,6 +84,7 @@ jobs:
 			for _, attempt := range *steps[2].Timeout.Step.Retry {
 				Expect(attempt.Task.NoRepeatOnNodeLoss).To(BeTrue())
 			}
+			Expect(steps[3].RunPipeline.NoRepeatOnNodeLoss).To(BeTrue(), "a waited run_pipeline admits no run in place of an interrupted child")
 			Expect(plan.OnFailure.Next.Task.NoRepeatOnNodeLoss).To(BeTrue())
 		})
 	})

@@ -24,6 +24,9 @@ type PipelineRun interface {
 	ReclaimRetryAfter() *time.Time
 	ConfigHash() string
 	PayloadID() (int, bool)
+	// Interruption is set on an interrupted Run: one that ended errored
+	// with nothing but the loss of step pods with their nodes as its cause.
+	Interruption() *atc.RunInterruption
 }
 
 type pipelineRun struct {
@@ -39,6 +42,7 @@ type pipelineRun struct {
 	reclaimRetryAfter *time.Time
 	configHash        string
 	payloadID         int
+	interruption      *atc.RunInterruption
 }
 
 func (r *pipelineRun) CancellationRequested() bool { return r.cancellation != nil }
@@ -59,9 +63,11 @@ func (r *pipelineRun) PayloadID() (int, bool) {
 }
 func (r *pipelineRun) ReclaimRetryAfter() *time.Time { return r.reclaimRetryAfter }
 
+func (r *pipelineRun) Interruption() *atc.RunInterruption { return r.interruption }
+
 var pipelineRunsQuery = psql.Select(
 	"r.cancel_requested_at", "r.cancel_requested_by", "r.cancel_reason", "r.id", "r.template_pipeline_id", "r.number", "r.params", "r.status", "r.created_by",
-	"r.created_at", "r.completed_at", "r.reclaim_retry_after", "r.config_hash", "child.id",
+	"r.created_at", "r.completed_at", "r.reclaim_retry_after", "r.config_hash", "child.id", "r.interruption",
 ).From("pipeline_runs r").
 	LeftJoin("pipelines child ON child.pipeline_run_id = r.id")
 
@@ -72,9 +78,17 @@ func scanPipelineRun(run *pipelineRun, row scannable) error {
 	var completedAt sql.NullTime
 	var reclaimRetryAfter sql.NullTime
 	var payloadID sql.NullInt64
+	var interruption sql.NullString
 	if err := row.Scan(&cancelAt, &cancelBy, &cancelReason, &run.id, &run.templateID, &run.number, &params, &run.status, &run.createdBy,
-		&run.createdAt, &completedAt, &reclaimRetryAfter, &run.configHash, &payloadID); err != nil {
+		&run.createdAt, &completedAt, &reclaimRetryAfter, &run.configHash, &payloadID, &interruption); err != nil {
 		return err
+	}
+	run.interruption = nil
+	if interruption.Valid {
+		run.interruption = new(atc.RunInterruption)
+		if err := json.Unmarshal([]byte(interruption.String), run.interruption); err != nil {
+			return err
+		}
 	}
 	if cancelAt.Valid {
 		run.cancellation = &atc.RunCancellationRequest{RequestedAt: cancelAt.Time.UTC(), RequestedBy: cancelBy.String}
