@@ -115,7 +115,64 @@ Completion, under the run lock, whenever a run build finishes:
 4. A would-be success is refused while any expected job has no terminal
    build in this run. Any other status settles immediately.
 5. Write the status, pause the payload as run-completed, and announce.
-   Announcement is a wake-up, not delivery.
+   Announcement is a wake-up, not delivery. An errored run whose errored
+   deciding builds all record an interruption, with no aborted build among
+   the deciding ones, also writes its interruption in the same statement: it
+   is an interrupted run (ADR-0017). It is errored all the same.
+   A run of any terminal status one of whose builds, or one of whose lost
+   exact executions, left a lost run that may be alive writes that too, in
+   the same record, marked as ended otherwise when it is not an interrupted
+   run. So does one with a build whose record does not say either way.
+   A build says it on its own row (`builds.lost_run_may_be_alive`), written
+   when a step of it says so and not with its status, so a build that
+   succeeded, was aborted or was finished by the run's cancellation says it
+   as one ended by an interruption does. An errored build that was aborted
+   is not one an interruption ended.
+
+A run is never continued, its steps are never repeated in place and its
+builds are never rerun automatically. An interrupted run is recovered by a
+re-admission: whoever admitted it and waits on it (a landing queue's gate, a
+waited `run_pipeline` step) admits another run in its place, at most twice,
+unless the run says a lost run of one of its steps may still be running its
+command or a job of its template says `repeat_on_node_loss: false`.
+
+A lost run that may be alive holds whatever ended the run. A gate, the
+queue's compose and land, a waited `run_pipeline` step and `attempts:` over
+one all read it before they admit anything in the run's place, and admit
+nothing: the queue pauses, and the step fails and tells its build. A waited
+step whose wait is cut short asks its child to stop and leaves it with the
+build. A run that is stopping is not a lost run and nothing is said of it;
+the build waits for it before it finishes, two minutes at most, and says a
+lost run may be alive only if the child ends saying so. A job's build ended
+by an interruption is not rerun while such a child was not seen to end. The
+build learns of such children from its steps and, as it finishes, from the
+admission port's record of its calls, so the answer does not depend on what
+a plan run again happened to reach. The
+word is written on an answer and never for a question nobody answered. Pods
+that could not be asked about are recorded as that and nothing more: a job's
+build is not rerun on it, and a run's build asks again for two minutes and
+is then finished unmarked. A build is asked about its pods only once it is
+known to end, so not while an execution of it has no closure. A run that succeeded goes on as
+a succeeded run; it keeps the record.
+
+A run build cannot end while an execution of it has no closure. One that
+ended errored over such an execution asks, at its finish, whether the
+execution is lost: its pod known dead (terminal, or gone from the API) and no
+outcome held by its node, or its node gone. A lost execution is closed as
+lost and never run again, the build ends by that interruption, and the run is
+interrupted. One whose pod was being taken and was not shown dead in two
+minutes is closed as lost too, and its run says a lost run may be alive. An
+outcome the node delivers afterwards is refused: the closure is immutable
+(ADR-0017). When every execution the build ended over turns out to have an
+outcome on its node, nothing is lost and the build is not finished: the
+tracker runs its plan again and the step takes the real outcome. A build
+aborted while that asking waits is finished aborted: the asking stops on the
+abort, and the abort is read again before the terminal write.
+
+The landing queue applies the same rule to its other Runs with one
+difference. An interrupted compose Run is composed again, at most twice for
+an entry. An interrupted land Run pauses the queue: it may have pushed the
+trunk, and the land step cannot tell.
 
 Reclamation, when a run is terminal and past its retention:
 

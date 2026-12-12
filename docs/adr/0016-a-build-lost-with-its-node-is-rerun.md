@@ -73,9 +73,10 @@ original had, made exactly as a rerun a person asks for.
   - A build with no job: a one-off build has nothing to pin and nobody to
     rerun it for; a check runs again on its interval.
   - A Run's build (`builds.pipeline_run_id`, or a job of a Run's payload
-    pipeline). A Run recovers as a Run (ADR-0006, owner ruling 3); that is a
-    later phase. The build still records its interruption, for that phase to
-    read.
+    pipeline). A Run recovers as a Run (ADR-0006, owner ruling 3): by a
+    re-admission (ADR-0017). The build still records its interruption, and
+    with it whether a lost run may be alive and whether its job turned
+    repeats off, which is what its Run reads.
   - A build its user aborted (`builds.aborted`), even when the step's error
     was the interruption and not the cancelled context.
   - A build whose job is paused or no longer in the pipeline, or whose
@@ -226,4 +227,5 @@ the list below its rerun.
 - A node that stops answering while its pod still reads Running is still not
   an interruption (ADR-0015); nothing here is reached until Kubernetes
   deletes or fails the pod.
-- The landing queue is untouched: its gates are Runs.
+- The landing queue is untouched by this decision: its gates are Runs,
+  which ADR-0017 recovers.
