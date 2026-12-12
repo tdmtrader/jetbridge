@@ -282,16 +282,12 @@ func (l *LostRuns) EarlierPodMayBeAliveBeforeAttempt(ctx context.Context, under 
 }
 
 func (l *LostRuns) earlierPodMayBeAlive(ctx context.Context, under []atc.PlanID, before string) (string, bool) {
-	found, asked, err := l.askEarlierPods(ctx, under)
-	switch {
-	case err != nil:
-		metric.EarlierPodsAsked(before, metric.EarlierPodsCouldNotAsk)
+	found, err := l.askEarlierPods(ctx, under, before)
+	if err != nil {
 		return "the build's pods could not be asked about (" + err.Error() + ")", true
-	case found != "":
-		metric.EarlierPodsAsked(before, metric.EarlierPodsNotKnownDead)
+	}
+	if found != "" {
 		return found + " of the build is not known to have ended", true
-	case asked:
-		metric.EarlierPodsAsked(before, metric.EarlierPodsDead)
 	}
 	return "", false
 }
@@ -307,27 +303,35 @@ var ErrNoRuntimeToAsk = errors.New("nothing asks the runtime")
 // the caller's: something that would run a command beside the pods takes it
 // as a pod that may be alive, and something that would only record that a
 // lost run may be alive does not record a question nobody answered. It is
-// not counted: the count is of the questions asked before a rerun or an
-// attempt.
+// what the build's own finish asks, and is counted as asked before the
+// build's rerun.
 func (l *LostRuns) AskEarlierPods(ctx context.Context, under []atc.PlanID) (string, error) {
-	found, _, err := l.askEarlierPods(ctx, under)
-	return found, err
+	return l.askEarlierPods(ctx, under, metric.EarlierPodsBeforeRerun)
 }
 
-// askEarlierPods also says whether there was anything to ask about: asked is
-// false when nothing ran the build before.
-func (l *LostRuns) askEarlierPods(ctx context.Context, under []atc.PlanID) (found string, asked bool, err error) {
+// askEarlierPods asks and counts the answer (metric.EarlierPodsAsked).
+// Nothing is counted in a build nothing ran before: nothing was asked.
+func (l *LostRuns) askEarlierPods(ctx context.Context, under []atc.PlanID, before string) (string, error) {
 	for ; l != nil; l = l.within {
 		if !l.runBefore.Load() {
 			continue
 		}
 		if l.earlierPods == nil {
-			return "", true, ErrNoRuntimeToAsk
+			metric.EarlierPodsAsked(before, metric.EarlierPodsCouldNotAsk)
+			return "", ErrNoRuntimeToAsk
 		}
 		found, err := l.earlierPods(ctx, under)
-		return found, true, err
+		switch {
+		case err != nil:
+			metric.EarlierPodsAsked(before, metric.EarlierPodsCouldNotAsk)
+		case found != "":
+			metric.EarlierPodsAsked(before, metric.EarlierPodsNotKnownDead)
+		default:
+			metric.EarlierPodsAsked(before, metric.EarlierPodsDead)
+		}
+		return found, err
 	}
-	return "", false, nil
+	return "", nil
 }
 
 // childReadmissions counts, for the attempts of one `attempts:`, the Runs a
