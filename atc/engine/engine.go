@@ -593,10 +593,12 @@ func (b *engineBuild) retryLostRunNote(logger lager.Logger) {
 // A run that is stopping is not a lost run, and says nothing until it ends.
 // So the build waits rather than guesses, for stoppedChildWait in all. A run
 // that has not ended by then is left, and notSeen names the first such; a
-// record that could not be read for that long is named the same way. The
-// build says nothing of a lost run on that account, and is not rerun
-// automatically either (db.InterruptedBuild.StoppedChildRun), because the
-// rerun's step is a new call that would admit another run beside it.
+// record that could not be read for that long is named the same way. A
+// build an interruption ends records it and is not rerun automatically
+// (db.InterruptedBuild.StoppedChildRun), because the rerun's step is a new
+// call that would admit another run beside it. A build that ends any other
+// way has no such record, and its row says a run of it may be alive instead
+// (finishBuild), which is what its Run reads.
 //
 // heard is false when the web lets the build go first: the build is left
 // started, and the next web reads the port's record again.
@@ -1254,6 +1256,17 @@ func lostExecutionSentence(lost db.LostRunExecution) string {
 // with the status; here it is logged and counted.
 func (b *engineBuild) finishBuild(logger lager.Logger, status atc.BuildStatus, ended *db.InterruptedBuild) error {
 	if ended == nil || status != atc.StatusErrored {
+		// A build that ends some other way has no record to say that a child
+		// run it asked to stop was not seen to end, so its row says the one
+		// thing a Run reads of a build whatever it ends as: a Run admitted in
+		// its Run's place would make the call again beside that child. A row
+		// that could not be told leaves the build started, as for any word.
+		if b.stoppedChildNotSeen != "" {
+			logger.Info("stopped-child-run-not-seen-to-end", lager.Data{"said": b.stoppedChildNotSeen, "status": status})
+			if !b.noteLostRunMayBeAlive(logger) {
+				return errLeftStarted
+			}
+		}
 		return b.build.Finish(db.BuildStatus(status))
 	}
 

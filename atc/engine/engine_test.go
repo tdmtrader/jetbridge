@@ -1326,11 +1326,15 @@ var _ = Describe("Engine", func() {
 											endsAfter = -1
 										})
 
-										It("finishes as it would have, and says nothing: a run that is stopping is not a lost run", func() {
+										// The build has no record to say it by, and
+										// its Run may be an interrupted one all the
+										// same, by a sibling job: one admitted in its
+										// place would call again beside the child.
+										It("finishes as it would have, and its row says a run of it may be alive, so nothing is admitted in its Run's place", func() {
 											waitGroup.Wait()
 											Expect(realBuild.Reload()).To(BeTrue())
 											Expect(realBuild.Status()).To(Equal(db.BuildStatusSucceeded))
-											Expect(saysMayBeAlive()).To(BeFalse())
+											Expect(saysMayBeAlive()).To(BeTrue())
 										})
 									})
 
