@@ -242,7 +242,7 @@ whose repeats are spent, ends its build errored, and the build's error event
 and the build itself record the interruption. A job's build ended by nothing
 else is then given an automatic rerun (ADR-0016; **Automatic rerun** in the
 ATC glossary). An exact execution lost this way has an unresolved
-outcome instead. Not an abort, whose log line reads "interrupted", and not a
+outcome instead, and the signal's exit is not recorded as its outcome. Not an abort, whose log line reads "interrupted", and not a
 Run interrupting an exact execution's command.
 _Avoid_: retryable error (an interruption says what happened; whether the step
 is run again is the job's `repeat_on_node_loss`, not a property of the error)

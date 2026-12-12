@@ -548,6 +548,14 @@ func (p *execProcess) Wait(ctx context.Context) (result runtime.ProcessResult, r
 		}
 	}
 
+	// An exact execution whose container the kernel killed for memory, with
+	// nothing taking its pod, failed on its own: its 137 is its outcome, as
+	// it is when the pod's end reaches the API after the exit was recorded.
+	// Unresolved, it would be closed as lost and its Run admitted again.
+	if p.control != nil && podLost.killedForMemory(err) {
+		podLost = nil
+	}
+
 	// The pod was lost under the running command. Whatever the stream made of
 	// it -- an exit code, an error, or the nil a clean exit gives -- is not
 	// the command's answer. A controlled execution asks its ledger, as it

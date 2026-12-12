@@ -52,7 +52,10 @@ step's full `timeout:`.
   could not be shown dead says `lost_run_may_be_alive`: nothing is admitted
   in its place, the step fails and a gate pauses its queue until
   `fly resume-landing-queue`. `repeat_on_node_loss: false` on the template's
-  job turns the re-admission off (ADR-0017).
+  job turns the re-admission off (ADR-0017). A Run's command killed with its
+  pod is told from one that failed by what the pod says within three seconds
+  of the exit; if the pod says nothing by then and the node still answers,
+  the Run ends `failed` and is not re-admitted.
 - **A one-off build and a resource check are not rerun.** Their steps are
   still repeated in place. A check runs again on its interval.
 - **A node that stops answering while its pod still reads Running.** Nothing

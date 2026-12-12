@@ -476,6 +476,63 @@ any other, and its Run was not interrupted. The rule is narrow on purpose:
   runs under a daemon that is restarting leaves the execution open, as
   before, and one whose outcome the node yields later is retained.
 
+**The exit a taken pod's signal left is not recorded.** Every exact
+execution runs on a pause pod the web execs into. A pod taken with its node
+kills the command, and the exec stream carries the signal's exit (137, or
+143) out before the kubelet's word reaches the API server. The web is what
+records an outcome at the node's ledger, and it recorded that exit at once:
+an ordinary step's exec gives the pod three seconds to say what happened
+before such an exit is believed (ADR-0015), and an exact execution's did not,
+on the ground that its outcome is the ledger's and never an interruption. But
+the ledger holds what the web tells it. A daemon outlives the command on a
+node that is shutting down, by milliseconds when it is idle and by up to its
+evacuation window when it is not, and one that still answered acknowledged
+the 137. The task was then a failed task, the build `failed`, the Run
+terminal `failed` with no interruption, and nothing was admitted in its
+place; a gate read it as a red verdict. On a three-node cluster on
+2026-12-12 that was two preemptions of three.
+
+So an exact execution's exec that ended on 137 or 143 waits the same three
+seconds for its pod, and reads the pod once more after them, before anything
+is recorded:
+
+- a pod that is being deleted, is gone, or shows one of the signs ADR-0015
+  reads (a status reason or a disruption condition that says it was taken) is
+  a lost pod. The exit is not recorded. The ledger is asked, as for any pod
+  lost under an exact execution, and with no outcome there the execution is
+  unresolved and the finish closes it as above;
+- a pod that shows none of them leaves the exit the command's own, recorded
+  as before, three seconds later than it was;
+- a pod that ended because its container was killed for memory
+  (`OOMKilled`) and shows no sign of being taken is the second case, not the
+  first: the command failed by itself, and its 137 is recorded. Left
+  unresolved it would have been closed as lost and its Run admitted again,
+  twice, to be killed for memory each time;
+- an exec stream that ended with no exit waits for nothing: it was already
+  asked of the ledger whatever the pod said.
+
+Nothing is run again on any of these paths, and an outcome the ledger
+already holds is returned as it is; the ledger refuses a second one.
+
+What this does not close:
+
+- **A pod that says nothing in time.** The evidence is the pod's alone, read
+  for three seconds and once after. A kubelet that killed the command and
+  could not tell the API server before its machine went leaves a pod that
+  reads Running; if the node's daemon still answers after the three seconds
+  the 137 is recorded and the Run is `failed`. The Node is not read for
+  this. ADR-0018 has the web read a Node only once a pod is lost, and a
+  notice can stand on a Node for as long as a maintenance event is
+  announced, beside a command that fails on its own.
+- **A recorded outcome is not taken back.** A web that restarts reads the
+  acknowledged 137 as the outcome; nothing remembers what the pod said.
+- **An exit the command's own supervisor journaled.** An outcome read from
+  the journal in the pod (the recovery path, and the finish's asking of the
+  node) is believed whatever it is. A command that exits non-zero because it
+  was itself told to stop, in a pod that outlives it, is a failed command.
+  On the pause pod the kubelet's signal reaches the pause process and not
+  the command, which dies with the container, so no such exit was seen.
+
 **A capture.** A capturing execution that is lost leaves its capture row
 pending. Nothing here fails it: the capture deadline does, as for any
 capture whose step never sealed, and the build's finish waits for that as it
@@ -624,6 +681,8 @@ capture deadline passes, not two minutes after the loss.
   to two minutes per open execution while a pod is being taken or a ledger
   does not answer. Before, it returned at once and the tracker ran the plan
   again.
+- An exact execution whose command exits 137 or 143 with its pod untouched
+  is finished three seconds later than before.
 - An execution on a node that stays registered but never answers again is
   closed as lost after two minutes although its ledger still exists. Its
   outcome, if it had one, is refused when it turns up.

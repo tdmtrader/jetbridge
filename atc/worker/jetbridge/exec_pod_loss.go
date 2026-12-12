@@ -52,10 +52,9 @@ type podLossWatch struct {
 	done    chan struct{}
 	found   chan struct{}
 	started func() bool
-	// settles is whether an exec that ended like a killed command waits for
-	// the pod to say why. An exact execution does not: its outcome is the
-	// ledger's, never an interruption.
-	settles bool
+	// settles is whether an exec that ended with execErr waits for the pod
+	// to say why.
+	settles func(execErr error) bool
 
 	mu   sync.Mutex
 	lost *podLoss
@@ -82,7 +81,14 @@ func (p *execProcess) watchPodLoss(ctx context.Context) *podLossWatch {
 		// Before the kubelet accepted the exec nothing of the command ran,
 		// and a pod that died then is replaced once (recreatePausePod).
 		started: func() bool { return p.execAccepted.Load() || p.execTransportLive.Load() },
-		settles: p.control == nil,
+		settles: endedLikeAKilledCommand,
+	}
+	if p.control != nil {
+		// An exact execution's stream that ended with no exit is asked of
+		// the ledger whatever the pod says, so only an exit waits: recorded
+		// there, the signal that took the pod would be the command's own
+		// failure for good.
+		w.settles = exitedOnTerminationSignal
 	}
 	go func() {
 		defer close(w.done)
@@ -181,7 +187,7 @@ func podLostUnderCommand(pod *corev1.Pod) *podLoss {
 // took the pod under a started command, or nil. An exec that ended like a
 // killed command gives the pod execLossSettle to say so first.
 func (w *podLossWatch) finish(ctx context.Context, execErr error) *podLoss {
-	if w.settles && w.started() && endedLikeAKilledCommand(execErr) {
+	if w.started() && w.settles(execErr) {
 		select {
 		case <-w.found:
 		case <-ctx.Done():
@@ -208,7 +214,33 @@ func endedLikeAKilledCommand(execErr error) bool {
 	}
 	var exit *ExecExitError
 	if errors.As(execErr, &exit) {
-		return exit.ExitCode == 143 || exit.ExitCode == 137
+		return exitedOnTerminationSignal(execErr)
 	}
 	return true
+}
+
+// exitedOnTerminationSignal reports whether an exec ended with the exit of a
+// termination signal: 143 (SIGTERM) or 137 (SIGKILL).
+func exitedOnTerminationSignal(execErr error) bool {
+	var exit *ExecExitError
+	return errors.As(execErr, &exit) && (exit.ExitCode == 143 || exit.ExitCode == 137)
+}
+
+// killedForMemory reports whether a pod that ended under a command that
+// exited 137 shows the kernel killed its container for memory and shows
+// nothing taking the pod. That is the command's own failure: its exit is
+// believed, as it is when the pod's end reaches the API after the settle.
+func (lost *podLoss) killedForMemory(execErr error) bool {
+	var exit *ExecExitError
+	if lost == nil || lost.pod == nil || !errors.As(execErr, &exit) || exit.ExitCode != 137 {
+		return false
+	}
+	if lost.pod.DeletionTimestamp != nil {
+		return false
+	}
+	if _, taken := interruptionReasonForKilledCommand(lost.pod); taken {
+		return false
+	}
+	_, oom := isPodOOMKilled(lost.pod)
+	return oom
 }

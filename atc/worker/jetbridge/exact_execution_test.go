@@ -27,6 +27,7 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
@@ -780,6 +781,165 @@ var _ = Describe("An execProcess under exact control", func() {
 		classified, err := harness.Client.Classify(ctx, identity)
 		Expect(err).ToNot(HaveOccurred())
 		Expect(classified.Classification.Authoritative()).To(BeFalse())
+	})
+
+	// A pod taken with its node kills the command, and the stream carries the
+	// signal's exit out before the kubelet's word reaches the API server. The
+	// node's daemon can still be up to acknowledge that exit: recorded, it
+	// would be the command's failure for good, and its Run a failed one that
+	// nothing admits again.
+	Describe("an exit on a termination signal", func() {
+		// changePodSoon changes the pause pod a moment after the command's
+		// exit has left the transport.
+		changePodSoon := func(change func(*corev1.Pod)) {
+			var late sync.WaitGroup
+			DeferCleanup(late.Wait)
+			executor.run = func(int) error {
+				late.Add(1)
+				go func() {
+					defer GinkgoRecover()
+					defer late.Done()
+					time.Sleep(50 * time.Millisecond)
+					pod, err := clientset.CoreV1().Pods("test-ns").Get(ctx, "capture-pod", metav1.GetOptions{})
+					if apierrors.IsNotFound(err) {
+						// The step already ended and released its pod.
+						return
+					}
+					Expect(err).ToNot(HaveOccurred())
+					change(pod)
+					_, err = clientset.CoreV1().Pods("test-ns").Update(ctx, pod, metav1.UpdateOptions{})
+					Expect(err).ToNot(HaveOccurred())
+				}()
+				return &ExecExitError{ExitCode: 137}
+			}
+		}
+
+		// The kubelet accepted the exec: an exit came back on its stream.
+		startedProcess := func() *execProcess {
+			process := newProcess()
+			process.execAccepted.Store(true)
+			return process
+		}
+
+		recordedExit := func() (int, bool) {
+			classified, err := harness.Client.Classify(ctx, identity)
+			Expect(err).ToNot(HaveOccurred())
+			if !classified.Classification.Authoritative() || classified.Acknowledgement == nil ||
+				classified.Acknowledgement.Outcome == nil {
+				return 0, false
+			}
+			return classified.Acknowledgement.Outcome.ExitCode, true
+		}
+
+		DescribeTable("is not recorded as the outcome when the pod says a moment later that it was being taken",
+			func(taken func(*corev1.Pod)) {
+				hold()
+				changePodSoon(taken)
+
+				_, err := startedProcess().Wait(ctx)
+				Expect(err).To(MatchError(ErrExactOutcomeUnresolved))
+				Expect(executor.count()).To(Equal(1), "the command was run again")
+
+				_, recorded := recordedExit()
+				Expect(recorded).To(BeFalse(),
+					"the signal that took the pod was recorded as the command's own exit")
+			},
+			Entry("the kubelet's node shutdown, the pod still Running", nodeShutdownInFlight),
+			Entry("the kubelet's node shutdown, the pod Failed", func(pod *corev1.Pod) {
+				nodeShutdownInFlight(pod)
+				pod.Status.Phase = corev1.PodFailed
+			}),
+			Entry("a deletion", func(pod *corev1.Pod) {
+				deleting := metav1.Now()
+				pod.DeletionTimestamp = &deleting
+			}),
+			Entry("an eviction that failed the pod", func(pod *corev1.Pod) {
+				pod.Status.Phase = corev1.PodFailed
+				pod.Status.Reason = "Evicted"
+			}),
+		)
+
+		DescribeTable("is the command's own failure when nothing took the pod",
+			func(exit int) {
+				hold()
+				executor.run = func(int) error { return &ExecExitError{ExitCode: exit} }
+
+				result, err := startedProcess().Wait(ctx)
+				Expect(err).ToNot(HaveOccurred())
+				Expect(result.ExitStatus).To(Equal(exit))
+				Expect(executor.count()).To(Equal(1))
+
+				recorded, ok := recordedExit()
+				Expect(ok).To(BeTrue(), "the command's own exit was left unrecorded")
+				Expect(recorded).To(Equal(exit))
+			},
+			Entry("137", 137),
+			Entry("143", 143),
+		)
+
+		It("is the command's own failure when its container was killed for memory", func() {
+			hold()
+			changePodSoon(func(pod *corev1.Pod) {
+				pod.Status.Phase = corev1.PodFailed
+				pod.Status.ContainerStatuses = []corev1.ContainerStatus{{
+					Name: mainContainerName,
+					State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+						ExitCode: 137, Reason: "OOMKilled",
+					}},
+				}}
+			})
+
+			result, err := startedProcess().Wait(ctx)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(result.ExitStatus).To(Equal(137))
+			Expect(executor.count()).To(Equal(1))
+
+			recorded, ok := recordedExit()
+			Expect(ok).To(BeTrue(), "a command killed for memory was left with no outcome")
+			Expect(recorded).To(Equal(137))
+		})
+
+		It("is not taken for a kill for memory when the pod was also being taken", func() {
+			hold()
+			changePodSoon(func(pod *corev1.Pod) {
+				nodeShutdownInFlight(pod)
+				pod.Status.Phase = corev1.PodFailed
+				pod.Status.ContainerStatuses = []corev1.ContainerStatus{{
+					Name: mainContainerName,
+					State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+						ExitCode: 137, Reason: "OOMKilled",
+					}},
+				}}
+			})
+
+			_, err := startedProcess().Wait(ctx)
+			Expect(err).To(MatchError(ErrExactOutcomeUnresolved))
+			_, recorded := recordedExit()
+			Expect(recorded).To(BeFalse())
+		})
+
+		It("leaves an outcome the ledger already holds as it is", func() {
+			hold()
+			changePodSoon(nodeShutdownInFlight)
+			lost := executor.run
+			executor.run = func(attempt int) error {
+				// Recorded by another reader of the command's journal while
+				// this web's transport was still open.
+				_, err := harness.Client.RecordOutcome(ctx, identity,
+					executioncontrol.AcknowledgementFinish, executioncontrol.ExitOutcome{ExitCode: 0})
+				Expect(err).ToNot(HaveOccurred())
+				return lost(attempt)
+			}
+
+			result, err := startedProcess().Wait(ctx)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(result.ExitStatus).To(Equal(0), "the transport's exit replaced the recorded outcome")
+			Expect(executor.count()).To(Equal(1))
+
+			recorded, ok := recordedExit()
+			Expect(ok).To(BeTrue())
+			Expect(recorded).To(Equal(0))
+		})
 	})
 
 	It("runs the exact supervisor script for a controlled task and the ordinary one otherwise", func() {
