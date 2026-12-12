@@ -305,8 +305,11 @@ whoever admitted it and waits on it admits another Run in its place: a
   iteration in turn; the count is the iteration's ordinal, not memory. The
   last Run's id is the step's result, which later `inputs:` bind. With the
   budget spent the step fails, as it does for any child that did not
-  succeed. A step that does not wait observes nothing and re-admits
-  nothing. Under `attempts:` each attempt is a call of its own, counted
+  succeed. A child that succeeded and says a lost run of it may be alive
+  is the step's success, and the build is told that word all the same. A
+  step that does not wait observes nothing, re-admits nothing, and is not
+  ordered among the attempts of its step: it is held for no earlier
+  attempt's child. Under `attempts:` each attempt is a call of its own, counted
   from zero at the port, but the budget is the step's: the Runs admitted in
   place of interrupted ones are counted across the attempts, in the build's
   memory, and rebuilt by a web that restarts as it runs the attempts again
