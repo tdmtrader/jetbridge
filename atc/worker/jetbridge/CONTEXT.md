@@ -237,7 +237,9 @@ node shut down or went, taking the pod). The runtime reports it as the step's ty
 error, with the reason, the pod, the node and whether the command had
 started. It is never the command's own exit: a 143 or 137 left by the signal
 that killed the command, beside a sign the pod was being taken, is the
-interruption's. An interrupted step is given a **Repeat**; one that is not, or
+interruption's. A pod marked for deletion with no exit recorded for its
+command is lost on both step runtimes, whatever phase it reports; that says
+the pod is being taken, never that the command ended. An interrupted step is given a **Repeat**; one that is not, or
 whose repeats are spent, ends its build errored, and the build's error event
 and the build itself record the interruption. A job's build ended by nothing
 else is then given an automatic rerun (ADR-0016; **Automatic rerun** in the
