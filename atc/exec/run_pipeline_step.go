@@ -162,6 +162,14 @@ func (step *RunPipelineStep) run(ctx context.Context, state RunState, delegate R
 		// that it is one admitted in place of an interrupted one.
 		inPlace func()
 	)
+	// Only a call that waits is ordered among the attempts of its step: it
+	// is held for an earlier attempt's child and gives way to a later one's.
+	// A call that does not wait admits its child and returns, as it always
+	// did, and names no other attempt's call.
+	var after, before []atc.PlanID
+	if step.plan.Wait {
+		after, before = shared.earlier(step.planID), shared.later(step.planID)
+	}
 	for readmission := 0; ; readmission++ {
 		admitted, err := step.admitter.AdmitChildRun(ctx, ChildRunRequest{
 			BuildID: step.metadata.BuildID,
@@ -179,8 +187,8 @@ func (step *RunPipelineStep) run(ctx context.Context, state RunState, delegate R
 
 			Readmission:  readmission,
 			ReattachOnly: spentAll != nil,
-			After:        shared.earlier(step.planID),
-			Before:       shared.later(step.planID),
+			After:        after,
+			Before:       before,
 		})
 		if err == nil && admitted.Superseded {
 			// A later attempt of the step already has its run: this attempt
@@ -312,6 +320,14 @@ func (step *RunPipelineStep) run(ctx context.Context, state RunState, delegate R
 		}
 
 		if child.Status == atc.RunStatusSucceeded {
+			// A child can succeed past a step that left a lost run that may
+			// be alive (a `try`, an attempt gone past, a hook). The step
+			// succeeds and the build is told all the same: it is what keeps
+			// the build's own Run from being admitted again beside that
+			// command when another of its jobs is interrupted.
+			if child.Interruption.MayBeAlive() {
+				NoteLostRunMayBeAlive(ctx)
+			}
 			fmt.Fprintf(stdout, "run #%d succeeded\n", admitted.Number)
 			delegate.Finished(logger, true)
 

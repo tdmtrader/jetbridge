@@ -32,6 +32,8 @@ type attemptsPort struct {
 
 	admitted []string
 	runs     []exec.ChildRunStatus
+	// requests is every call that was given a run.
+	requests []exec.ChildRunRequest
 }
 
 func (p *attemptsPort) AdmitChildRun(_ context.Context, request exec.ChildRunRequest) (exec.ChildRun, error) {
@@ -46,6 +48,7 @@ func (p *attemptsPort) AdmitChildRun(_ context.Context, request exec.ChildRunReq
 		return exec.ChildRun{}, errors.New("no run scripted for this readmission")
 	}
 	p.admitted = append(p.admitted, string(request.PlanID))
+	p.requests = append(p.requests, request)
 	p.runs = append(p.runs, ends[request.Readmission])
 	return exec.ChildRun{RunID: len(p.runs), Number: len(p.runs)}, nil
 }
@@ -67,6 +70,7 @@ var _ = Describe("attempts over a waited run_pipeline step", func() {
 		ctx      context.Context
 		port     *attemptsPort
 		lostRuns *exec.LostRuns
+		wait     bool
 
 		stepOk  bool
 		stepErr error
@@ -94,6 +98,7 @@ var _ = Describe("attempts over a waited run_pipeline step", func() {
 		ctx = lagerctx.NewContext(context.Background(), lagertest.NewTestLogger("run-pipeline-attempts"))
 		ctx, lostRuns = exec.WithLostRuns(ctx)
 		port = &attemptsPort{ends: map[atc.PlanID][]exec.ChildRunStatus{}}
+		wait = true
 	})
 
 	JustBeforeEach(func() {
@@ -101,7 +106,7 @@ var _ = Describe("attempts over a waited run_pipeline step", func() {
 		team, pipeline, job, build := createExecJobBuild(fixture, "some-team", atc.PipelineRef{Name: "parent-pipeline"},
 			atc.Config{Jobs: atc.JobConfigs{{Name: "some-job"}}}, "some-user")
 		attempt := func(planID atc.PlanID) exec.Step {
-			return exec.NewRunPipelineStep(planID, atc.RunPipelinePlan{Name: "unit-tests", Wait: true},
+			return exec.NewRunPipelineStep(planID, atc.RunPipelinePlan{Name: "unit-tests", Wait: wait},
 				exec.StepMetadata{
 					TeamID: team.ID(), TeamName: team.Name(), JobID: job.ID(), JobName: job.Name(),
 					BuildID: build.ID(), BuildName: build.Name(), PipelineID: pipeline.ID(), PipelineName: pipeline.Name(),
@@ -168,6 +173,44 @@ var _ = Describe("attempts over a waited run_pipeline step", func() {
 
 		It("tells the build that a lost run may be alive", func() {
 			Expect(lostRuns.MayBeAlive()).To(BeTrue())
+		})
+	})
+
+	// A child Run can succeed past a step that left a lost run that may be
+	// alive: under a `try`, an attempt gone past, a hook. The step succeeds,
+	// and the build is told all the same: another job of the build's own Run
+	// may end interrupted, and that Run is not admitted again beside the
+	// command.
+	Context("when the first attempt's child Run succeeded, and says a lost run of it may be alive", func() {
+		BeforeEach(func() {
+			port.ends["first"] = []exec.ChildRunStatus{mayBeAlive(atc.RunStatusSucceeded, true)}
+		})
+
+		It("succeeds", func() {
+			Expect(stepErr).NotTo(HaveOccurred())
+			Expect(stepOk).To(BeTrue())
+			Expect(port.admitted).To(Equal([]string{"first"}))
+		})
+
+		It("tells the build that a lost run may be alive", func() {
+			Expect(lostRuns.MayBeAlive()).To(BeTrue())
+		})
+	})
+
+	// A call that does not wait admits its child and returns. It is held for
+	// no earlier attempt's child and gives way to no later attempt's: it
+	// names neither to the port.
+	Context("when the step does not wait, and its first attempt admitted nothing", func() {
+		BeforeEach(func() {
+			wait = false
+			port.ends["second"] = []exec.ChildRunStatus{succeeded}
+		})
+
+		It("names no other attempt's call with the one it makes next", func() {
+			Expect(port.admitted).To(Equal([]string{"second"}))
+			Expect(port.requests).To(HaveLen(1))
+			Expect(port.requests[0].After).To(BeEmpty())
+			Expect(port.requests[0].Before).To(BeEmpty())
 		})
 	})
 
