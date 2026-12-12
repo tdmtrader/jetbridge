@@ -596,16 +596,18 @@ capture deadline passes, not two minutes after the loss.
   before.
 - **A stopped child that has not ended after two minutes.** The build
   writes no word for it. A job's build ended by an interruption is not
-  rerun (above). A Run's build is finished all the same, and if it ended by
-  an interruption its Run is an interrupted Run that a gate admits again:
-  the new Run's build makes a new call, which admits a child beside the one
-  the old build left. The build's record says
-  `stopped_child_run_not_seen_to_end`, and the Run does not read it: the
-  only thing a Run can say short of the word is `not_repeated`, and a gate
-  answers that with its no-verdict retry, which admits another Run just the
-  same. If that child later ends saying a lost run of it may
-  be alive, nobody hears. The same holds when the replayed plan does not
-  reach the step again after a web restart.
+  rerun (above). A Run's build is finished all the same, and its record
+  says `stopped_child_run_not_seen_to_end`. The Run reads that as it reads
+  a lost run that may be alive: it says `lost_run_may_be_alive`, with
+  `not_repeated` naming the stopped child, so a waited `run_pipeline` step
+  admits nothing in its place and a gate pauses its queue at once, without
+  its no-verdict retry. Nothing is admitted until a person has seen the
+  child end and resumed the queue. Not closed: a build that ended for a
+  reason of its own beside such a child has no record to say so, and its
+  Run is retried as any errored Run is, as it was before; and if that child
+  later ends saying a lost run of it may be alive, nobody hears. The same
+  holds when the replayed plan does not reach the step again after a web
+  restart.
 - **Calls inside calls hold for the same two minutes at every level.** A
   child Run whose own build is holding its finish for a grandchild does not
   end inside its parent's two minutes, which started at about the same

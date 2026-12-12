@@ -346,6 +346,27 @@ var _ = Describe("a Run ended by an interruption", func() {
 		})
 	})
 
+	// A waited run_pipeline step of the build asked its child run to stop,
+	// and the build ended by an interruption without seeing that run end. A
+	// Run admitted in this one's place would make the call again and admit a
+	// child beside that one.
+	Describe("a build that did not see a child run it asked to stop end", func() {
+		It("makes its Run one that nothing is admitted in the place of", func() {
+			run, builds := runOf(atc.JobConfig{Name: "entry"})
+			lose(builds["entry"], db.InterruptedBuild{
+				Interruption:    spot1,
+				StoppedChildRun: "run #9 of unit-tests, which a step of the build asked to stop, was not seen to end",
+			})
+
+			run = published(run)
+			Expect(run.Interruption()).NotTo(BeNil())
+			Expect(run.Interruption().Interrupted()).To(BeTrue())
+			Expect(run.Interruption().LostRunMayBeAlive).To(BeTrue())
+			Expect(run.Interruption().NotRepeated).To(ContainSubstring("asked to stop was not seen to end"))
+			Expect(run.Interruption().Job).To(Equal("entry"))
+		})
+	})
+
 	It("counts a lost build whose job is no longer in its pipeline as one whose job turned repeats off", func() {
 		_, builds := runOf(atc.JobConfig{Name: "entry"})
 		build := builds["entry"]
