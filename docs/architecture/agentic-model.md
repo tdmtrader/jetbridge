@@ -43,7 +43,8 @@ Build ─ step ──▶ Composition call ──1:n──▶ Composition iterati
                  (build id, plan id)        (ordinal)                (pipeline run)
 ```
 
-- A **composition call** is identified by build id and plan id alone. The
+- A **composition call** is identified by build id and plan id alone; an
+  iteration of it by those and its ordinal. The
   identity is derived, never minted, and is deliberately not a digest of
   the inputs: keying on inputs would move the key on pod eviction and admit
   one invocation twice.
@@ -55,7 +56,38 @@ Build ─ step ──▶ Composition call ──1:n──▶ Composition iterati
 - The **input digest** is recorded on first admission and verified on every
   replay. A mismatch is refused; it is never part of the key.
 - A **composition iteration** records which child run an admission
-  produced. Today every call has exactly one, ordinal 1.
+  produced. A call's first is ordinal 1. A waited step whose child run was
+  interrupted asks for the call again as its next readmission (ADR-0017):
+  that is ordinal n+1, under the contract key of the call with `.again.<n>`
+  appended, admitted only when ordinal n is recorded and the digest
+  presented is the call's. The step asks only after it has observed the run
+  before it terminal, so one child of a call runs at a time, and at most
+  three iterations exist.
+  Under `attempts:` each attempt is a call of its own, but the two
+  readmissions are the step's, counted across its attempts and for that
+  step alone, whatever template its siblings run; and a child run
+  that says a lost run of it may be alive ends the attempts, whatever its
+  status.
+  A step that would admit no further run asks for the existing run only
+  (`Request.ExistingOnly`): the next iteration if it is recorded, `Absent`
+  if not, and nothing is admitted. The budget limits admission, never
+  re-attachment.
+  One child of a step runs at a time across its attempts too: a call names
+  the calls of the earlier attempts (`Request.After`), and no run is
+  admitted for it while the last run of one of them has not ended, or
+  beside one that ended saying a lost run of it may be alive. The service
+  answers with that run (`Result.Earlier`) and admits nothing; a call that
+  already has its run re-attaches regardless.
+  An attempt that a later one has followed is over: a call also names the
+  calls of the later attempts (`Request.Before`), and once one of them has a
+  run the service admits nothing for the earlier call that it does not
+  already have (`Result.Superseded`). A plan run again from the top by a web
+  that restarted re-attaches the earlier attempt and starts nothing beside
+  the later attempt's run.
+  The service also answers, for a build, the last run of each call it made
+  (`Service.RunsOfBuild`). The engine asks it as a build finishes, to wait
+  for the child runs that were asked to stop whatever the plan reached this
+  time.
 
 ## Invariants the store enforces
 

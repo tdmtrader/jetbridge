@@ -67,8 +67,10 @@ _Avoid_: node
 
 **Composition iteration**:
 One admission of a child run under a composition call, numbered from the
-first. Today every call has exactly one iteration, ordinal 1, and a replay
-re-attaches to it rather than adding one.
+first. A call has one iteration, ordinal 1, and one more for each
+re-admission of an interrupted child run (core's glossary; ADR-0017), at
+most three. A replay re-attaches to the iteration it names rather than
+adding one.
 _Avoid_: ordinal (the number, not the thing)
 
 **Child run**:

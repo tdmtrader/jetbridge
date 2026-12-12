@@ -43,10 +43,19 @@ step's full `timeout:`.
 ## What does not
 
 - **A Run's build.** No step of a Run's build is repeated, and a Run's build
-  is not rerun: an exact execution lost with its node keeps an unresolved
-  outcome. On this release nothing re-admits the Run either; that includes
-  the landing queue's gates and `run_pipeline`. The build still records the
-  interruption.
+  is not rerun: an exact execution lost with its node is recorded lost and is
+  never run again. The Run ends `errored` as an **interrupted Run**, and
+  whoever waits on it admits another Run in its place, at most twice: a
+  landing queue's gate, without spending its no-verdict retry or pausing the
+  queue, and a `run_pipeline` step with `wait: true`. Nothing re-admits a
+  Run started by hand or by a step that does not wait. A Run whose lost pod
+  could not be shown dead says `lost_run_may_be_alive`: nothing is admitted
+  in its place, the step fails and a gate pauses its queue until
+  `fly resume-landing-queue`. `repeat_on_node_loss: false` on the template's
+  job turns the re-admission off (ADR-0017). A Run's command killed with its
+  pod is told from one that failed by what the pod says within three seconds
+  of the exit; if the pod says nothing by then and the node still answers,
+  the Run ends `failed` and is not re-admitted.
 - **A one-off build and a resource check are not rerun.** Their steps are
   still repeated in place. A check runs again on its interval.
 - **A node that stops answering while its pod still reads Running.** Nothing
@@ -167,8 +176,8 @@ pod, a node, a build or a job. The web's counters are also OTel instruments
 | `concourse_steps_interruption_repeats_total` | `reason`, `type` (`task`, `get`, `put`, `check`) | Repeats the runtime set up: the earlier run known dead and a node found. A repeat that was asked for and refused is not one; it shows among the outcomes. |
 | `concourse_steps_interruption_outcomes_total` | `outcome` | How a step that lost a run ended, once per step: `recovered` (a repeat ran to its end, whatever the command's result), `budget_spent`, `earlier_run_may_be_alive`, `no_node`, `not_started` (the repeat could not be set up for another reason), `input_lost`, `never_repeated`, `repeats_off`, `cancelled`, `timed_out`, `errored` (a repeat ended on an error of its own). |
 | `concourse_builds_interruption_reruns_total` | `reason` | Automatic reruns created. |
-| `concourse_builds_interruption_reruns_refused_total` | `why` | Builds ended by an interruption and not rerun: `opted_out`, `budget_spent`, `lost_run_may_be_alive`, `earlier_pods`, `config_unreadable`, `job_removed`, `job_paused`, `pipeline_paused`, `pipeline_archived`, `no_job` (a one-off build or a check), `run_build`, `aborted`. |
-| `concourse_builds_earlier_pods_questions_total` | `before` (`rerun`, `attempt`), `answer` (`known_dead`, `not_known_dead`, `could_not_ask`) | Times a build picked up after a web restart was asked about its pods before its rerun or before the next attempt of `attempts:`. |
+| `concourse_builds_interruption_reruns_refused_total` | `why` | Builds ended by an interruption and not rerun: `opted_out`, `budget_spent`, `lost_run_may_be_alive`, `earlier_pods`, `stopped_child_run` (a child run the build was asked to stop was not seen to end), `config_unreadable`, `job_removed`, `job_paused`, `pipeline_paused`, `pipeline_archived`, `no_job` (a one-off build or a check), `run_build`, `aborted`. |
+| `concourse_builds_earlier_pods_questions_total` | `before` (`rerun`, `attempt`), `answer` (`known_dead`, `not_known_dead`, `could_not_ask`) | Times a build whose plan was run before was asked about its pods: a build picked up after a web restart, before its rerun or before the next attempt of `attempts:`, and a Run's build whose plan the tracker ran again, as it ends. A Run's build counts under `rerun` though it is never rerun, and needs no web restart to count. |
 
 Every series of these six is there from the web's start, at zero: 10, 20, 11,
 5, 12 and 6 of them. A `rate()` over a reason or an outcome that has not

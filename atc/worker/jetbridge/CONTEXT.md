@@ -244,7 +244,7 @@ whose repeats are spent, ends its build errored, and the build's error event
 and the build itself record the interruption. A job's build ended by nothing
 else is then given an automatic rerun (ADR-0016; **Automatic rerun** in the
 ATC glossary). An exact execution lost this way has an unresolved
-outcome instead. Not an abort, whose log line reads "interrupted", and not a
+outcome instead, and the signal's exit is not recorded as its outcome. Not an abort, whose log line reads "interrupted", and not a
 Run interrupting an exact execution's command.
 _Avoid_: retryable error (an interruption says what happened; whether the step
 is run again is the job's `repeat_on_node_loss`, not a property of the error)
@@ -334,7 +334,10 @@ Deliberately not a failure and not terminal.
 
 **Lost outcome**:
 An exact execution whose fate can no longer be proven. Terminal, and a
-failure.
+failure. The runtime never decides it. The Run closes an execution as lost
+when its pod is known dead and its node holds no outcome or is gone, or
+when its pod was being taken and was not shown dead in time; the execution
+is never run again and an outcome delivered later is refused (ADR-0017).
 
 **Control init**:
 The first init container of a capture-selected step pod. It takes the source
