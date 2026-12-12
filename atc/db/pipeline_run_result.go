@@ -221,6 +221,8 @@ func (f *pipelineRunFactory) finalizeOutputRun(ctx context.Context, tx Tx, runID
 // succeeded or an aborted one included), when the record of a build ended by
 // an interruption was written by a web that did not say either way, or when
 // an exact execution of it was closed as lost with its pod not shown dead.
+// A build that did not see a child run it asked to stop end is held the
+// same way: the Run says lost_run_may_be_alive, and why.
 // That is read from every build and every closure of the Run, not from the
 // builds that decided its status, and it is said whatever ended the Run: a
 // Run that is not an interrupted Run keeps a record that says so
@@ -328,6 +330,20 @@ func runInterruption(ctx context.Context, tx Tx, runID int, completion runComple
 		for _, build := range all {
 			if build.record != nil && build.record.Said == nil {
 				mayBeAlive = "the web that recorded the loss of job " + jobOf[build.id] + "'s build did not say whether its lost run had ended, and nothing is run beside a command that may still be running"
+				alive = named(build)
+				break
+			}
+		}
+	}
+
+	// A child run a build's step asked to stop, which the build did not see
+	// end: a Run admitted in this one's place makes the call again, and
+	// would admit a child beside that one. It is held like a lost run that
+	// may be alive, and says what it is.
+	if alive == nil {
+		for _, build := range all {
+			if build.record != nil && build.record.StoppedChildRunNotSeenToEnd {
+				mayBeAlive = "a child run that a step of job " + jobOf[build.id] + " asked to stop was not seen to end, and nothing is admitted beside a run that may still be running"
 				alive = named(build)
 				break
 			}

@@ -69,7 +69,9 @@ type BuildInterruption struct {
 	// of the build asked its child run to stop and the build did not see
 	// that run end before it finished. A job's build is not rerun
 	// automatically on it: the rerun's step would admit another run beside
-	// that one. It is not LostRunMayBeAlive either.
+	// that one. It is not the build's LostRunMayBeAlive, and its Run reads
+	// it as one: nothing is admitted in the place of a Run with such a
+	// build.
 	StoppedChildRunNotSeenToEnd bool `json:"stopped_child_run_not_seen_to_end,omitempty"`
 	// RepeatOff is true when the build's job says `repeat_on_node_loss:
 	// false`, or its config could not be read to tell: the job is gone, or
