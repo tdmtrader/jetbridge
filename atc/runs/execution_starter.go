@@ -101,6 +101,19 @@ func (s *ExecutionStarter) PrepareContainer(ctx context.Context, owner db.Contai
 				Reason: runtime.InterruptionNodeLost, Node: req.NodeName, CommandStarted: true,
 			}, fmt.Errorf("the node its exact execution was admitted on is gone: %w", err))
 		}
+		if found && ctx.Err() == nil && nodeNotAsked(err) {
+			// A step run again whose execution was admitted on a node that is
+			// still there and cannot be asked: one under notice of its
+			// preemption, whose daemon has stopped while its Node object
+			// remains. Whatever the execution did there, this step cannot
+			// learn it, and that is all it knows: the outcome is unresolved.
+			// Whether the execution is lost is the build's finish to ask
+			// (LostExecutions), by its pod and its ledger, and a build that
+			// nothing else ended is then finished by that loss. The cause is
+			// kept as text: its deadline is not the step's timeout.
+			return spec, fmt.Errorf("%w: node %s, which its exact execution was admitted on, could not be asked: %v",
+				runtime.ErrExactOutcomeUnresolved, req.NodeName, err)
+		}
 		return spec, err
 	}
 	if control == nil {

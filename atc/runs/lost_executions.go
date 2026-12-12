@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"time"
 
 	"github.com/concourse/concourse/atc"
@@ -271,4 +272,12 @@ func (s *LostExecutions) retain(ctx context.Context, e db.OpenRunExecution, outc
 // (LostExecutions).
 func nodeIsGone(err error) bool {
 	return errors.Is(err, output.ErrNotFound) || errors.Is(err, output.ErrInvalidIdentity)
+}
+
+// nodeNotAsked is a request that reached no answer: the connection was
+// refused, there was no route, or nothing came back in time. A refusal is an
+// answer and is not one of these, whatever it refuses.
+func nodeNotAsked(err error) bool {
+	var transport *url.Error
+	return errors.As(err, &transport)
 }

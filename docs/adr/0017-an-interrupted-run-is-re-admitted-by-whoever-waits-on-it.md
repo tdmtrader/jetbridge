@@ -450,6 +450,32 @@ interruption the closure records, before any node is asked or any pod made
 execution's node is gone ends by the loss of that node. The two-minute grace
 starts again with each ask.
 
+**The plan run again while the node is still there and cannot be asked.** A
+node under notice of its preemption stops answering before its Node object
+goes: the kubelet ends the pod and the daemon exits, and the cloud removes
+the Node tens of seconds to minutes later. A finish that asks in that window
+can find the pod not yet terminal, leaves the execution open, and the
+tracker runs the plan again without any web restart. The step then asks the
+node about the execution it admitted there and gets no answer. That is an
+unresolved outcome of the same execution, and the step ends on it
+(`runtime.ErrExactOutcomeUnresolved`), so the build is still one that
+nothing but lost executions ended and its finish asks again. It used to end
+on the transport error, which read as a reason of the build's own: the
+execution was closed as lost two minutes later, the build was errored like
+any other, and its Run was not interrupted. The rule is narrow on purpose:
+
+- only a step run again, over an execution the Run had already admitted. A
+  step run for the first time whose node cannot be asked errors as before;
+- only a request that got no answer. A node that answers and refuses has
+  answered, and that error is the build's own;
+- not a step whose own context has ended: an abort is an abort and a
+  `timeout:` a timeout;
+- it closes nothing and decides nothing. Whether the execution is lost, and
+  whether its pod is known dead, is still decided only by the finish
+  (`runs.LostExecutions`), from the pod and the ledger. A pod that simply
+  runs under a daemon that is restarting leaves the execution open, as
+  before, and one whose outcome the node yields later is retained.
+
 **A capture.** A capturing execution that is lost leaves its capture row
 pending. Nothing here fails it: the capture deadline does, as for any
 capture whose step never sealed, and the build's finish waits for that as it

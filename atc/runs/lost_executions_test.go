@@ -3,10 +3,13 @@ package runs_test
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net/url"
 	"time"
 
 	"github.com/concourse/concourse/atc"
 	"github.com/concourse/concourse/atc/db"
+	"github.com/concourse/concourse/atc/exec"
 	"github.com/concourse/concourse/atc/runs"
 	"github.com/concourse/concourse/atc/runtime"
 	"github.com/concourse/concourse/hangar/executioncontrol"
@@ -382,12 +385,18 @@ var _ = Describe("Closing a lost exact execution", func() {
 type replayPlane struct {
 	relocationPlane
 	gone bool
+	// fails is what the node plane answers instead of a control.
+	fails error
 }
 
 func (p *replayPlane) BaseRuntimeControl(ctx context.Context, name, uid string, id executioncontrol.Identity) (*runtime.ExecutionControl, error) {
 	if p.gone {
 		p.admitted = append(p.admitted, name)
 		return nil, output.ErrNotFound
+	}
+	if p.fails != nil {
+		p.admitted = append(p.admitted, name)
+		return nil, p.fails
 	}
 	return p.relocationPlane.BaseRuntimeControl(ctx, name, uid, id)
 }
@@ -488,6 +497,89 @@ var _ = Describe("Running again a step whose exact execution is lost", func() {
 		Expect(lost).To(BeTrue(), "got %v", err)
 		Expect(interruption.Reason).To(Equal(runtime.InterruptionNodeLost))
 		Expect(interruption.Node).To(Equal("spot-1"))
+	})
+
+	// A node under a preemption notice stops answering while its Node object
+	// is still there. The step run again cannot ask it about the execution
+	// it admitted there, and that is all it knows: the outcome is unresolved,
+	// and whether the execution is lost is the build's finish to ask.
+	Context("when the node it was admitted on is still there and cannot be asked", func() {
+		silent := fmt.Errorf("admit: %w", &url.Error{
+			Op: "Post", URL: "https://192.168.104.3:7780/execution/v1/admit", Err: context.DeadlineExceeded,
+		})
+
+		BeforeEach(func() {
+			plane.fails = silent
+		})
+
+		It("ends on the unresolved outcome of its execution, as a build that nothing but lost executions ended", func() {
+			err := prepare()
+			Expect(errors.Is(err, runtime.ErrExactOutcomeUnresolved)).To(BeTrue(), "got %v", err)
+			Expect(exec.EndedOnLostExecutions(err)).To(BeTrue(), "got %v", err)
+			Expect(err).To(MatchError(ContainSubstring("node spot-1")))
+			Expect(err).To(MatchError(ContainSubstring("admit: Post")))
+		})
+
+		It("is no interruption by itself, and says nothing of a lost run that may be alive", func() {
+			err := prepare()
+			_, lost := runtime.InterruptionOf(err)
+			Expect(lost).To(BeFalse(), "an unanswered node was taken for a lost one")
+			Expect(errors.Is(err, runtime.ErrEarlierRunMayBeAlive)).To(BeFalse())
+		})
+
+		It("does not read as the step's timeout", func() {
+			Expect(errors.Is(prepare(), context.DeadlineExceeded)).To(BeFalse())
+		})
+
+		It("closes nothing: the execution stays open for the build's finish to ask about", func() {
+			Expect(prepare()).NotTo(Succeed())
+			var open []db.OpenRunExecution
+			Expect(inTx(func(tx db.Tx) error {
+				var err error
+				open, err = runFactory.OpenRunExecutions(ctx, tx, build.ID())
+				return err
+			})).To(Succeed())
+			Expect(open).To(HaveLen(1))
+		})
+
+		It("ends aborted, not unresolved, when the step was cancelled as it asked", func() {
+			cancelled, cancel := context.WithCancel(ctx)
+			cancel()
+			ctx = cancelled
+			plane.fails = fmt.Errorf("admit: %w", &url.Error{Op: "Post", URL: "https://192.168.104.3:7780", Err: context.Canceled})
+
+			err := prepare()
+			Expect(errors.Is(err, context.Canceled)).To(BeTrue(), "got %v", err)
+			Expect(errors.Is(err, runtime.ErrExactOutcomeUnresolved)).To(BeFalse())
+		})
+	})
+
+	It("errors for a reason of its own when the node answers and refuses", func() {
+		plane.fails = fmt.Errorf("the output plane refused admit with 409: %w", output.ErrConflict)
+
+		err := prepare()
+		Expect(err).To(MatchError(plane.fails))
+		Expect(exec.EndedOnLostExecutions(err)).To(BeFalse(), "a refusal was taken for a lost execution")
+	})
+
+	It("errors for a reason of its own when the node of a step that is run for the first time cannot be asked", func() {
+		template := savePipeline(defaultTeam, "first-runs", atc.Config{Template: true, Jobs: atc.JobConfigs{
+			{Name: "gate", PlanSequence: []atc.Step{{Config: &atc.TaskStep{
+				Name: "task", Config: &atc.TaskConfig{Platform: "linux", Run: atc.TaskRunConfig{Path: "true"}},
+			}}}},
+		}})
+		var creation db.RunCreation
+		Expect(inTx(func(tx db.Tx) error {
+			var err error
+			creation, err = runFactory.CreateRunInTx(ctx, tx, template, db.RunParams{}, "creator", db.RunCreationOpts{HangarOutput: true})
+			return err
+		})).To(Succeed())
+		build = creation.EntryBuilds[0]
+		plane.fails = fmt.Errorf("admit: %w", &url.Error{Op: "Post", URL: "https://node", Err: context.DeadlineExceeded})
+
+		err := prepare()
+		Expect(err).To(MatchError(plane.fails))
+		Expect(exec.EndedOnLostExecutions(err)).To(BeFalse(), "got %v", err)
 	})
 
 	It("runs a step whose execution is open on a node that answers as it always did", func() {
