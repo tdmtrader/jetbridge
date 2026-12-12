@@ -137,7 +137,9 @@ func (c *Container) runExactAsJob(ctx context.Context, processID string, spec ru
 					return nil, wrapIfTransient(err)
 				}
 			}
-			patch := []byte(`{"spec":{"suspend":false}}`)
+			// The Job that is started is the one judged above: the patch
+			// names its UID, as a new Job's does (launchCreatedStepJob).
+			patch := []byte(fmt.Sprintf(`{"metadata":{"uid":%q},"spec":{"suspend":false}}`, string(existing.UID)))
 			if _, err := c.clientset.BatchV1().Jobs(c.config.Namespace).Patch(ctx, c.podName, types.MergePatchType, patch, metav1.PatchOptions{}); err != nil {
 				return nil, wrapIfTransient(fmt.Errorf("unsuspending the resumed step job: %w", err))
 			}
