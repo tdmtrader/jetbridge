@@ -123,8 +123,8 @@ stands.
   unresolved; nothing runs the command again. An exec that ended on an exit
   of 143 or 137 gives the pod the same three seconds before the exit is
   recorded at the ledger, and the exit of a pod that was being taken is not
-  recorded; a pod that only shows its container killed for memory leaves
-  the 137 the command's own. When the build then cannot
+  recorded; a pod that only ended, with no sign that it was taken, leaves
+  the exit the command's own. When the build then cannot
   finish, the web asks what Kubernetes shows of the execution's pods
   (`OutputSource.ExecutionPods`, which only reads) and closes the execution
   as lost when its pod is known dead and its node holds no outcome

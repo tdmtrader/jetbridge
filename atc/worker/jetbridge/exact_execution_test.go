@@ -791,7 +791,7 @@ var _ = Describe("An execProcess under exact control", func() {
 	Describe("an exit on a termination signal", func() {
 		// changePodSoon changes the pause pod a moment after the command's
 		// exit has left the transport.
-		changePodSoon := func(change func(*corev1.Pod)) {
+		changePodSoonAfter := func(exit int, change func(*corev1.Pod)) {
 			var late sync.WaitGroup
 			DeferCleanup(late.Wait)
 			executor.run = func(int) error {
@@ -810,9 +810,10 @@ var _ = Describe("An execProcess under exact control", func() {
 					_, err = clientset.CoreV1().Pods("test-ns").Update(ctx, pod, metav1.UpdateOptions{})
 					Expect(err).ToNot(HaveOccurred())
 				}()
-				return &ExecExitError{ExitCode: 137}
+				return &ExecExitError{ExitCode: exit}
 			}
 		}
+		changePodSoon := func(change func(*corev1.Pod)) { changePodSoonAfter(137, change) }
 
 		// The kubelet accepted the exec: an exit came back on its stream.
 		startedProcess := func() *execProcess {
@@ -857,7 +858,42 @@ var _ = Describe("An execProcess under exact control", func() {
 				pod.Status.Phase = corev1.PodFailed
 				pod.Status.Reason = "Evicted"
 			}),
+			// What a preempted node's pause pod showed on 2026-12-12: the pause
+			// shell exits 0 on the kubelet's SIGTERM.
+			Entry("the kubelet's termination, the pod Succeeded", func(pod *corev1.Pod) {
+				pod.Status.Phase = corev1.PodSucceeded
+				pod.Status.Conditions = []corev1.PodCondition{{
+					Type: corev1.DisruptionTarget, Status: corev1.ConditionTrue, Reason: "TerminationByKubelet",
+				}}
+			}),
+			Entry("a node shutdown that failed the pod, by its reason alone", func(pod *corev1.Pod) {
+				pod.Status.Phase = corev1.PodFailed
+				pod.Status.Reason = "NodeShutdown"
+				pod.Status.Message = "Pod was terminated in response to imminent node shutdown."
+			}),
 		)
+
+		It("is not recorded as the outcome when the pod has left the API", func() {
+			hold()
+			var late sync.WaitGroup
+			DeferCleanup(late.Wait)
+			executor.run = func(int) error {
+				late.Add(1)
+				go func() {
+					defer GinkgoRecover()
+					defer late.Done()
+					time.Sleep(50 * time.Millisecond)
+					Expect(clientset.CoreV1().Pods("test-ns").Delete(ctx, "capture-pod", metav1.DeleteOptions{})).To(Succeed())
+				}()
+				return &ExecExitError{ExitCode: 137}
+			}
+
+			_, err := startedProcess().Wait(ctx)
+			Expect(err).To(MatchError(ErrExactOutcomeUnresolved))
+			Expect(executor.count()).To(Equal(1), "the command was run again")
+			_, recorded := recordedExit()
+			Expect(recorded).To(BeFalse())
+		})
 
 		DescribeTable("is the command's own failure when nothing took the pod",
 			func(exit int) {
@@ -877,27 +913,36 @@ var _ = Describe("An execProcess under exact control", func() {
 			Entry("143", 143),
 		)
 
-		It("is the command's own failure when its container was killed for memory", func() {
-			hold()
-			changePodSoon(func(pod *corev1.Pod) {
-				pod.Status.Phase = corev1.PodFailed
-				pod.Status.ContainerStatuses = []corev1.ContainerStatus{{
-					Name: mainContainerName,
-					State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
-						ExitCode: 137, Reason: "OOMKilled",
-					}},
-				}}
-			})
+		// A pod that only ended says nothing took it. A container killed for
+		// memory ends its pod Failed, and the runtime does not always say why:
+		// on 2026-12-12 one such kill of seven read Error, not OOMKilled.
+		DescribeTable("is the command's own failure when its pod ended and nothing says it was taken",
+			func(exit int, phase corev1.PodPhase, reason string) {
+				hold()
+				changePodSoonAfter(exit, func(pod *corev1.Pod) {
+					pod.Status.Phase = phase
+					pod.Status.ContainerStatuses = []corev1.ContainerStatus{{
+						Name: mainContainerName,
+						State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+							ExitCode: int32(exit), Reason: reason,
+						}},
+					}}
+				})
 
-			result, err := startedProcess().Wait(ctx)
-			Expect(err).ToNot(HaveOccurred())
-			Expect(result.ExitStatus).To(Equal(137))
-			Expect(executor.count()).To(Equal(1))
+				result, err := startedProcess().Wait(ctx)
+				Expect(err).ToNot(HaveOccurred())
+				Expect(result.ExitStatus).To(Equal(exit))
+				Expect(executor.count()).To(Equal(1))
 
-			recorded, ok := recordedExit()
-			Expect(ok).To(BeTrue(), "a command killed for memory was left with no outcome")
-			Expect(recorded).To(Equal(137))
-		})
+				recorded, ok := recordedExit()
+				Expect(ok).To(BeTrue(), "a command that failed with its container was left with no outcome")
+				Expect(recorded).To(Equal(exit))
+			},
+			Entry("137, Failed, the container's reason Error", 137, corev1.PodFailed, "Error"),
+			Entry("137, Failed, the container's reason OOMKilled", 137, corev1.PodFailed, "OOMKilled"),
+			Entry("143, Failed, the container's reason Error", 143, corev1.PodFailed, "Error"),
+			Entry("137, Failed, no reason at all", 137, corev1.PodFailed, ""),
+		)
 
 		It("is not taken for a kill for memory when the pod was also being taken", func() {
 			hold()

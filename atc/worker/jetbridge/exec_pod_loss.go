@@ -66,6 +66,10 @@ type podLoss struct {
 	evidence string
 	// pod is the pod as last seen, nil when it was already gone.
 	pod *corev1.Pod
+	// taken is whether something says the pod was taken: it left the API,
+	// it is being deleted, or it shows one of the signs an interruption is
+	// read from. A pod that only reached a terminal phase shows none.
+	taken bool
 }
 
 // watchPodLoss starts the watch for one exec of the step's command.
@@ -136,10 +140,10 @@ func (p *execProcess) awaitPodLoss(ctx context.Context) *podLoss {
 		switch {
 		case errors.Is(err, ErrPodDeleted) && pod != nil:
 			reason, _ := interruptionReasonForPod(pod, true)
-			return &podLoss{reason: reason, pod: pod,
+			return &podLoss{reason: reason, pod: pod, taken: true,
 				evidence: fmt.Sprintf("pod %s was deleted while the step's command was running", p.podName)}
 		case apierrors.IsNotFound(err):
-			return &podLoss{reason: runtime.InterruptionPodDeleted,
+			return &podLoss{reason: runtime.InterruptionPodDeleted, taken: true,
 				evidence: fmt.Sprintf("pod %s no longer exists", p.podName)}
 		case err != nil:
 			// An API server that did not answer is not a lost pod.
@@ -163,7 +167,7 @@ func (p *execProcess) awaitPodLoss(ctx context.Context) *podLoss {
 func podLostUnderCommand(pod *corev1.Pod) *podLoss {
 	if pod.DeletionTimestamp != nil {
 		reason, _ := interruptionReasonForPod(pod, true)
-		return &podLoss{reason: reason, pod: pod,
+		return &podLoss{reason: reason, pod: pod, taken: true,
 			evidence: fmt.Sprintf("pod %s is being deleted", pod.Name)}
 	}
 	if pod.Status.Phase == corev1.PodFailed || pod.Status.Phase == corev1.PodSucceeded {
@@ -173,7 +177,7 @@ func podLostUnderCommand(pod *corev1.Pod) *podLoss {
 			// pod` leaves once the kubelet has stopped the containers.
 			reason = runtime.InterruptionPodDeleted
 		}
-		return &podLoss{reason: reason, pod: pod,
+		return &podLoss{reason: reason, pod: pod, taken: ok,
 			evidence: fmt.Sprintf("pod %s ended (%s) while the step's command was running", pod.Name, pod.Status.Phase)}
 	}
 	// A pod that is still running and not being deleted has lost nothing
@@ -226,21 +230,12 @@ func exitedOnTerminationSignal(execErr error) bool {
 	return errors.As(execErr, &exit) && (exit.ExitCode == 143 || exit.ExitCode == 137)
 }
 
-// killedForMemory reports whether a pod that ended under a command that
-// exited 137 shows the kernel killed its container for memory and shows
-// nothing taking the pod. That is the command's own failure: its exit is
-// believed, as it is when the pod's end reaches the API after the settle.
-func (lost *podLoss) killedForMemory(execErr error) bool {
-	var exit *ExecExitError
-	if lost == nil || lost.pod == nil || !errors.As(execErr, &exit) || exit.ExitCode != 137 {
-		return false
-	}
-	if lost.pod.DeletionTimestamp != nil {
-		return false
-	}
-	if _, taken := interruptionReasonForKilledCommand(lost.pod); taken {
-		return false
-	}
-	_, oom := isPodOOMKilled(lost.pod)
-	return oom
+// onlyEnded reports whether the pod was seen to end under a command that
+// exited on a termination signal with nothing saying the pod was taken. A
+// container that dies takes its pod's phase with it: one killed for memory
+// ends its pod Failed, and the runtime does not always give the reason. An
+// exact execution believes that exit, as it does when the pod's end reaches
+// the API after the settle; it is lost only on a sign.
+func (lost *podLoss) onlyEnded(execErr error) bool {
+	return lost != nil && !lost.taken && exitedOnTerminationSignal(execErr)
 }

@@ -548,11 +548,15 @@ func (p *execProcess) Wait(ctx context.Context) (result runtime.ProcessResult, r
 		}
 	}
 
-	// An exact execution whose container the kernel killed for memory, with
-	// nothing taking its pod, failed on its own: its 137 is its outcome, as
-	// it is when the pod's end reaches the API after the exit was recorded.
-	// Unresolved, it would be closed as lost and its Run admitted again.
-	if p.control != nil && podLost.killedForMemory(err) {
+	// An exact execution whose pod only ended, with nothing saying it was
+	// taken, failed on its own: the exit its stream carried is its outcome,
+	// as it is when the pod's end reaches the API after the exit was
+	// recorded. Unresolved, it would be closed as lost and its Run admitted
+	// again. The pod is read once more below before the exit is recorded.
+	if p.control != nil && podLost.onlyEnded(err) {
+		logger.Info("exact-pod-ended-with-its-command", lager.Data{
+			"pod": p.podName, "evidence": podLost.evidence, "exec": fmt.Sprint(err),
+		})
 		podLost = nil
 	}
 

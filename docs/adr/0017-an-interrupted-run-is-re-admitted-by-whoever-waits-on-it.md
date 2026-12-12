@@ -503,11 +503,14 @@ is recorded:
   unresolved and the finish closes it as above;
 - a pod that shows none of them leaves the exit the command's own, recorded
   as before, three seconds later than it was;
-- a pod that ended because its container was killed for memory
-  (`OOMKilled`) and shows no sign of being taken is the second case, not the
-  first: the command failed by itself, and its 137 is recorded. Left
-  unresolved it would have been closed as lost and its Run admitted again,
-  twice, to be killed for memory each time;
+- a pod that only ended (a terminal phase, its container terminated on 137
+  or 143 for whatever reason the runtime gives) and shows none of those
+  signs is the second case, not the first. Taken rests on a sign, never on
+  the pod having ended: a container killed for memory ends its pod `Failed`
+  on a healthy node, and the runtime does not always say `OOMKilled` (one
+  such kill of seven read `Error` on 2026-12-12). The command failed by
+  itself and its exit is recorded. Left unresolved it was closed as lost
+  and its Run admitted again, to be killed for memory each time;
 - an exec stream that ended with no exit waits for nothing: it was already
   asked of the ledger whatever the pod said.
 
