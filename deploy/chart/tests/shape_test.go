@@ -96,7 +96,13 @@ import (
 // carry it (a step pod grant's privileged: true, unread under any, may already
 // be set, and inferring enforcement from it would change upgrading
 // deployments).
-const maxValues = 177
+// 2026-12-04: kubernetes.requiredStepNode gives
+// --kubernetes-required-step-node, a flag the web has had since 0.4.0, a
+// typed value, leaving 178. It is a per-cluster fact (scheduling) and removes
+// no value, so this is an exception to the raise rule (ADR-0008, amended
+// 2026-12-04), which the owner has yet to accept. Step tolerations and the
+// artifact daemon's toleration are derived from it, not values.
+const maxValues = 178
 
 // allowedSwitches are the only booleans the chart may have. A switch stays
 // only when it reflects something the cluster has or lacks. Booleans inside

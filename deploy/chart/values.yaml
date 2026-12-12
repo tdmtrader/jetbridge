@@ -15,7 +15,10 @@ image:
 
 # -- Concourse web node configuration
 web:
-  # -- Number of web node replicas
+  # -- Number of web node replicas. One web on a node that can be taken away
+  # (a spot node) is an outage until its replacement starts; two replicas on
+  # different nodes with pdb.enabled keep the UI, the API and the scheduler up
+  # through the loss of one.
   replicas: 1
 
   # -- Optional Deployment strategy, e.g. {type: Recreate} where two web pods
@@ -277,6 +280,13 @@ kubernetes:
   # there, or find it gone, schedule anywhere else. Step pods also tolerate the
   # taint key=value:NoSchedule, so tainting that node reserves it for builds.
   preferredStepNode: ""
+  # -- A node label, key=value, every step pod must land on: the node pool
+  # that runs builds, e.g. GKE spot nodes, cloud.google.com/gke-spot=true. A
+  # step with no such node free waits Pending (podSchedulingTimeout). Step
+  # pods also tolerate the taint key=value:NoSchedule, which is the taint GKE
+  # puts on a tainted spot pool, and the artifact daemon is given the same
+  # toleration, since a step only schedules on a node whose daemon is ready.
+  requiredStepNode: ""
 
   # -- Base resource type images, name: image. Overrides a built-in type
   # (git, registry-image, ...) or adds one a pipeline names without declaring
@@ -585,7 +595,8 @@ networkPolicy:
 
 # -- Pod Disruption Budget configuration
 pdb:
-  # -- Enable PDB (only useful when web.replicas > 1)
+  # -- Enable PDB (only useful when web.replicas > 1). Set it with
+  # web.replicas: 2 when the web runs on nodes that are drained or preempted.
   enabled: false
   # -- Minimum number of web pods that must be available during disruption
   minAvailable: 1
@@ -718,7 +729,10 @@ artifactDaemon:
   nodeSelector: {}
   # -- Affinity rules for DaemonSet scheduling
   affinity: {}
-  # -- Tolerations for scheduling on tainted nodes (spot, GPU, etc.)
+  # -- Tolerations for scheduling on tainted nodes (spot, GPU, etc.). The
+  # toleration for kubernetes.requiredStepNode's taint, key=value:NoSchedule,
+  # is added by the chart. A tainted kubernetes.preferredStepNode is not
+  # followed: name its toleration here, or no step can land on it.
   tolerations: []
   # -- Outbound mirror configuration. Each step output (and resource cache
   # alias) is asynchronously mirrored to peer daemons after it lands so the
