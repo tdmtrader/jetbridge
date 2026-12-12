@@ -337,6 +337,9 @@ func (p *jobProcess) followPod(ctx context.Context, podName string) (jobPodOutco
 		if state.complete {
 			return jobPodOutcome{result: state.result, nodeName: pod.Spec.NodeName}, nil
 		}
+		if lost := podBeingDeleted(pod, p.exact != nil); lost.err != nil {
+			return jobPodOutcome{}, reportPodFailure(ctx, p.clientset, pod, p.processIO.Stderr, lost)
+		}
 		if !running && mainStarted(pod) {
 			running = true
 			cancelStartup()
@@ -361,6 +364,30 @@ func (p *jobProcess) followPod(ctx context.Context, podName string) (jobPodOutco
 			unschedulableNotified = false
 		}
 	}
+}
+
+// podBeingDeleted is the interruption of a step Job's pod that Kubernetes
+// has marked for deletion and whose command has not recorded an exit: the
+// pod is lost, whatever phase it still reports. Nothing takes a deletion
+// back, and on a node that stopped answering no kubelet is left to end the
+// pod, so it reads Running for as long as its Node object stands and a step
+// that waited for it to end would wait with it. The exec step runtime ends
+// its step on the same sign (podLostUnderCommand), and so does a step that
+// finds such a pod left by an earlier run (earlierRunInterruption).
+//
+// It says the pod is being taken, not that its command has ended. What runs
+// next asks that (awaitInterruptedPodDead): a repeat, a rerun, a further
+// attempt.
+//
+// An exact execution is left to its ledger: its pod is followed until it is
+// terminal or gone, as before.
+func podBeingDeleted(pod *corev1.Pod, exact bool) podState {
+	if exact || pod.DeletionTimestamp == nil {
+		return podState{}
+	}
+	interruption := interruptionErrorForPod(pod, true, commandMayHaveStarted(pod),
+		fmt.Errorf("pod %s is being deleted and its command has not ended (%s)", pod.Name, pod.Status.Phase))
+	return podState{failureReason: string(interruption.InterruptionReason()), err: interruption}
 }
 
 // commandMayHaveStarted reports whether the command of a pod whose main
