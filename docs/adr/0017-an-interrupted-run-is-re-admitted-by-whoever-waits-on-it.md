@@ -238,8 +238,10 @@ whoever admitted it and waits on it admits another Run in its place: a
       leaves its child running by design. A web that drains meanwhile
       leaves the build started, and the next web reads the record again;
       that holds for an aborted build too.
-      One that was not seen to end in the two minutes says nothing, and the
-      build writes no word for it; but a job's build ended by an
+      One that was not seen to end in the two minutes says nothing. A
+      build that ends any way but by an interruption then writes the word
+      on its row, the one thing its Run reads of it whatever it ends as (a
+      stopped child that has not ended, below); a job's build ended by an
       interruption is then **not rerun automatically**
       (`db.InterruptedBuild.StoppedChildRun`, the record's
       `stopped_child_run_not_seen_to_end`). The rerun is a new build, its
@@ -247,7 +249,8 @@ whoever admitted it and waits on it admits another Run in its place: a
       it would admit a new child beside the one that never ended; a child
       whose cancellation cannot reach a lost node is exactly the child that
       does not end. A record that could not be read for the two minutes
-      refuses the rerun the same way, and writes no word either.
+      refuses the rerun the same way, and is recorded or written the same
+      way.
       Core reads none of this from the agentic context's tables (the
       boundary `architecture_test.go` states): it asks the port. That is
       also why the Run's publication does not read its builds' children
