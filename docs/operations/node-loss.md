@@ -240,9 +240,10 @@ taken away; step pods and the artifact daemon on the preemptible pool.
 
 - **Steps.** `kubernetes.preferredStepNode: key=value` makes every step pod
   prefer nodes with that label and tolerate the taint `key=value:NoSchedule`.
-  The web flag `--kubernetes-required-step-node` makes it a requirement; the
-  chart has no value for it. Every step pod also requires the artifact
-  daemon's ready label, so steps land only where a daemon is ready.
+  `kubernetes.requiredStepNode: key=value` makes it a requirement (the web
+  flag `--kubernetes-required-step-node`), and gives the artifact daemon the
+  same toleration. Every step pod also requires the artifact daemon's ready
+  label, so steps land only where a daemon is ready.
 - **The artifact daemon.** A DaemonSet: `artifactDaemon.nodeSelector`,
   `.affinity`, `.tolerations`. It must run on every node that is to take
   step pods, and it must tolerate that pool's taints. Keep
@@ -256,14 +257,14 @@ taken away; step pods and the artifact daemon on the preemptible pool.
   `exec` step runtime. A web on a node that is not taken avoids all of that.
   If it must be on the preemptible pool, run more than one replica with
   `pdb.enabled`.
-- **PostgreSQL and the Hangar store.** The chart has no placement value for
-  either: their Deployments carry no node selector and no toleration. They
-  keep off a preemptible pool only if that pool is tainted (they tolerate
-  nothing), or by using an external database. Tainting the preemptible pool
-  `key=value:NoSchedule` with the label named in `preferredStepNode`, and
-  giving the daemon the matching toleration, puts steps and daemons there and
-  leaves everything else on the untainted nodes. This follows from what the
-  flags do; it has not been exercised as a whole.
+- **PostgreSQL and the Hangar store.** `postgresql.nodeSelector` and
+  `.tolerations`, and `hangarStorage.disk.nodeSelector` and `.tolerations`,
+  place the bundled database and the Hangar disk store. The render fails
+  when either selector names the required step node: neither belongs on the
+  pool that is taken away. With neither set they keep off a preemptible
+  pool only if that pool is tainted, since they tolerate nothing. The chart
+  README's "Running steps on spot nodes" gives the values for a GKE Spot
+  pool. This is covered by render tests; it has not been exercised on GKE.
 
 On GKE the daemon is an ordinary pod with no priority class, so the
 kubelet's node shutdown ends it in the first 15 of the 30 seconds, with the
