@@ -155,3 +155,11 @@ admits, and not a pass-through: one typed `key=value`, reaching
 did not expose. No existing value could carry it. What could be derived is
 not a value: step pods and the artifact daemon tolerate the required step
 node's taint without being told.
+
+Under the same pending exception, `postgresql.nodeSelector` and `tolerations`
+and `hangarStorage.disk.nodeSelector` and `tolerations` raise `maxValues` by
+four more, to 182, and the two `postgresql` maps join `openMaps`. They are
+the node selector and tolerations `web` and `artifactDaemon` already have, for
+the two pods that own a disk, so that state can be kept off a step pool that
+is taken away; `_validate.tpl` refuses either selected onto the required step
+node.
