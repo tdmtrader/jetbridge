@@ -2,7 +2,7 @@ package jetbridge
 
 // Under the job step runtime nothing is exec'd into a step pod, so a Run's
 // credential cannot be pushed into its producer. The producer asks for it
-// instead (the Run credential pull, ADR-0017), and RunCredentials is where the
+// instead (the Run credential pull, ADR-0019), and RunCredentials is where the
 // two meet: the web's delivery, which holds a credential it has already
 // claimed for one pod, and that pod's own request for it.
 //

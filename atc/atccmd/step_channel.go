@@ -2,7 +2,7 @@ package atccmd
 
 // The step channel's listener: the web's own TLS server for the routes a
 // step Job's pod calls on it, under the trust anchor the web derives from its
-// session signing key (docs/adr/0019). It exists only under the job step
+// session signing key (docs/adr/0021). It exists only under the job step
 // runtime. Under exec nothing here listens and nothing here is required.
 
 import (

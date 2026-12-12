@@ -16,7 +16,7 @@ import (
 	"github.com/concourse/concourse/atc/worker/jetbridge"
 )
 
-// The deployed web's step channel (docs/adr/0019): under the job step
+// The deployed web's step channel (docs/adr/0021): under the job step
 // runtime it listens on a port of its own, for step pods only, over TLS 1.3,
 // under a certificate for the host of its step envelope URL, and serves the
 // step pod routes there and nothing else. Its plain HTTP port serves none of

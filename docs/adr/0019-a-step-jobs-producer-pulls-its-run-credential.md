@@ -1,7 +1,7 @@
 ---
 status: accepted
 date: 2026-12-04
-amended-by: ADR-0019 (the step channel is the web's own TLS listener; closes the plain-HTTP limit under "What this gives up")
+amended-by: ADR-0021 (the step channel is the web's own TLS listener; closes the plain-HTTP limit under "What this gives up")
 ---
 
 # Under the job step runtime a Run's credential is pulled by its producer
@@ -31,7 +31,7 @@ the answer to the acknowledgement is that verdict. Readiness is recorded for
 the Run only on it, and a worker told anything else destroys what it staged.
 
 Under `job` every producer of a Run runs as a step Job
-([ADR-0018](0018-under-the-job-step-runtime-an-exact-execution-is-a-step-job.md)),
+([ADR-0020](0020-under-the-job-step-runtime-an-exact-execution-is-a-step-job.md)),
 and the runtime names that URL, and the file holding the step token, in an
 exact task's main container where it builds the step Job. A Run's task
 with a param of either name, or of the CA file's, is refused on either step
@@ -70,7 +70,7 @@ seconds.
 ## What this gives up
 
 > **Amended 2026-12-05 by
-> [ADR-0019](0019-the-step-channel-is-the-webs-own-tls-listener.md).** The
+> [ADR-0021](0021-the-step-channel-is-the-webs-own-tls-listener.md).** The
 > follow-up this section ends on is built: a web on the `job` step runtime
 > serves these routes on a TLS listener of its own, and on no other, and
 > gives every step pod the trust anchor to verify it against, which closes
@@ -162,7 +162,7 @@ which the handoff has never done.
   TokenReviews and patches pods. It is what lets a web on `job` deliver a
   credential with no exec. When this was written it added nothing to the
   NetworkPolicy or the flags either, because it shared the step envelope's
-  route on the web's own port. ADR-0019 has since given the step channel a
+  route on the web's own port. ADR-0021 has since given the step channel a
   port, a Service, a NetworkPolicy port and a flag
   (`--kubernetes-step-channel-bind-port`) of its own.
 - The rendezvous is closed when the web is told to stop, which answers every

@@ -466,7 +466,7 @@ and `authentication.k8s.io/tokenreviews` `create` cluster-wide: each step is a
 suspended Job whose pod runs its command from the pod spec, and the pod fetches
 a resource command's request from the web with a projected ServiceAccount token
 the web verifies. That is every step, a Run's exact executions included
-([ADR-0018](docs/adr/0018-under-the-job-step-runtime-an-exact-execution-is-a-step-job.md)).
+([ADR-0020](docs/adr/0020-under-the-job-step-runtime-an-exact-execution-is-a-step-job.md)).
 A step in flight when the value changes belongs to the step runtime that
 started it and is refused by the other, so drain builds before switching.
 

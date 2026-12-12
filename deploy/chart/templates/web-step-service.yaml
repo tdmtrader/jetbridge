@@ -1,6 +1,6 @@
 {{- if eq .Values.kubernetes.stepRuntime "job" }}
 # The step channel: the web's own TLS listener for the routes a step Job's pod
-# calls (docs/adr/0019). A Service of its own and always ClusterIP, because
+# calls (docs/adr/0021). A Service of its own and always ClusterIP, because
 # the web's main Service may be a LoadBalancer or a NodePort and this port is
 # for step pods inside the cluster only. It carries none of service.labels or
 # service.annotations, which exist to configure that load balancer.

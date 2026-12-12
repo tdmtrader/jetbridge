@@ -1,6 +1,6 @@
 package jetbridge
 
-// The two routes of the Run credential pull (ADR-0017), which a Run's result
+// The two routes of the Run credential pull (ADR-0019), which a Run's result
 // producer calls from inside its step Job's pod:
 //
 //	POST <RunCredentialPath>        {"run_id":N}

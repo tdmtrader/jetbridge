@@ -1,14 +1,14 @@
 ---
 status: accepted
 date: 2026-12-05
-amends: ADR-0017 (what the pull gives up: the plain-HTTP route)
+amends: ADR-0019 (what the pull gives up: the plain-HTTP route)
 ---
 
 # The step channel is the web's own TLS listener, under a CA derived from the session signing key
 
 Under the `job` step runtime a step Job's pod calls the web for itself: its
 launcher fetches the step envelope, and a Run's result producer pulls the
-Run's credential ([ADR-0017](0017-a-step-jobs-producer-pulls-its-run-credential.md)).
+Run's credential ([ADR-0019](0019-a-step-jobs-producer-pulls-its-run-credential.md)).
 Those three routes are the **step channel**. They were served on the web's
 plain HTTP port, so a resource command's request, the pod's step token and a
 Run's credential crossed the pod network in clear, and nothing proved the web

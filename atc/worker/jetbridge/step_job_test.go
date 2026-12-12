@@ -665,7 +665,7 @@ func runCredentialPullEnvOf(job *batchv1.Job) (map[string]corev1.EnvVar, []int) 
 }
 
 // A Run's result producer is an exact task, and under the job step runtime
-// it asks the web for its Run's credential (ADR-0017). Its command learns
+// it asks the web for its Run's credential (ADR-0019). Its command learns
 // where, with which token, and against which trust anchor it verifies the
 // web, from three variables only the runtime sets. The worker reads them by
 // the names and the paths the wire golden pins.

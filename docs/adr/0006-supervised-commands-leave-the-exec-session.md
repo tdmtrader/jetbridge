@@ -1,7 +1,7 @@
 ---
 status: accepted
 date: 2026-09-25
-amended-by: ADR-0018 (scope: the exec step runtime)
+amended-by: ADR-0020 (scope: the exec step runtime)
 ---
 
 # Supervised commands leave the exec session; the pod owns their lifetime
@@ -34,7 +34,7 @@ which reaches every session in it, and exact execution stops its command
 through the exit journal's stop record and a kill of its process group.
 
 Amended 2026-12-05 by
-[ADR-0018](0018-under-the-job-step-runtime-an-exact-execution-is-a-step-job.md):
+[ADR-0020](0020-under-the-job-step-runtime-an-exact-execution-is-a-step-job.md):
 this is the `exec` step runtime. Under `job` no command, an exact execution's
 included, has an exec session or a supervisor: it runs under the launcher in
 its step Job's pod, a web restart resumes the Job, and what ends it early is

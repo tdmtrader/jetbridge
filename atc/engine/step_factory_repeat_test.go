@@ -11,7 +11,7 @@ import (
 // Which steps are run again in place after an interruption is decided where
 // the steps are made. A task, a get, a put and a check are. No step of a
 // Run's build is: its lost exact execution keeps the outcome its node
-// recorded, or stays unresolved, for the Run to repeat (ADR-0015, ADR-0018). And no step of a job that says
+// recorded, or stays unresolved, for the Run to repeat (ADR-0015, ADR-0020). And no step of a job that says
 // `repeat_on_node_loss: false` is.
 
 type repeatTestBuild struct {

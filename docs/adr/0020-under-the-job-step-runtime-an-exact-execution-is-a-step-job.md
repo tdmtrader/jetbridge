@@ -125,7 +125,7 @@ pause pod's journal.
   and each now stops on purpose, listed with its reason beside the code
   (`execSitesUnderJobRuntime`): `fly intercept` into a looked-up container
   is refused; a Run's credential is pulled
-  ([ADR-0017](0017-a-step-jobs-producer-pulls-its-run-credential.md)); and
+  ([ADR-0019](0019-a-step-jobs-producer-pulls-its-run-credential.md)); and
   reads and stops of a start whose process identity is the exec runtime's,
   which only a step left over from a runtime switch has, are left to a web
   on `exec`. A web on `job` therefore uses no `pods/exec`, and creates no

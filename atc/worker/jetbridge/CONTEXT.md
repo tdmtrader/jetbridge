@@ -148,7 +148,7 @@ The operator's choice of how a step's command reaches its pod:
 the command from its own spec under the launcher. One value per web
 (`--kubernetes-step-runtime`), for every step it runs, a Run's exact
 executions included: under `job` an exact execution is a step Job
-([ADR-0018](../../../docs/adr/0018-under-the-job-step-runtime-an-exact-execution-is-a-step-job.md)).
+([ADR-0020](../../../docs/adr/0020-under-the-job-step-runtime-an-exact-execution-is-a-step-job.md)).
 A step belongs to the step runtime that started it (see **Runtime switch**).
 Only a web on `exec` holds an exec transport; a web on `job` constructs
 none, creates no pod, and its Role grants neither `pods/exec` nor `pods`
@@ -256,7 +256,7 @@ each route refuses a request that did not arrive over TLS. The step envelope
 URL is https or the web does not start, every pod verifies the web against
 its trust anchor, and the chart sends step pods to the listener's own
 Service
-([ADR-0019](../../../docs/adr/0019-the-step-channel-is-the-webs-own-tls-listener.md)).
+([ADR-0021](../../../docs/adr/0021-the-step-channel-is-the-webs-own-tls-listener.md)).
 Under `exec` there is no step channel.
 _Avoid_: envelope channel, step API, launcher endpoint
 
@@ -286,7 +286,7 @@ the step channel trust anchor's file in an exact task's container, so the
 producer tells its token and takes a credential only from a web that anchor
 vouches for. A pause pod is handed its credential by exec,
 by a web on `exec`; a start the other step runtime made is refused by name
-([ADR-0017](../../../docs/adr/0017-a-step-jobs-producer-pulls-its-run-credential.md)).
+([ADR-0019](../../../docs/adr/0019-a-step-jobs-producer-pulls-its-run-credential.md)).
 _Avoid_: credential envelope, credential fetch, pull handoff
 
 **Step params Secret**:

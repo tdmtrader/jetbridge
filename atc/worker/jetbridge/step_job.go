@@ -17,7 +17,7 @@ package jetbridge
 // appears in a Kubernetes object: the launcher fetches it as the step
 // envelope, presenting a projected ServiceAccount token bound to its pod.
 // It does so over the step channel, verifying the web against the step
-// channel trust anchor, which the web stamps into the Job (docs/adr/0019).
+// channel trust anchor, which the web stamps into the Job (docs/adr/0021).
 
 import (
 	"context"

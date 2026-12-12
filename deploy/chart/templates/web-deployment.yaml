@@ -210,7 +210,7 @@ spec:
             # own, whatever web.tls is. The host here is the one name the
             # web's step channel certificate carries, and the pod verifies it
             # against the trust anchor the web stamps into its step Job
-            # (docs/adr/0019). A web image from before the step channel does
+            # (docs/adr/0021). A web image from before the step channel does
             # not listen there: MIGRATING.md, "The step channel over TLS".
             - --kubernetes-step-envelope-url=https://{{ include "concourse.stepChannelHost" . }}:{{ include "concourse.stepChannelPort" . }}/runtime/v1/step-envelope
             {{- end }}

@@ -343,7 +343,7 @@ Under `kubernetes.stepRuntime: job` the web has one more listener, the step
 channel: TLS 1.3, port 8444, serving only the routes a step Job's pod calls
 for itself (its step envelope, and a Run's credential), under a certificate
 whose authority the web derives from the session signing key
-([ADR-0019](../../docs/adr/0019-the-step-channel-is-the-webs-own-tls-listener.md)).
+([ADR-0021](../../docs/adr/0021-the-step-channel-is-the-webs-own-tls-listener.md)).
 The chart has no value for it. It renders:
 
 - a Service of its own, `<fullname>-web-step`, always `ClusterIP`, in the

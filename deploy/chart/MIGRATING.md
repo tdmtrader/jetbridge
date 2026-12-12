@@ -447,10 +447,10 @@ below (a credential handoff can answer 409, and its web lists step Jobs).
 From this release a web on `job` execs into no pod:
 
 - every step it runs is a step Job, a Run's exact executions included
-  ([ADR-0018](../../docs/adr/0018-under-the-job-step-runtime-an-exact-execution-is-a-step-job.md));
+  ([ADR-0020](../../docs/adr/0020-under-the-job-step-runtime-an-exact-execution-is-a-step-job.md));
 - `fly intercept` is refused;
 - a Run's credential is pulled by its result producer
-  ([ADR-0017](../../docs/adr/0017-a-step-jobs-producer-pulls-its-run-credential.md));
+  ([ADR-0019](../../docs/adr/0019-a-step-jobs-producer-pulls-its-run-credential.md));
 - the web constructs no exec transport at all, so it cannot reach anything
   the `exec` runtime left in a pause pod;
 - the chart's Role grants neither `pods/exec` nor `create` on `pods`.
@@ -697,7 +697,7 @@ Those routes are the step channel, and they used to be on the web's plain
 HTTP port. They are now on a TLS listener of the web's own, which a step
 pod verifies against a trust anchor the web derives from the session signing
 key and stamps into each step Job
-([ADR-0019](../../docs/adr/0019-the-step-channel-is-the-webs-own-tls-listener.md)).
+([ADR-0021](../../docs/adr/0021-the-step-channel-is-the-webs-own-tls-listener.md)).
 There is nothing to create: no CA, no Secret, no value.
 
 **None of this has run on a cluster.** It is covered by unit tests over real

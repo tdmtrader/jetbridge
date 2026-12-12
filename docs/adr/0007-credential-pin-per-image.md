@@ -25,7 +25,7 @@ also deferred. The fixed handoff helper path and socket
 (`/usr/local/bin/jb-review-worker auth-handoff`, `/dev/shm/jb-review/auth.sock`)
 are shared by every workload unchanged. They are the exec transport's: in a
 step Job's pod the worker pulls the credential and neither is used
-([ADR-0017](0017-a-step-jobs-producer-pulls-its-run-credential.md)). The pin
+([ADR-0019](0019-a-step-jobs-producer-pulls-its-run-credential.md)). The pin
 is the same under both.
 
 ## Consequences

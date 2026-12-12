@@ -17,7 +17,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
-// The step channel through the chart (docs/adr/0019): under the job step
+// The step channel through the chart (docs/adr/0021): under the job step
 // runtime the web serves step pods on a TLS listener of its own, behind a
 // ClusterIP Service of its own. The spec that uses these runs in the
 // runtime-switch container, which is where this suite deploys the job step

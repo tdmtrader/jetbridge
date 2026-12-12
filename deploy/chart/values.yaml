@@ -512,7 +512,7 @@ secrets:
   # mounts it at /keys, so all replicas sign and verify sessions with one key
   # and a restart logs no one out. Under kubernetes.stepRuntime: job the web
   # also derives from it the trust anchor step pods verify the web against
-  # (docs/adr/0019): a step pod created before the key changed refuses the
+  # (docs/adr/0021): a step pod created before the key changed refuses the
   # web afterwards, so replace the key only after a drain (MIGRATING.md,
   # "The step channel over TLS"). Create it once:
   #   concourse generate-key -t rsa -f session_signing_key

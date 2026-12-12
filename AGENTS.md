@@ -45,7 +45,7 @@ never fires — which makes `Process.Wait`'s delete-pod-on-cancel branch dead co
 on `--kubernetes-step-runtime=job` holds no exec transport at all, and does not reach
 the fallback either: every step it runs is a batch/v1 Job (`step_job.go`,
 `Container.jobRuntime`), a Run's exact executions included (`exact_job_process.go`,
-`exact_job_wait.go`; ADR-0018), and `Container.Run` returns before it. What used to exec
+`exact_job_wait.go`; ADR-0020), and `Container.Run` returns before it. What used to exec
 under `job` is listed, site by site, with what now stops it, in
 `execSitesUnderJobRuntime` (`exact_control_inventory_test.go`): `fly intercept` is
 refused, a Run's credential is pulled, and the leftovers of a step the exec runtime

@@ -18,7 +18,7 @@ import (
 )
 
 // The step channel is the web's own TLS listener for the routes a step Job's
-// pod calls (docs/adr/0019). The chart gives it a port, a Service and a way
+// pod calls (docs/adr/0021). The chart gives it a port, a Service and a way
 // through the NetworkPolicies, under the job step runtime only, and offers no
 // value for any of it.
 

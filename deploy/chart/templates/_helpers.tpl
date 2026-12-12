@@ -97,7 +97,7 @@ Kubernetes namespace for task pods. Defaults to release namespace.
 
 {{/*
 The step channel's port: where a web on the job step runtime serves step pods
-over TLS (docs/adr/0019). It is the default of the binary's
+over TLS (docs/adr/0021). It is the default of the binary's
 --kubernetes-step-channel-bind-port, which the chart never renders: a web
 built before the flag existed would refuse to start on it, and no deployment
 has a reason to choose another number. A guard at the repo root holds the two

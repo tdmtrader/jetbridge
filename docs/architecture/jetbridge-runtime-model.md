@@ -90,7 +90,7 @@ Replacement of a dead pause pod happens at most once, and never when:
 
 Under the `job` step runtime an exact execution is a step Job, like every
 other step
-([ADR-0018](../adr/0018-under-the-job-step-runtime-an-exact-execution-is-a-step-job.md)).
+([ADR-0020](../adr/0020-under-the-job-step-runtime-an-exact-execution-is-a-step-job.md)).
 What the exec runtime does with the supervisor, the resource session and the
 exit journal is done here with the step envelope, the launcher's record and
 the pod's status, and nothing is exec'd:
@@ -447,7 +447,7 @@ Under the `job` step runtime a step Job's pod calls the web for itself, on
 three routes: the step envelope, and a Run's credential and its
 acknowledgement. The pod proves itself with its step token. The web proves
 itself with a certificate
-([ADR-0019](../adr/0019-the-step-channel-is-the-webs-own-tls-listener.md)):
+([ADR-0021](../adr/0021-the-step-channel-is-the-webs-own-tls-listener.md)):
 
 ```
 session signing key ─▶ (HKDF) ─▶ step channel CA key, never stored
@@ -504,7 +504,7 @@ start's process identity. A web on `exec` execs the worker image's handoff
 helper into the pause pod with the credential on its stdin. A web on `job`
 holds no exec transport and a step Job's pod has no exec, so its producer
 pulls
-([ADR-0017](../adr/0017-a-step-jobs-producer-pulls-its-run-credential.md)).
+([ADR-0019](../adr/0019-a-step-jobs-producer-pulls-its-run-credential.md)).
 The runtime names the URL and the step token file in an exact task's main
 container; the producer polls the web with the pod's step token, the look and the delivery each wait
 for the pod to be asking before anything is patched, the delivery offers the

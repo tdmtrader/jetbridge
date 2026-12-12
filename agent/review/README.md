@@ -341,7 +341,7 @@ the container `JETBRIDGE_STEP_CA_FILE`, the web's trust anchor, beside the
 URL and the token file, and the worker tells its step token, and takes a
 credential, only to and from a web that anchor vouches for; a certificate it
 does not accept fails the handoff within `--handoff-timeout`, naming it
-([ADR-0019](../../docs/adr/0019-the-step-channel-is-the-webs-own-tls-listener.md)).
+([ADR-0021](../../docs/adr/0021-the-step-channel-is-the-webs-own-tls-listener.md)).
 A web on the `job` step runtime does not start with a plain-HTTP step
 envelope URL, so no worker it starts is sent to one.
 

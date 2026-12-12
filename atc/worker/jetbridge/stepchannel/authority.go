@@ -8,7 +8,7 @@
 // every web replica already mounts, so every replica and every restart has
 // the same one with no operator input, and its certificate (the step channel
 // trust anchor) is stamped into each step Job for the pod to verify against
-// (docs/adr/0019).
+// (docs/adr/0021).
 //
 // The authority's private key is never stored and not retained: it is
 // derived when a leaf is signed, and this package overwrites its own copies

@@ -244,7 +244,7 @@ configured every credential handoff is refused. On the web's `job` step
 runtime, where a Run's producers run as step Jobs, the `author` task's worker
 pulls its credential from the web instead of being handed it by exec; the
 template is unchanged and the worker image must be one that has the pull (see the review README and
-[ADR-0017](../../docs/adr/0017-a-step-jobs-producer-pulls-its-run-credential.md)).
+[ADR-0019](../../docs/adr/0019-a-step-jobs-producer-pulls-its-run-credential.md)).
 
 ## Running one implementation locally
 
