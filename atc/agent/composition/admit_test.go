@@ -54,6 +54,290 @@ var _ = Describe("admitting a child run", func() {
 		})
 	})
 
+	// The attempts of an `attempts:` are calls of their own, and one child of
+	// the step runs at a time across them: a call that names the calls
+	// before it is given no Run while the last Run of one of them has not
+	// ended, or beside one that says a lost run of it may be alive.
+	Describe("a call after earlier calls of the same step", func() {
+		var later composition.Request
+
+		ended := func(runID int, status string, interruption any) {
+			GinkgoHelper()
+			_, err := dbConn.Exec(`ALTER TABLE pipeline_runs DISABLE TRIGGER run_terminal_result_match`)
+			Expect(err).NotTo(HaveOccurred())
+			defer func() {
+				_, err := dbConn.Exec(`ALTER TABLE pipeline_runs ENABLE TRIGGER run_terminal_result_match`)
+				Expect(err).NotTo(HaveOccurred())
+			}()
+			_, err = dbConn.Exec(`UPDATE pipeline_runs SET status = $2, completed_at = now(), result_manifest = '{}', interruption = $3 WHERE id = $1`,
+				runID, status, interruption)
+			Expect(err).NotTo(HaveOccurred())
+		}
+
+		BeforeEach(func() {
+			later = req
+			later.PlanID = atc.PlanID("1/3")
+			later.After = []atc.PlanID{"1/2", "1/never-called"}
+		})
+
+		It("is given no Run while the earlier call's Run has not ended, and names that Run", func() {
+			first, err := service.Admit(ctx, req)
+			Expect(err).NotTo(HaveOccurred())
+
+			held, err := service.Admit(ctx, later)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(held.RunID).To(BeZero())
+			Expect(held.Earlier).NotTo(BeNil())
+			Expect(held.Earlier.Run.ID).To(Equal(first.RunID))
+			Expect(held.Earlier.Status).To(Equal(atc.RunStatusRunning))
+			Expect(countOf("SELECT count(*) FROM pipeline_runs")).To(Equal(1))
+			Expect(countOf("SELECT count(*) FROM composition_calls")).To(Equal(1))
+		})
+
+		It("is admitted once the earlier call's Run has ended", func() {
+			first, err := service.Admit(ctx, req)
+			Expect(err).NotTo(HaveOccurred())
+			ended(first.RunID, "aborted", nil)
+
+			admitted, err := service.Admit(ctx, later)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(admitted.Earlier).To(BeNil())
+			Expect(admitted.RunID).NotTo(Equal(first.RunID))
+			Expect(countOf("SELECT count(*) FROM pipeline_runs")).To(Equal(2))
+		})
+
+		It("is given no Run beside an earlier one that ended saying a lost run of it may be alive", func() {
+			first, err := service.Admit(ctx, req)
+			Expect(err).NotTo(HaveOccurred())
+			ended(first.RunID, "aborted", `{"job":"unit","ended_otherwise":true,"lost_run_may_be_alive":true,"not_repeated":"a lost run could not be shown to have ended"}`)
+
+			held, err := service.Admit(ctx, later)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(held.Earlier).NotTo(BeNil())
+			Expect(held.Earlier.Status).To(Equal(atc.RunStatusAborted))
+			Expect(held.Earlier.Interruption.MayBeAlive()).To(BeTrue())
+			Expect(countOf("SELECT count(*) FROM pipeline_runs")).To(Equal(1))
+		})
+
+		It("re-attaches to its own Run whatever the earlier ones say", func() {
+			_, err := service.Admit(ctx, req)
+			Expect(err).NotTo(HaveOccurred())
+			unasked := later
+			unasked.After = nil
+			admitted, err := service.Admit(ctx, unasked)
+			Expect(err).NotTo(HaveOccurred())
+
+			By("the earlier call's Run is still running")
+			again, err := service.Admit(ctx, later)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(again.Earlier).To(BeNil())
+			Expect(again.Replayed).To(BeTrue())
+			Expect(again.RunID).To(Equal(admitted.RunID))
+		})
+	})
+
+	// An attempt that a later attempt of the same step has followed is over.
+	// A web that restarted runs it again from the top: it re-attaches to
+	// what it had, and admits nothing more, because the later attempt's Run
+	// may be running.
+	Describe("a call that a later call of the same step has followed", func() {
+		var earlier, later composition.Request
+
+		BeforeEach(func() {
+			earlier = req
+			earlier.Before = []atc.PlanID{"1/3", "1/never-called"}
+			later = req
+			later.PlanID = atc.PlanID("1/3")
+		})
+
+		It("is given no Run in place of its interrupted one once the later call has a Run", func() {
+			first, err := service.Admit(ctx, earlier)
+			Expect(err).NotTo(HaveOccurred())
+			second, err := service.Admit(ctx, later)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(second.RunID).NotTo(Equal(first.RunID))
+
+			again := earlier
+			again.Readmission = 1
+			refused, err := service.Admit(ctx, again)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(refused.Superseded).To(BeTrue())
+			Expect(refused.RunID).To(BeZero())
+			Expect(countOf("SELECT count(*) FROM pipeline_runs")).To(Equal(2))
+			Expect(countOf("SELECT count(*) FROM composition_iterations")).To(Equal(2))
+		})
+
+		It("is given no first Run either, when it never had one", func() {
+			_, err := service.Admit(ctx, later)
+			Expect(err).NotTo(HaveOccurred())
+
+			refused, err := service.Admit(ctx, earlier)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(refused.Superseded).To(BeTrue())
+			Expect(countOf("SELECT count(*) FROM pipeline_runs")).To(Equal(1))
+		})
+
+		It("re-attaches to the Runs it already has", func() {
+			first, err := service.Admit(ctx, earlier)
+			Expect(err).NotTo(HaveOccurred())
+			again := earlier
+			again.Readmission = 1
+			second, err := service.Admit(ctx, again)
+			Expect(err).NotTo(HaveOccurred())
+			_, err = service.Admit(ctx, later)
+			Expect(err).NotTo(HaveOccurred())
+
+			replayed, err := service.Admit(ctx, earlier)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(replayed.Superseded).To(BeFalse())
+			Expect(replayed.Replayed).To(BeTrue())
+			Expect(replayed.RunID).To(Equal(first.RunID))
+
+			replayed, err = service.Admit(ctx, again)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(replayed.Replayed).To(BeTrue())
+			Expect(replayed.RunID).To(Equal(second.RunID))
+			Expect(countOf("SELECT count(*) FROM pipeline_runs")).To(Equal(3))
+		})
+
+		// Whatever else the request asks: an attempt that is over is told
+		// so, and is not held for an earlier attempt's Run or told its Run
+		// is merely absent.
+		It("is told so when it asks only for a Run it already has, and when it names earlier calls too", func() {
+			_, err := service.Admit(ctx, later)
+			Expect(err).NotTo(HaveOccurred())
+
+			only := earlier
+			only.ExistingOnly = true
+			refused, err := service.Admit(ctx, only)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(refused.Superseded).To(BeTrue())
+			Expect(refused.Absent).To(BeFalse())
+
+			between := earlier
+			between.PlanID = atc.PlanID("1/2b")
+			between.After = []atc.PlanID{"1/never-called"}
+			refused, err = service.Admit(ctx, between)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(refused.Superseded).To(BeTrue())
+			Expect(refused.Earlier).To(BeNil())
+			Expect(countOf("SELECT count(*) FROM pipeline_runs")).To(Equal(1))
+		})
+
+		It("is admitted as ever while no later call has a Run", func() {
+			admitted, err := service.Admit(ctx, earlier)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(admitted.Superseded).To(BeFalse())
+			Expect(admitted.RunID).NotTo(BeZero())
+		})
+	})
+
+	// A run admitted in place of an interrupted one is the same call's next
+	// iteration: a Run of its own, under a key of its own, and idempotent
+	// under (build_id, plan_id, readmission).
+	Describe("a readmission", func() {
+		It("admits a Run of its own as the call's next iteration, and re-attaches when asked again", func() {
+			first, err := service.Admit(ctx, req)
+			Expect(err).NotTo(HaveOccurred())
+
+			again := req
+			again.Readmission = 1
+			second, err := service.Admit(ctx, again)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(second.Replayed).To(BeFalse())
+			Expect(second.RunID).NotTo(Equal(first.RunID))
+
+			replayed, err := service.Admit(ctx, again)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(replayed.Replayed).To(BeTrue())
+			Expect(replayed.RunID).To(Equal(second.RunID))
+
+			Expect(countOf("SELECT count(*) FROM pipeline_runs")).To(Equal(2))
+			Expect(countOf("SELECT count(*) FROM composition_calls")).To(Equal(1))
+			Expect(countOf("SELECT count(*) FROM composition_iterations")).To(Equal(2))
+			Expect(iterationRunID(buildID, "1/2")).To(Equal(first.RunID))
+			Expect(countOf(`SELECT i.run_id FROM composition_iterations i JOIN composition_calls c ON c.id = i.call_id
+				WHERE c.build_id = $1 AND c.plan_id = '1/2' AND i.ordinal = 2`, buildID)).To(Equal(second.RunID))
+
+			By("the first run is still what the call's first iteration re-attaches to")
+			back, err := service.Admit(ctx, req)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(back.Replayed).To(BeTrue())
+			Expect(back.RunID).To(Equal(first.RunID))
+		})
+
+		It("is refused for a call that never admitted the run before it, and admits nothing", func() {
+			again := req
+			again.Readmission = 1
+			_, err := service.Admit(ctx, again)
+			Expect(err).To(MatchError(ContainSubstring("readmission 1 of a call that has no run 1")))
+
+			_, err = service.Admit(ctx, req)
+			Expect(err).NotTo(HaveOccurred())
+			skipped := req
+			skipped.Readmission = 2
+			_, err = service.Admit(ctx, skipped)
+			Expect(err).To(MatchError(ContainSubstring("readmission 2 of a call that has no run 2")))
+			Expect(countOf("SELECT count(*) FROM pipeline_runs")).To(Equal(1))
+		})
+
+		// A step that would admit nothing more still finds what the call
+		// already has, and the asking admits nothing.
+		It("is found, and not admitted, by a request for the existing Run only", func() {
+			_, err := service.Admit(ctx, req)
+			Expect(err).NotTo(HaveOccurred())
+
+			only := req
+			only.Readmission = 1
+			only.ExistingOnly = true
+			none, err := service.Admit(ctx, only)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(none).To(Equal(composition.Result{Absent: true}))
+			Expect(countOf("SELECT count(*) FROM pipeline_runs")).To(Equal(1))
+			Expect(countOf("SELECT count(*) FROM composition_iterations")).To(Equal(1))
+
+			again := req
+			again.Readmission = 1
+			second, err := service.Admit(ctx, again)
+			Expect(err).NotTo(HaveOccurred())
+
+			found, err := service.Admit(ctx, only)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(found.Absent).To(BeFalse())
+			Expect(found.Replayed).To(BeTrue())
+			Expect(found.RunID).To(Equal(second.RunID))
+			Expect(countOf("SELECT count(*) FROM pipeline_runs")).To(Equal(2))
+		})
+
+		It("is refused when its digest is not the call's", func() {
+			_, err := service.Admit(ctx, req)
+			Expect(err).NotTo(HaveOccurred())
+
+			moved := req
+			moved.Readmission = 1
+			moved.InputDigest = "sha256:bbb"
+			_, err = service.Admit(ctx, moved)
+			var conflict composition.DigestConflictError
+			Expect(errorsAs(err, &conflict)).To(BeTrue())
+			Expect(countOf("SELECT count(*) FROM pipeline_runs")).To(Equal(1))
+		})
+
+		It("has a valid invocation key of its own", func() {
+			long := atc.PlanID(strings.Repeat("a", 200))
+			seen := map[string]bool{composition.ContractKey(buildID, "1/2"): true, composition.ContractKey(buildID, long): true}
+			for _, plan := range []atc.PlanID{"5a", "1/2", long} {
+				for readmission := 1; readmission <= 2; readmission++ {
+					key := composition.ReadmissionKey(buildID, plan, readmission)
+					Expect(atc.ValidRunInvocationToken(key)).To(BeTrue(), key)
+					Expect(seen).NotTo(HaveKey(key))
+					seen[key] = true
+				}
+			}
+			Expect(composition.ReadmissionKey(7, "5a", 0)).To(Equal(composition.ContractKey(7, "5a")))
+			Expect(composition.ReadmissionKey(7, "5a", 1)).To(Equal("build.7.plan.5a.again.1"))
+		})
+	})
+
 	// A3.
 	Describe("a moved sealed-input digest", func() {
 		It("is a typed conflict naming both digests, and admits nothing", func() {

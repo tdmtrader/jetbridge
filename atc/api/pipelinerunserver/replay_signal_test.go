@@ -55,8 +55,9 @@ func (admittedRun) CancellationRequest() *atc.RunCancellationRequest {
 func (admittedRun) CompletedAt() *time.Time {
 	return nil
 }
-func (admittedRun) ReclaimRetryAfter() *time.Time { return nil }
-func (admittedRun) CreatedAt() time.Time          { return time.Unix(1, 0) }
+func (admittedRun) ReclaimRetryAfter() *time.Time      { return nil }
+func (admittedRun) Interruption() *atc.RunInterruption { return nil }
+func (admittedRun) CreatedAt() time.Time               { return time.Unix(1, 0) }
 
 type admittedRunFactory struct{ db.PipelineRunFactory }
 

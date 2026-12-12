@@ -54,6 +54,38 @@ type ChildRunRequest struct {
 	Inputs map[string]atc.RunInputSource
 
 	InputDigest string
+
+	// Readmission is 0 for the call's first child run and n for the nth run
+	// admitted in place of one that was interrupted (atc.RunInterruption).
+	// It is part of the call's identity: the same node asking twice with
+	// the same Readmission re-attaches, and each Readmission is a run of
+	// its own. A step asks for one only after it has observed the run
+	// before it terminal, so one child of a call runs at a time.
+	Readmission int
+
+	// ReattachOnly asks for the run already admitted for this Readmission
+	// and admits none: the answer for a call that has none is a ChildRun
+	// that says Absent. It is how a step that would admit no further run
+	// in place of an interrupted one still finds the run a web before it
+	// admitted, which it is always attached to again.
+	ReattachOnly bool
+
+	// After is the plans of the calls the same step made in the attempts
+	// of an `attempts:` before this one, each with a child run of its own.
+	// A run is admitted for this call only once the last run of each of
+	// them has ended, and not at all when one of them says a lost run of
+	// it may be alive: the answer is then a ChildRun that names that run
+	// as Earlier, and nothing was admitted. A request the port already
+	// holds a run for re-attaches to it whatever the earlier ones say.
+	After []atc.PlanID
+
+	// Before is the plans of the calls the same step makes in the attempts
+	// of an `attempts:` after this one. Once one of them has a run, this
+	// call's attempt is over: the port admits no run for it that it does
+	// not already hold, and answers with a ChildRun that says Superseded.
+	// A build's plan run again from the top makes the earlier attempt's
+	// calls again, and the later attempt's run may be running.
+	Before []atc.PlanID
 }
 
 // ChildRun is the admitted run, in the terms the step reports it in.
@@ -62,16 +94,46 @@ type ChildRunRequest struct {
 // from: the id is a primary key nothing outside the database is addressed by,
 // and the number is the ordinal a person sees in the web and passes to fly.
 // Replayed distinguishes a run this call admitted from one it found.
+//
+// Absent answers a ReattachOnly request for which no run was ever admitted:
+// there is no run, and none was admitted by the asking.
+//
+// Earlier answers a request with After for which nothing was admitted: the
+// run of an earlier call of the step that has not ended, or that ended
+// saying a lost run of it may be alive.
+//
+// Superseded answers a request with Before for which nothing was admitted: a
+// later call of the step already has a run.
 type ChildRun struct {
-	RunID    int
-	Number   int
-	Replayed bool
+	RunID      int
+	Number     int
+	Replayed   bool
+	Absent     bool
+	Earlier    *ChildRunStatus
+	Superseded bool
 }
 
 // ChildRunObservation is a step asking after the child run it admitted, as
 // the build it is running in.
 type ChildRunObservation struct {
 	RunID     int
+	Principal runs.Principal
+}
+
+// BuildChildRuns reads what a build has by way of child runs, from the
+// port's own record of the build's calls: the last run of each. The engine
+// asks it as a build finishes, because what its steps left with it in memory
+// (LostRuns.StoppedChildRuns) ends with the web, and a plan run again does
+// not always reach the step that would leave it again. The web's adapter
+// over the composition service is the one implementation.
+type BuildChildRuns interface {
+	ChildRunsOfBuild(context.Context, BuildChildRunsRequest) ([]ChildRunStatus, error)
+}
+
+// BuildChildRunsRequest is a build asking after its own child runs, as
+// itself.
+type BuildChildRunsRequest struct {
+	BuildID   int
 	Principal runs.Principal
 }
 
@@ -84,6 +146,9 @@ type ChildRunStatus struct {
 	Number                int
 	Status                atc.RunStatus
 	CancellationRequested bool
+	// Interruption is set on a child run that ended errored because step
+	// pods were lost with their nodes, and for no other reason.
+	Interruption *atc.RunInterruption
 }
 
 // Terminal reports whether the child run has finished.
