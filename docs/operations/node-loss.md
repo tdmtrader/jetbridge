@@ -43,10 +43,16 @@ step's full `timeout:`.
 ## What does not
 
 - **A Run's build.** No step of a Run's build is repeated, and a Run's build
-  is not rerun: an exact execution lost with its node keeps an unresolved
-  outcome. On this release nothing re-admits the Run either; that includes
-  the landing queue's gates and `run_pipeline`. The build still records the
-  interruption.
+  is not rerun: an exact execution lost with its node is recorded lost and is
+  never run again. The Run ends `errored` as an **interrupted Run**, and
+  whoever waits on it admits another Run in its place, at most twice: a
+  landing queue's gate, without spending its no-verdict retry or pausing the
+  queue, and a `run_pipeline` step with `wait: true`. Nothing re-admits a
+  Run started by hand or by a step that does not wait. A Run whose lost pod
+  could not be shown dead says `lost_run_may_be_alive`: nothing is admitted
+  in its place, the step fails and a gate pauses its queue until
+  `fly resume-landing-queue`. `repeat_on_node_loss: false` on the template's
+  job turns the re-admission off (ADR-0017).
 - **A one-off build and a resource check are not rerun.** Their steps are
   still repeated in place. A check runs again on its interval.
 - **A node that stops answering while its pod still reads Running.** Nothing
