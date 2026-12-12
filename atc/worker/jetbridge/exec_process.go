@@ -562,6 +562,10 @@ func (p *execProcess) Wait(ctx context.Context) (result runtime.ProcessResult, r
 	// does for every other destroyed pod below.
 	if podLost != nil {
 		if p.control != nil {
+			logger.Info("exact-pod-lost-during-exec", lager.Data{
+				"pod": p.podName, "reason": string(podLost.reason), "evidence": podLost.evidence,
+				"exec": fmt.Sprint(err),
+			})
 			return p.reportExactOutcomeWithoutRerunning(commandCtx)
 		}
 		// What the transport made of it goes in the message, as it does when
@@ -610,6 +614,7 @@ func (p *execProcess) Wait(ctx context.Context) (result runtime.ProcessResult, r
 			// a non-zero exit may use.
 			if destroyed := p.confirmPodSurvivedExec(commandCtx, exitCode); destroyed != nil {
 				if p.control != nil {
+					logger.Info("exact-pod-destroyed-during-exec", lager.Data{"pod": p.podName, "error": destroyed.Error()})
 					return p.reportExactOutcomeWithoutRerunning(commandCtx)
 				}
 				logger.Error("pod-destroyed-during-exec", destroyed)
