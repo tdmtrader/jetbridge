@@ -449,6 +449,12 @@
               "type": "string"
             }
           }
+        },
+        "nodeSelector": {
+          "$ref": "#/definitions/openMap"
+        },
+        "tolerations": {
+          "$ref": "#/definitions/openList"
         }
       }
     },
@@ -885,6 +891,12 @@
             "maxConcurrent": {
               "type": "integer",
               "minimum": 1
+            },
+            "nodeSelector": {
+              "$ref": "#/definitions/openMap"
+            },
+            "tolerations": {
+              "$ref": "#/definitions/openList"
             }
           }
         }

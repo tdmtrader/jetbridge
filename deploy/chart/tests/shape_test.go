@@ -102,7 +102,12 @@ import (
 // no value, so this is an exception to the raise rule (ADR-0008, amended
 // 2026-12-04), which the owner has yet to accept. Step tolerations and the
 // artifact daemon's toleration are derived from it, not values.
-const maxValues = 178
+// postgresql.nodeSelector and tolerations and hangarStorage.disk.nodeSelector
+// and tolerations place the two pods that own a disk off the step pool, as
+// web.* and artifactDaemon.* already place theirs, leaving 182. Per-cluster
+// facts under the same pending exception; kept to four by giving neither pod
+// an affinity.
+const maxValues = 182
 
 // allowedSwitches are the only booleans the chart may have. A switch stays
 // only when it reflects something the cluster has or lacks. Booleans inside
@@ -142,8 +147,10 @@ var openMaps = []string{
 	"networkPolicy.taskEgressTo",
 	"otelMetrics.otlpHeaders",
 	"postgresql.containerSecurityContext",
+	"postgresql.nodeSelector",
 	"postgresql.podSecurityContext",
 	"postgresql.resources",
+	"postgresql.tolerations",
 	"service.annotations",
 	"service.labels",
 	"serviceAccount.annotations",
