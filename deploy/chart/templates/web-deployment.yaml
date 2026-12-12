@@ -186,6 +186,9 @@ spec:
             {{- with .Values.kubernetes.preferredStepNode }}
             - --kubernetes-preferred-step-node={{ . }}
             {{- end }}
+            {{- with .Values.kubernetes.requiredStepNode }}
+            - --kubernetes-required-step-node={{ . }}
+            {{- end }}
             {{- range $name, $image := .Values.kubernetes.baseResourceTypes }}
             - --kubernetes-base-resource-type={{ $name }}={{ $image }}
             {{- end }}

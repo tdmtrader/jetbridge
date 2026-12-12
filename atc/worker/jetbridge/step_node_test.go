@@ -5,6 +5,7 @@ import (
 
 	"github.com/concourse/concourse/atc/runtime"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/klog/v2"
 )
 
 func TestParseStepNodeLabel(t *testing.T) {
@@ -143,6 +144,22 @@ func TestBuildTolerations(t *testing.T) {
 		c := &Container{config: Config{Namespace: "ns", PreferredStepNode: &battle}}
 		if got := c.buildTolerations(); len(got) != 1 || got[0] != want {
 			t.Fatalf("tolerations = %+v, want [%+v]", got, want)
+		}
+	})
+
+	// GKE labels every spot node cloud.google.com/gke-spot=true and taints a
+	// tainted spot pool cloud.google.com/gke-spot=true:NoSchedule, so naming
+	// the label as the required step node is all a spot pool needs.
+	t.Run("the taint of a GKE spot pool named as the required step node", func(t *testing.T) {
+		spot, err := ParseStepNodeLabel("cloud.google.com/gke-spot=true")
+		if err != nil {
+			t.Fatal(err)
+		}
+		taint := corev1.Taint{Key: "cloud.google.com/gke-spot", Value: "true", Effect: corev1.TaintEffectNoSchedule}
+		c := &Container{config: Config{Namespace: "ns", RequiredStepNode: &spot}}
+		got := c.buildTolerations()
+		if len(got) != 1 || !got[0].ToleratesTaint(klog.Background(), &taint, false) {
+			t.Fatalf("tolerations = %+v, want one tolerating %+v", got, taint)
 		}
 	})
 
