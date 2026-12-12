@@ -50,11 +50,23 @@ step's full `timeout:`.
 - **A one-off build and a resource check are not rerun.** Their steps are
   still repeated in place. A check runs again on its interval.
 - **A node that stops answering while its pod still reads Running.** Nothing
-  watches nodes. Nothing happens until Kubernetes deletes or fails the pod.
-- **A step whose earlier run cannot be shown dead.** A pod neither terminal
-  nor gone after two minutes (a node that stopped answering and was not
-  removed) is left as it is; the step is not repeated and the build is not
-  rerun. A person who knows the node is dead reruns the build.
+  watches nodes. On the `job` step runtime nothing happens until Kubernetes
+  marks the pod for deletion or fails it, and the build stays `started` with
+  nothing in its log. Kubernetes marks the pod when the pod's toleration of
+  the taints `node.kubernetes.io/unreachable` and `not-ready` runs out: 300
+  seconds by default, counted from when the node is found NotReady (about 40
+  seconds after it stops), so a little under six minutes after the machine
+  went. Step pods carry the cluster's default.
+- **A step whose earlier run cannot be shown dead.** A node that stopped
+  answering and was not removed leaves its pod marked for deletion and
+  reading Running (`Terminating` in `kubectl`), since no kubelet is there to
+  end it. The step ends with the interruption when the pod is marked, and
+  the two-minute wait starts there. A pod neither terminal nor gone when it
+  ends is left as it is; the step is not repeated and the build is not
+  rerun. A person who knows the node is dead reruns the build. If, inside
+  the two minutes, the machine is known to be off and its Node object is
+  deleted or tainted `node.kubernetes.io/out-of-service`, Kubernetes removes
+  the pod and the step is repeated like any other.
 - **A repeat that no node can take.** With no other node that is Ready,
   schedulable, carries a ready artifact daemon (and the required step node
   label, if one is set), the repeat is let back onto a lost node that can
@@ -111,7 +123,7 @@ As the step's error, when it is not repeated:
 |---|---|
 | `the step was run 3 times and lost its pod each time (nodes a, b, c); it is not run again` | The step's repeats are spent. The build is rerun if it is due one. |
 | `the pod lost was that of the step's repeat 2 of 2, counted on from the repeat the pod of an earlier run carries; this web saw the step's pod lost once (node a); it is not run again` | The same, after a web restart: the count came from the label on the lost pod. |
-| `the step was not run again (… has not ended and has not left the API after 2m0s: the node may still be running the command, so the pod is left as it is and nothing is run beside it)` | The earlier run could not be shown dead. No repeat, and no automatic rerun. Find out whether the node is dead; rerun by hand if it is. |
+| `the step was not run again (… has not ended and has not left the API after 2m0s: the node may still be running the command, so the pod is left as it is and nothing is run beside it)` | The earlier run could not be shown dead. No repeat, and no automatic rerun. Find out whether the node is dead; rerun by hand if it is. The pod stays `Terminating` until its Node object is deleted or tainted `node.kubernetes.io/out-of-service`. |
 | `the step was not run again (… no node is ready and schedulable with a ready artifact daemon, so its pod would never be scheduled)` | No node could take the repeat. The build is rerun if it is due one. |
 | `the repeat was set up and did not run (… its pod, kept off <nodes>, was not scheduled: …)` | The repeat's pod was made (the log says `running the step again`) and no node took it before the scheduling timeout. The build is rerun if it is due one. |
 | `the step could not be run again because an input it reads was lost with node <node>`, or `the repeat could not run because …` when the repeat's pod had been made | The only copy of an input was on the lost node. The build is rerun. |

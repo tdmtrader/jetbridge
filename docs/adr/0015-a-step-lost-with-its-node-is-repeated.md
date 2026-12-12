@@ -63,6 +63,16 @@ interrupted.
   stops no machine. A pod that is neither terminal nor gone after two minutes
   is left as it is and the step is not run again: it ends errored and says
   the node may still be running the command.
+- **A pod marked for deletion is lost, whatever it still reports.** A step's
+  pod that has a deletion timestamp and no exit recorded for its command
+  ends the step with the interruption, on both step runtimes: nothing takes
+  a deletion back. On a node that stopped answering no kubelet ends the pod,
+  and it reads Running for as long as its Node object stands; a step that
+  waited for the pod to end would wait with it. The interruption says the
+  pod is being taken, not that its command ended, and the rule above decides
+  what runs next. A command whose exit is already on the pod keeps it. An
+  exact execution on the `job` step runtime is the exception: its pod is
+  followed until it is terminal or gone.
 - **A repeat that was not started keeps the cause.** In each of those cases,
   and when what the earlier run left cannot be removed, the step's error is
   still the interruption (`runtime.InterruptionOf`), with why the repeat did
@@ -214,7 +224,7 @@ interrupted.
 The removed retry inferred a lost pod from an error's text and could not tell
 a dead command from a slow one. An interruption is read from structured pod
 state only. That state says the pod was being taken, not that its command has
-ended: a pause pod being deleted on a node that stopped answering is an
+ended: a pod being deleted on a node that stopped answering is an
 interruption while the command may still run. So the repeat does not take the
 interruption as the proof. It deletes the earlier pod without force and runs
 only when the pod is terminal or has left the API; it never forces away a pod
@@ -310,9 +320,16 @@ outcome is asked of the ledger, not inferred.
   interruption (`pod_deleted`) and the repeat deletes that pod: the command
   running in it is stopped and run again.
 - A node that stops answering without being removed leaves its pod neither
-  terminal nor gone. The step waits two minutes and ends errored. On clouds
-  that remove a preempted node, the Node object goes and the pod garbage
-  collector removes the pod within the wait.
+  terminal nor gone. Once Kubernetes has marked the pod for deletion (its
+  toleration of the unreachable node ran out, five minutes by default) the
+  step ends with the interruption, waits two minutes and ends errored. On
+  clouds that remove a preempted node, the Node object goes and the pod
+  garbage collector removes the pod within the wait.
+- On the `job` step runtime a pod deleted on a live node ends its step when
+  the deletion is asked, not when the kubelet has killed the command. What
+  the command writes during its termination grace is not in the step's log,
+  and a command that would have ended by itself inside the grace is
+  repeated, after it has ended.
 - A Node object deleted by hand while its machine still runs leads the pod
   garbage collector to remove the pod, and the repeat then runs beside a
   command that may still be alive (above).
@@ -338,8 +355,8 @@ outcome is asked of the ledger, not inferred.
   still replaced without a repeat, as before; the replacement writes a
   directory of its own.
 - A node that stops answering while its pod still reads Running is not an
-  interruption until Kubernetes deletes or fails the pod (phase 1's limit),
-  so nothing is repeated until then.
+  interruption until Kubernetes marks the pod for deletion or fails it
+  (phase 1's limit), so nothing is repeated until then.
 - Later phases of the same plan build on this. A build whose step could not
   be repeated or spent its repeats is rerun with the same inputs, under the
   same `repeat_on_node_loss` field (ADR-0016). Phase 4 recovers a Run at the
