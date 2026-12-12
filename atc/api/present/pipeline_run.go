@@ -25,6 +25,8 @@ func PipelineRun(savedRun db.PipelineRun, payload db.Pipeline, options PipelineR
 		CreatedAt:   savedRun.CreatedAt(),
 		CompletedAt: savedRun.CompletedAt(),
 		Reclaimed:   payload == nil,
+
+		Interruption: savedRun.Interruption(),
 	}
 
 	if options.AuthorizedForCancellation {
