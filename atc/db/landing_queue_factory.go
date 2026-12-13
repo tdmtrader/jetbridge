@@ -510,7 +510,8 @@ var ErrLandingEntryNotFound = errors.New("landing entry not found")
 var ErrLandingEntrySettled = errors.New("landing entry is already settled")
 
 // ErrLandingEntryLanding means the entry's land Run is admitted: it may push
-// the trunk at any moment, so ejecting it now could not stop the landing.
+// the trunk at any moment, so ejecting it now could not stop the landing. It
+// is not said of an entry between land Runs.
 var ErrLandingEntryLanding = errors.New("landing entry is landing")
 
 // LandingEjection is what ejecting an entry by hand did.
@@ -527,7 +528,10 @@ type LandingEjection struct {
 // compose or pending gate Runs are asked to stop, and a queue paused on one
 // of its gates resumes when no other open candidate holds it, so a candidate
 // whose gate can never give a verdict leaves the queue without a database
-// edit. An entry whose land Run is admitted is refused (ErrLandingEntryLanding).
+// edit. An entry whose land Run is admitted is refused (ErrLandingEntryLanding);
+// one that is landing with no land Run admitted -- its last one did not land,
+// or was interrupted and the queue is paused on it (HoldLand) -- is ejected,
+// and the queue it paused resumes.
 func (f *landingQueueFactory) Eject(ctx context.Context, queueID int, entryID, requester, reason string) (LandingEjection, error) {
 	reason = TruncateRunCancellationReason(reason)
 	// The entry can move under us between the read and the write (the engine
@@ -585,7 +589,14 @@ func (f *landingQueueFactory) ejectOnce(ctx context.Context, queueID int, entryI
 	if err != nil {
 		return LandingEjection{}, false, err
 	}
-	if intent.State == LandingIntentLanding {
+	// A landing intent with a land Run may be pushing the trunk. One with
+	// none is between land Runs: the last one did not land and was recorded
+	// (FailLand), or was interrupted and the queue is paused on it
+	// (HoldLand) telling a person to eject the entry if the trunk already
+	// holds it. Nothing of it is running, the intent is locked here, and a
+	// pass that read it before this records no land Run for it
+	// (RecordLand), so it is ejected like any other open candidate.
+	if intent.State == LandingIntentLanding && intent.LandRunID != nil {
 		return LandingEjection{}, false, ErrLandingEntryLanding
 	}
 

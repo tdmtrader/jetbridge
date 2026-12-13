@@ -703,7 +703,15 @@ capture deadline passes, not two minutes after the loss.
   interruption and saying what to look at; the intent is freed for another
   land Run of the same candidate, which the resumed queue admits. It is not
   ejected, and it is not the ordinary failed land, which is given another
-  land Run at once. (That ordinary path has the same blind spot for a land
+  land Run at once. A person who finds the trunk already holds the candidate
+  ejects the entry, as the pause says, and that eject is accepted: an entry
+  is refused as landing only while a land Run of it is admitted
+  (`db.ErrLandingEntryLanding`), and a held one has none. Until this was
+  said in `Eject` the held intent, still `landing`, was refused with a 409
+  and the only way on was to resume, which admits another land Run. The
+  eject clears the pause, as it does for a gate with no verdict; where the
+  pause also says a lost run may be alive, the person ejecting is the one
+  who has to know its node is gone first, as for a resume. (That ordinary path has the same blind spot for a land
   Run that pushed and then errored some other way; this decision does not
   change it.)
 - **Either, ended for another reason beside a lost run that may be alive,**

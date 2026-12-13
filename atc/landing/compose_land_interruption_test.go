@@ -206,6 +206,23 @@ var _ = Describe("A queue whose compose or land Run was interrupted", func() {
 			Expect(entry().State).To(Equal(atc.LandingEntryInFlight))
 		})
 
+		It("leaves an entry a person can eject, as the pause says, and the queue goes on with no land Run in its place", func() {
+			interrupt(runIDByNumber("landing-land", 1), spot)
+			pass()
+			Expect(status().Paused).To(BeTrue())
+
+			ejection, err := queues.Eject(ctx, queue.ID, "fix-1", "alice", "core already holds the candidate")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(ejection.Resumed).To(BeTrue())
+			pass()
+			pass()
+
+			Expect(status().Paused).To(BeFalse())
+			Expect(entry().State).To(Equal(atc.LandingEntryEjected))
+			Expect(runsOf("landing-land")).To(Equal(1))
+			Expect(runsOf("landing-compose")).To(Equal(1))
+		})
+
 		It("is given another land Run at once, as before, when it errored for a reason of its own", func() {
 			finishRun(runIDByNumber("landing-land", 1), atc.RunStatusErrored)
 			pass()
