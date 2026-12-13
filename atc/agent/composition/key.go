@@ -38,3 +38,21 @@ func ContractKey(buildID int, planID atc.PlanID) string {
 	}
 	return fmt.Sprintf("%s.plan-sha256.%x", prefix, sha256.Sum256([]byte(planID)))
 }
+
+// ReadmissionKey is the contract key of the call's readmission-th Run
+// admitted in place of an interrupted one: the call's own key for 0, and for
+// each readmission a key of its own, derived like it and as valid.
+func ReadmissionKey(buildID int, planID atc.PlanID, readmission int) string {
+	key := ContractKey(buildID, planID)
+	if readmission <= 0 {
+		return key
+	}
+	// ContractKey is at most "build." + ten digits + ".plan-sha256." + 64
+	// hex, well inside the 128 bytes a token may have, when the plan id was
+	// replaced by its digest. A plan id kept verbatim can fill the bound, so
+	// a key the suffix would overflow is the digest spelling with the suffix.
+	if again := key + ".again." + strconv.Itoa(readmission); atc.ValidRunInvocationToken(again) {
+		return again
+	}
+	return fmt.Sprintf("build.%d.plan-sha256.%x.again.%d", buildID, sha256.Sum256([]byte(planID)), readmission)
+}
