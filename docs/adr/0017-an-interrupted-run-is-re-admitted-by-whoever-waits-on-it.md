@@ -241,6 +241,12 @@ whoever admitted it and waits on it admits another Run in its place: a
       leaves its child running by design. A web that drains meanwhile
       leaves the build started, and the next web reads the record again;
       that holds for an aborted build too.
+      It holds as well for a build the web finishes without running a
+      step, because its plan cannot be made into steps or its variables
+      cannot be resolved (after a restart, say): the build's record of lost
+      runs exists before either of those finishes, so a child that ended
+      saying the word is heard and the row is told before the build is
+      errored.
       One that was not seen to end in the two minutes says nothing. A
       build that ends any way but by an interruption then writes the word
       on its row, the one thing its Run reads of it whatever it ends as (a

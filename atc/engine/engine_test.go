@@ -2729,6 +2729,25 @@ var _ = Describe("Engine", func() {
 								Expect(recorder.events).To(HaveLen(1))
 								Expect(recorder.events[0].EventType()).To(Equal(event.EventTypeError))
 							})
+
+							// A web that restarted finds the build's plan or its variables
+							// unusable and finishes the build without running a step. The
+							// port's record still names the child a step of the run before
+							// asked to stop, and what that child said as it ended.
+							Context("and a child run a step asked to stop before the restart ended saying a lost run of it may be alive", func() {
+								BeforeEach(func() {
+									childRuns = &scriptedChildRuns{children: []exec.ChildRunStatus{{
+										RunID: 42, Number: 7, Status: atc.RunStatusAborted, CancellationRequested: true,
+										Interruption: &atc.RunInterruption{Reason: "node_lost", Node: "spot-1", EndedOtherwise: true, LostRunMayBeAlive: true},
+									}}}
+								})
+
+								It("finishes the build errored and says on its row that a lost run of it may be alive", func() {
+									Expect(realBuild.Reload()).To(BeTrue())
+									Expect(realBuild.Status()).To(Equal(db.BuildStatusErrored))
+									Expect(realBuild.LostRunMayBeAlive()).To(BeTrue())
+								})
+							})
 						})
 					})
 
@@ -2747,6 +2766,25 @@ var _ = Describe("Engine", func() {
 						It("saves an error event", func() {
 							Expect(recorder.events).To(HaveLen(1))
 							Expect(recorder.events[0].EventType()).To(Equal(event.EventTypeError))
+						})
+
+						// A web that restarted finds the build's plan or its variables
+						// unusable and finishes the build without running a step. The
+						// port's record still names the child a step of the run before
+						// asked to stop, and what that child said as it ended.
+						Context("and a child run a step asked to stop before the restart ended saying a lost run of it may be alive", func() {
+							BeforeEach(func() {
+								childRuns = &scriptedChildRuns{children: []exec.ChildRunStatus{{
+									RunID: 42, Number: 7, Status: atc.RunStatusAborted, CancellationRequested: true,
+									Interruption: &atc.RunInterruption{Reason: "node_lost", Node: "spot-1", EndedOtherwise: true, LostRunMayBeAlive: true},
+								}}}
+							})
+
+							It("finishes the build errored and says on its row that a lost run of it may be alive", func() {
+								Expect(realBuild.Reload()).To(BeTrue())
+								Expect(realBuild.Status()).To(Equal(db.BuildStatusErrored))
+								Expect(realBuild.LostRunMayBeAlive()).To(BeTrue())
+							})
 						})
 					})
 				})

@@ -240,6 +240,20 @@ func (b *engineBuild) Run(ctx context.Context) {
 	ctx, span := tracing.StartSpanFollowing(ctx, b.build, "build", b.build.TracingAttrs())
 	defer span.End()
 
+	// The build's record of lost runs exists before anything can finish the
+	// build, the two finishes below that run no step included: a finish
+	// hears what the child runs of the build's calls said as they ended
+	// (hearStoppedChildRuns), and a record that was not there yet took the
+	// word and kept nothing.
+	//
+	// The build's row is told as soon as a step, or a finish, says the
+	// build leaves a lost run that may be alive, not with the build's
+	// status: the word is the build's whatever it ends as, and whoever
+	// finishes it (ADR-0017). A write that failed is made again until it
+	// lands, and as the build ends.
+	ctx, b.lostRuns = exec.WithLostRuns(ctx)
+	b.lostRuns.OnMayBeAlive(func() { b.noteLostRunMayBeAlive(logger) })
+
 	stepper, err := b.builder.StepperForBuild(b.build)
 	if err != nil {
 		logger.Error("failed-to-construct-build-stepper", err)
@@ -269,12 +283,6 @@ func (b *engineBuild) Run(ctx context.Context) {
 	}
 	defer b.clearRunState()
 	b.state = state
-	ctx, b.lostRuns = exec.WithLostRuns(ctx)
-	// The build's row is told as soon as a step says it leaves a lost run
-	// that may be alive, not with the build's status: the word is the
-	// build's whatever it ends as, and whoever finishes it (ADR-0017). A
-	// write that failed is made again until it lands, and as the build ends.
-	b.lostRuns.OnMayBeAlive(func() { b.noteLostRunMayBeAlive(logger) })
 	// What a run of the build before this one said is the build's too: the
 	// engine's own record ends with the web, and a plan that is run again
 	// may find nothing of what the run before it could not show dead. A
