@@ -381,6 +381,45 @@ var _ = Describe("The landing queue's gates", func() {
 			_, err = factory.Eject(ctx, queue.ID, "no-such-entry", "alice", "")
 			Expect(err).To(MatchError(db.ErrLandingEntryNotFound))
 		})
+
+		// A land Run that was interrupted is held: the intent stays landing with
+		// no land Run, and the queue is paused telling a person to eject the
+		// entry if the trunk already holds it. No push is under way, so that
+		// eject is not the one refused above.
+		It("An entry held after its land Run, with no land Run admitted, is ejected, and the queue it paused resumes", func() {
+			recordGates()
+			landRun := newRun()
+			landing := openIntents()[0]
+			inTx(func(tx db.Tx) {
+				Expect(factory.RecordLand(ctx, tx, landing, landRun)).To(BeTrue())
+			})
+			landing = openIntents()[0]
+			inTx(func(tx db.Tx) {
+				held, err := factory.HoldLand(ctx, tx, landing, "land Run 7 was lost with node spot-1")
+				Expect(err).NotTo(HaveOccurred())
+				Expect(held).To(BeTrue())
+			})
+			stale := openIntents()[0]
+			Expect(stale.LandRunID).To(BeNil())
+
+			ejection, err := factory.Eject(ctx, queue.ID, "fix-1", "alice", "core already holds it")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(ejection.CancelledRuns).NotTo(ContainElement(landRun))
+			Expect(ejection.Resumed).To(BeTrue())
+			Expect(cancelRequestedBy(landRun)).To(BeEmpty())
+			Expect(openIntents()).To(BeEmpty())
+			Expect(status().Entries[0].State).To(Equal(atc.LandingEntryEjected))
+			reloadQueue()
+			Expect(queue.Paused).To(BeFalse())
+
+			By("an engine pass that read the candidate before the eject records no land Run for it")
+			next := newRun()
+			inTx(func(tx db.Tx) {
+				recorded, err := factory.RecordLand(ctx, tx, stale, next)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(recorded).To(BeFalse())
+			})
+		})
 	})
 
 	It("A candidate's gates go with its intent when the compose Run is deleted", func() {

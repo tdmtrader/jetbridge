@@ -46,6 +46,9 @@ type LandingEntryRow struct {
 	SettleReason string
 	ComposeRunID *int
 	LandRunID    *int
+	// ComposeInterruptions counts the compose Runs admitted for the entry in
+	// place of interrupted ones (ADR-0017).
+	ComposeInterruptions int
 }
 
 // LandingIntent is one row of landing_intents: a candidate from its compose
@@ -89,6 +92,9 @@ type LandingQueueFactory interface {
 	EjectEntry(context.Context, Tx, LandingIntent, string) (bool, error)
 	Recompose(context.Context, Tx, LandingIntent, string) (bool, error)
 	FailLand(context.Context, Tx, LandingIntent, string) (bool, error)
+	ReadmitCompose(context.Context, Tx, LandingIntent, string) (bool, error)
+	HoldCompose(context.Context, Tx, LandingIntent, string) (bool, error)
+	HoldLand(context.Context, Tx, LandingIntent, string) (bool, error)
 
 	Gates(context.Context, int) ([]LandingGateRow, error)
 	RecordGates(context.Context, Tx, LandingIntent, []LandingGateAdmission) (bool, error)
@@ -96,6 +102,7 @@ type LandingQueueFactory interface {
 	PassGate(context.Context, Tx, LandingGateRow) (bool, error)
 	FailGate(context.Context, Tx, LandingGateRow, string) (bool, error)
 	RetryGate(context.Context, Tx, LandingGateRow, string) (bool, error)
+	ReadmitGate(context.Context, Tx, LandingGateRow, string) (bool, error)
 	HoldGate(context.Context, Tx, LandingIntent, LandingGateRow, string) (bool, error)
 	Resume(context.Context, int) (bool, error)
 	Eject(ctx context.Context, queueID int, entryID, requester, reason string) (LandingEjection, error)
@@ -112,8 +119,11 @@ type LandingGateRow struct {
 	RunID      *int
 	Attempts   int
 	NoVerdicts int
-	Verdict    atc.LandingGateVerdict
-	LastError  string
+	// Interruptions counts the gate's Runs that were interrupted and had
+	// another Run admitted in their place.
+	Interruptions int
+	Verdict       atc.LandingGateVerdict
+	LastError     string
 	// Overdue is whether the current Run was admitted longer than Wait ago,
 	// by the database's clock.
 	Overdue bool
@@ -225,13 +235,13 @@ func (f *landingQueueFactory) Submit(ctx context.Context, queueID int, sub atc.L
 	return false, nil
 }
 
-var landingEntriesQuery = psql.Select("id", "queue_id", "entry_id", "commit", "state", "submitted_by", "submitted_at", "settled_at", "settle_reason", "compose_run_id", "land_run_id").From("landing_entries")
+var landingEntriesQuery = psql.Select("id", "queue_id", "entry_id", "commit", "state", "submitted_by", "submitted_at", "settled_at", "settle_reason", "compose_run_id", "land_run_id", "compose_interruptions").From("landing_entries")
 
 func scanLandingEntry(row scannable) (LandingEntryRow, error) {
 	var entry LandingEntryRow
 	var settledAt sql.NullTime
 	var compose, land sql.NullInt64
-	err := row.Scan(&entry.ID, &entry.QueueID, &entry.EntryID, &entry.Commit, &entry.State, &entry.SubmittedBy, &entry.SubmittedAt, &settledAt, &entry.SettleReason, &compose, &land)
+	err := row.Scan(&entry.ID, &entry.QueueID, &entry.EntryID, &entry.Commit, &entry.State, &entry.SubmittedBy, &entry.SubmittedAt, &settledAt, &entry.SettleReason, &compose, &land, &entry.ComposeInterruptions)
 	if err != nil {
 		return LandingEntryRow{}, err
 	}
@@ -403,6 +413,52 @@ func (f *landingQueueFactory) FailLand(ctx context.Context, tx Tx, intent Landin
 	return n == 1, err
 }
 
+// ReadmitCompose discards a candidate whose compose Run was interrupted --
+// lost with a node, and for no other reason -- and queues the entry again, so
+// the next pass composes it: another compose Run in place of the lost one. It
+// counts against the entry's compose interruptions.
+func (f *landingQueueFactory) ReadmitCompose(ctx context.Context, tx Tx, intent LandingIntent, reason string) (bool, error) {
+	settled, err := f.settle(ctx, tx, intent, atc.LandingEntryQueued, reason, false)
+	if err != nil || !settled {
+		return settled, err
+	}
+	_, err = psql.Update("landing_entries").Set("compose_interruptions", sq.Expr("compose_interruptions + 1")).
+		Where(sq.Eq{"id": intent.EntryRowID}).RunWith(tx).ExecContext(ctx)
+	return err == nil, err
+}
+
+// HoldCompose discards a candidate whose interrupted compose Run left a lost
+// run that may be alive, queues the entry again and pauses the queue naming
+// it: nothing is composed beside that command until a person resumes the
+// queue. The entry's compose interruptions are left as they are.
+func (f *landingQueueFactory) HoldCompose(ctx context.Context, tx Tx, intent LandingIntent, reason string) (bool, error) {
+	settled, err := f.settle(ctx, tx, intent, atc.LandingEntryQueued, reason, false)
+	if err != nil || !settled {
+		return settled, err
+	}
+	return f.pause(ctx, tx, intent.QueueID, reason)
+}
+
+// HoldLand records a land Run that was interrupted and pauses the queue
+// naming it. The land Run may have moved the trunk before it was lost, and a
+// land Run admitted in its place cannot tell that from a trunk that moved
+// under it, so none is admitted until a person has looked and resumed the
+// queue. The intent is freed for another land Run of the same candidate, as
+// FailLand frees it, which the resumed queue admits.
+func (f *landingQueueFactory) HoldLand(ctx context.Context, tx Tx, intent LandingIntent, reason string) (bool, error) {
+	held, err := f.FailLand(ctx, tx, intent, reason)
+	if err != nil || !held {
+		return held, err
+	}
+	return f.pause(ctx, tx, intent.QueueID, reason)
+}
+
+func (f *landingQueueFactory) pause(ctx context.Context, tx Tx, queueID int, reason string) (bool, error) {
+	_, err := psql.Update("landing_queues").Set("paused", true).Set("pause_reason", reason).Set("updated_at", sq.Expr("now()")).
+		Where(sq.Eq{"id": queueID}).RunWith(tx).ExecContext(ctx)
+	return err == nil, err
+}
+
 // Status is the queue as fly prints it: every entry with its Runs' numbers,
 // and the open intent's count of land Runs that did not land.
 func (f *landingQueueFactory) Status(ctx context.Context, queue LandingQueue) (atc.LandingQueueStatus, error) {
@@ -454,7 +510,8 @@ var ErrLandingEntryNotFound = errors.New("landing entry not found")
 var ErrLandingEntrySettled = errors.New("landing entry is already settled")
 
 // ErrLandingEntryLanding means the entry's land Run is admitted: it may push
-// the trunk at any moment, so ejecting it now could not stop the landing.
+// the trunk at any moment, so ejecting it now could not stop the landing. It
+// is not said of an entry between land Runs.
 var ErrLandingEntryLanding = errors.New("landing entry is landing")
 
 // LandingEjection is what ejecting an entry by hand did.
@@ -471,7 +528,10 @@ type LandingEjection struct {
 // compose or pending gate Runs are asked to stop, and a queue paused on one
 // of its gates resumes when no other open candidate holds it, so a candidate
 // whose gate can never give a verdict leaves the queue without a database
-// edit. An entry whose land Run is admitted is refused (ErrLandingEntryLanding).
+// edit. An entry whose land Run is admitted is refused (ErrLandingEntryLanding);
+// one that is landing with no land Run admitted -- its last one did not land,
+// or was interrupted and the queue is paused on it (HoldLand) -- is ejected,
+// and the queue it paused resumes.
 func (f *landingQueueFactory) Eject(ctx context.Context, queueID int, entryID, requester, reason string) (LandingEjection, error) {
 	reason = TruncateRunCancellationReason(reason)
 	// The entry can move under us between the read and the write (the engine
@@ -529,7 +589,14 @@ func (f *landingQueueFactory) ejectOnce(ctx context.Context, queueID int, entryI
 	if err != nil {
 		return LandingEjection{}, false, err
 	}
-	if intent.State == LandingIntentLanding {
+	// A landing intent with a land Run may be pushing the trunk. One with
+	// none is between land Runs: the last one did not land and was recorded
+	// (FailLand), or was interrupted and the queue is paused on it
+	// (HoldLand) telling a person to eject the entry if the trunk already
+	// holds it. Nothing of it is running, the intent is locked here, and a
+	// pass that read it before this records no land Run for it
+	// (RecordLand), so it is ejected like any other open candidate.
+	if intent.State == LandingIntentLanding && intent.LandRunID != nil {
 		return LandingEjection{}, false, ErrLandingEntryLanding
 	}
 
