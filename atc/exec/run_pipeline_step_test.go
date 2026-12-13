@@ -128,6 +128,7 @@ var _ = Describe("RunPipelineStep", func() {
 		planID = "58"
 
 		observeInterval time.Duration
+		lostRuns        *exec.LostRuns
 	)
 
 	BeforeEach(func() {
@@ -137,6 +138,7 @@ var _ = Describe("RunPipelineStep", func() {
 		testLogger = lagertest.NewTestLogger("run-pipeline-action-test")
 		ctx, cancel = context.WithCancel(context.Background())
 		ctx = lagerctx.NewContext(ctx, testLogger)
+		ctx, lostRuns = exec.WithLostRuns(ctx)
 
 		fixture = useExecDB()
 		currentTeam, currentPipeline, currentJob, realBuild = createExecJobBuild(
@@ -363,6 +365,34 @@ var _ = Describe("RunPipelineStep", func() {
 					Expect(errors.Is(stepErr, context.Canceled)).To(BeTrue())
 					Expect(execBuildLog(fixture, realBuild, event.OriginSourceStderr)).To(Equal(
 						"failed to cancel run #7\n"))
+				})
+			})
+
+			// The wait is cut short by more than an abort: a `timeout` over
+			// the step, a sibling that failed in a fail-fast in_parallel. A
+			// child that was asked to stop and is still stopping is not a
+			// lost run, however long it takes: the build is told nothing of
+			// it. It is left for the build to ask after before it finishes
+			// (ADR-0017).
+			Context("and the child, asked to stop, has not ended", func() {
+				It("tells the build of no lost run, and does not wait for the child", func() {
+					Expect(errors.Is(stepErr, context.Canceled)).To(BeTrue())
+					Expect(lostRuns.MayBeAlive()).To(BeFalse())
+					Expect(scriptedPort.observations).To(HaveLen(2), "nothing was observed after the wait was cut short")
+					Expect(execBuildLog(fixture, realBuild, event.OriginSourceStderr)).To(BeEmpty())
+				})
+
+				It("leaves the child for the build to ask after", func() {
+					left := lostRuns.StoppedChildRuns()
+					Expect(left).To(HaveLen(1))
+					Expect(left[0].RunID).To(Equal(42))
+					Expect(left[0].Number).To(Equal(7))
+
+					scriptedPort.statuses = []exec.ChildRunStatus{childStatus(atc.RunStatusAborted)}
+					status, err := left[0].Observe(context.Background())
+					Expect(err).NotTo(HaveOccurred())
+					Expect(status.Status).To(Equal(atc.RunStatusAborted))
+					Expect(scriptedPort.observations[len(scriptedPort.observations)-1].Principal).To(Equal(scriptedPort.observations[0].Principal))
 				})
 			})
 		})
