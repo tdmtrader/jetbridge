@@ -335,7 +335,16 @@ whoever admitted it and waits on it admits another Run in its place: a
   from zero at the port, but the budget is the step's: the Runs admitted in
   place of interrupted ones are counted across the attempts, in the build's
   memory, and rebuilt by a web that restarts as it runs the attempts again
-  in order. An attempt made after the budget is spent gets
+  in order. That memory alone can hold fewer than were spent: an attempt
+  run again is not always run to its end (a step beside it that fails fast,
+  or a timeout, cuts it short before it has followed its Runs again), and
+  the attempt after it would then be given the two again. So the port says,
+  with every Run it answers a call with, how many Runs its record holds
+  that the step's earlier calls were given in place of interrupted ones
+  (`exec.ChildRun.EarlierReadmissions`: the iterations after the first of
+  each call named in `After`), and the step keeps the budget by whichever
+  is more, that plus its own call's or the build's memory. An attempt made
+  after the budget is spent gets
   its one child and none in place of an interrupted one. The count is one
   step's and no other's: two `run_pipeline` steps under the same
   `attempts:` are told apart by where each one's plan is among its

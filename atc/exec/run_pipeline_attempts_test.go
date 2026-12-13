@@ -30,6 +30,10 @@ type attemptsPort struct {
 	// how many runs each has of its own: the port admits no more for them.
 	superseded map[atc.PlanID]int
 
+	// readmitted is what the port's record says the earlier attempts of
+	// each attempt's step admitted in place of interrupted ones.
+	readmitted map[atc.PlanID]int
+
 	admitted []string
 	runs     []exec.ChildRunStatus
 	// requests is every call that was given a run.
@@ -50,7 +54,7 @@ func (p *attemptsPort) AdmitChildRun(_ context.Context, request exec.ChildRunReq
 	p.admitted = append(p.admitted, string(request.PlanID))
 	p.requests = append(p.requests, request)
 	p.runs = append(p.runs, ends[request.Readmission])
-	return exec.ChildRun{RunID: len(p.runs), Number: len(p.runs)}, nil
+	return exec.ChildRun{RunID: len(p.runs), Number: len(p.runs), EarlierReadmissions: p.readmitted[request.PlanID]}, nil
 }
 
 func (p *attemptsPort) ObserveChildRun(_ context.Context, observation exec.ChildRunObservation) (exec.ChildRunStatus, error) {
@@ -250,6 +254,26 @@ var _ = Describe("attempts over a waited run_pipeline step", func() {
 		It("gives the next attempt its one child and none in place of an interrupted one: the budget is the step's", func() {
 			Expect(stepErr).NotTo(HaveOccurred())
 			Expect(port.admitted).To(Equal([]string{"first", "first", "first", "second", "third"}))
+			Expect(stepOk).To(BeTrue())
+		})
+	})
+
+	// The count is the build's memory, rebuilt by a web that restarted as it
+	// runs the attempts again. An attempt that is cut short before it has
+	// followed its runs again -- a step beside it that fails fast, a timeout
+	// -- counts nothing here. The port's record of the earlier calls has
+	// them all the same, and is what the step goes by.
+	Context("when a web that restarted did not follow again the Runs the first attempt spent, and the port's record has them", func() {
+		BeforeEach(func() {
+			port.ends["first"] = []exec.ChildRunStatus{{Status: atc.RunStatusFailed}}
+			port.ends["second"] = []exec.ChildRunStatus{interrupted(), succeeded}
+			port.ends["third"] = []exec.ChildRunStatus{succeeded}
+			port.readmitted = map[atc.PlanID]int{"second": 2, "third": 2}
+		})
+
+		It("admits none in place of the second attempt's interrupted Run: the budget is the step's whichever web counts", func() {
+			Expect(stepErr).NotTo(HaveOccurred())
+			Expect(port.admitted).To(Equal([]string{"first", "second", "third"}))
 			Expect(stepOk).To(BeTrue())
 		})
 	})

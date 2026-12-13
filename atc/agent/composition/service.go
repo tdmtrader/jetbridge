@@ -85,6 +85,13 @@ type Result struct {
 	// admitted: a later call of the same step already has a Run. Nothing
 	// else of the Result is set.
 	Superseded bool
+
+	// EarlierReadmissions is how many Runs the calls in the request's After
+	// were given in place of interrupted ones: every iteration of each
+	// after its first. It is set on every answer but one that names an
+	// Earlier Run, and is the record a caller's budget for the step is
+	// kept by across webs.
+	EarlierReadmissions int
 }
 
 // Service admits child runs through the port.
@@ -114,6 +121,45 @@ func NewService(admitter runs.Admitter) *Service {
 // The digest is compared, never keyed on. A replay whose digest moved is a
 // typed conflict, returned before commit, so nothing is recorded.
 func (s *Service) Admit(ctx context.Context, req Request) (Result, error) {
+	// Read before anything is admitted, so a reading that fails admits
+	// nothing: the earlier calls are of attempts that have ended, and what
+	// is read does not move.
+	var readmissions int
+	if len(req.After) > 0 {
+		var err error
+		if readmissions, err = s.earlierReadmissions(ctx, req); err != nil {
+			return Result{}, err
+		}
+	}
+	result, err := s.admit(ctx, req)
+	if err != nil || result.Earlier != nil {
+		return result, err
+	}
+	result.EarlierReadmissions = readmissions
+	return result, nil
+}
+
+func (s *Service) earlierReadmissions(ctx context.Context, req Request) (int, error) {
+	tx, err := s.admitter.Begin(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+
+	plans := make([]string, len(req.After))
+	for i, plan := range req.After {
+		plans[i] = string(plan)
+	}
+	var readmissions int
+	err = tx.QueryRowContext(ctx, `
+		SELECT count(*) FROM composition_iterations i
+		JOIN composition_calls c ON c.id = i.call_id
+		WHERE c.build_id = $1 AND c.plan_id = ANY($2) AND i.ordinal > 1
+	`, req.BuildID, pq.Array(plans)).Scan(&readmissions)
+	return readmissions, err
+}
+
+func (s *Service) admit(ctx context.Context, req Request) (Result, error) {
 	// One child of a step runs at a time, across its attempts too. The rule
 	// is kept here, from the calls this package recorded, so it holds
 	// whichever web asks and however often the build's plan is run again: a

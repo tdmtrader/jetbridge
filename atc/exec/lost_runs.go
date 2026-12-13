@@ -346,7 +346,10 @@ func (l *LostRuns) askEarlierPods(ctx context.Context, under []atc.PlanID, befor
 // the same place in every attempt.
 //
 // It is rebuilt, not stored: a web that restarted runs the attempts again in
-// order, each re-attaches to the runs it had, and counts them here again. The
+// order, each re-attaches to the runs it had, and counts them here again. An
+// attempt that is cut short before it has followed its runs again counts
+// fewer than it spent, so the step also goes by the port's record of its
+// earlier calls (ChildRun.EarlierReadmissions) and keeps the larger. The
 // attempts of one step run one after another, so the count a step reads does
 // not depend on the order its siblings are replayed in.
 type childReadmissions struct {

@@ -121,6 +121,8 @@ func (a childRunAdmitter) AdmitChildRun(ctx context.Context, req exec.ChildRunRe
 		Replayed:   result.Replayed,
 		Absent:     result.Absent,
 		Superseded: result.Superseded,
+
+		EarlierReadmissions: result.EarlierReadmissions,
 	}, nil
 }
 

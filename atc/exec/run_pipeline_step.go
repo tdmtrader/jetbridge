@@ -161,6 +161,13 @@ func (step *RunPipelineStep) run(ctx context.Context, state RunState, delegate R
 		// inPlace counts and says, once the port has answered with a run,
 		// that it is one admitted in place of an interrupted one.
 		inPlace func()
+		// earlierSpent is what the port's record says the earlier attempts
+		// of the step admitted in place of interrupted ones. The shared
+		// count is this web's memory, and holds fewer when an earlier
+		// attempt was cut short before it followed its runs again (a web
+		// that restarted, and a step beside it that failed fast): the
+		// budget is kept by whichever says more.
+		earlierSpent int
 	)
 	// Only a call that waits is ordered among the attempts of its step: it
 	// is held for an earlier attempt's child and gives way to a later one's.
@@ -274,6 +281,8 @@ func (step *RunPipelineStep) run(ctx context.Context, state RunState, delegate R
 			return false, err
 		}
 
+		earlierSpent = max(earlierSpent, admitted.EarlierReadmissions)
+
 		if inPlace != nil {
 			inPlace()
 			inPlace = nil
@@ -352,7 +361,7 @@ func (step *RunPipelineStep) run(ctx context.Context, state RunState, delegate R
 					admitted.Number, child.Status, lost.NotRepeated)
 			}
 		case lost.Interrupted() && child.Status == atc.RunStatusErrored:
-			spent := shared.spent(step.planID, readmission)
+			spent := max(shared.spent(step.planID, readmission), earlierSpent+readmission)
 			why := step.notReadmitted(*lost)
 			if why == "" && spent < atc.InterruptedRunReadmissions {
 				// Counted and said once the port has admitted it, or found

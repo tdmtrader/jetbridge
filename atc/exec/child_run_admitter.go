@@ -104,6 +104,12 @@ type ChildRunRequest struct {
 //
 // Superseded answers a request with Before for which nothing was admitted: a
 // later call of the step already has a run.
+//
+// EarlierReadmissions is how many runs the calls the request named as After
+// were given in place of interrupted ones, by the port's own record of them.
+// It is what the step's budget goes by when the build's memory holds fewer:
+// a web that restarted counts an earlier attempt's runs only as that attempt
+// follows them again, and an attempt cut short follows none.
 type ChildRun struct {
 	RunID      int
 	Number     int
@@ -111,6 +117,8 @@ type ChildRun struct {
 	Absent     bool
 	Earlier    *ChildRunStatus
 	Superseded bool
+
+	EarlierReadmissions int
 }
 
 // ChildRunObservation is a step asking after the child run it admitted, as

@@ -119,6 +119,36 @@ var _ = Describe("admitting a child run", func() {
 			Expect(countOf("SELECT count(*) FROM pipeline_runs")).To(Equal(1))
 		})
 
+		// The step's budget of Runs in place of interrupted ones is one
+		// across its attempts, and a web that restarted may not have
+		// counted an earlier attempt's: this record is what it goes by.
+		It("says how many Runs the earlier calls were given in place of interrupted ones", func() {
+			first, err := service.Admit(ctx, req)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(first.EarlierReadmissions).To(BeZero())
+			ended(first.RunID, "errored", nil)
+			again := req
+			again.Readmission = 1
+			second, err := service.Admit(ctx, again)
+			Expect(err).NotTo(HaveOccurred())
+			ended(second.RunID, "errored", nil)
+			again.Readmission = 2
+			third, err := service.Admit(ctx, again)
+			Expect(err).NotTo(HaveOccurred())
+			ended(third.RunID, "errored", nil)
+
+			admitted, err := service.Admit(ctx, later)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(admitted.RunID).NotTo(BeZero())
+			Expect(admitted.EarlierReadmissions).To(Equal(2))
+
+			By("re-attaching says the same")
+			replayed, err := service.Admit(ctx, later)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(replayed.Replayed).To(BeTrue())
+			Expect(replayed.EarlierReadmissions).To(Equal(2))
+		})
+
 		It("re-attaches to its own Run whatever the earlier ones say", func() {
 			_, err := service.Admit(ctx, req)
 			Expect(err).NotTo(HaveOccurred())
