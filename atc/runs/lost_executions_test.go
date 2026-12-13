@@ -22,24 +22,37 @@ import (
 // lostPlane is the cluster and the node plane as LostExecutions sees them.
 // Each answer is a function so that a spec can change it between asks.
 type lostPlane struct {
-	pods       func() (runtime.ExecutionPods, error)
-	classify   func() (executioncontrol.ClassifyResult, error)
-	start      func() (executioncontrol.Acknowledgement, error)
-	recover    func() (executioncontrol.ClassifyResult, error)
-	podsAsked  int
-	askedPod   executioncontrol.PodUID
-	askedLabel string
-	classified int
+	pods     func() (runtime.ExecutionPods, error)
+	classify func() (executioncontrol.ClassifyResult, error)
+	start    func() (executioncontrol.Acknowledgement, error)
+	recover  func() (executioncontrol.ClassifyResult, error)
+	// podsStall and ledgerStalls make the request hang until the context
+	// it was given ends, as one to an API server or a node that accepted a
+	// connection and never answers does.
+	podsStall    bool
+	ledgerStalls bool
+	podsAsked    int
+	askedPod     executioncontrol.PodUID
+	askedLabel   string
+	classified   int
 }
 
-func (p *lostPlane) ExecutionPods(_ context.Context, handle, _, _ string, started executioncontrol.PodUID) (runtime.ExecutionPods, error) {
+func (p *lostPlane) ExecutionPods(ctx context.Context, handle, _, _ string, started executioncontrol.PodUID) (runtime.ExecutionPods, error) {
 	p.podsAsked++
 	p.askedPod, p.askedLabel = started, handle
+	if p.podsStall {
+		<-ctx.Done()
+		return runtime.ExecutionPods{}, ctx.Err()
+	}
 	return p.pods()
 }
 
-func (p *lostPlane) ClassifyExecution(context.Context, string, string, executioncontrol.Identity) (executioncontrol.ClassifyResult, error) {
+func (p *lostPlane) ClassifyExecution(ctx context.Context, _, _ string, _ executioncontrol.Identity) (executioncontrol.ClassifyResult, error) {
 	p.classified++
+	if p.ledgerStalls {
+		<-ctx.Done()
+		return executioncontrol.ClassifyResult{}, ctx.Err()
+	}
 	return p.classify()
 }
 
@@ -392,6 +405,54 @@ var _ = Describe("Closing a lost exact execution", func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(closed.Open).To(Equal(1))
 			Expect(closure()).To(BeEmpty())
+		})
+	})
+
+	// The grace bounds the asking, not only the time between asks: a
+	// request that never returns is given what is left of it.
+	Context("when a request it makes never answers", func() {
+		BeforeEach(retainStart)
+
+		closeWithin := func(limit time.Duration) runs.ClosedLostExecutions {
+			GinkgoHelper()
+			done := make(chan runs.ClosedLostExecutions, 1)
+			go func() {
+				defer GinkgoRecover()
+				closed, err := lost.CloseLost(ctx, build.ID())
+				Expect(err).NotTo(HaveOccurred())
+				done <- closed
+			}()
+			var closed runs.ClosedLostExecutions
+			Eventually(done, limit).Should(Receive(&closed), "the asking outlived its grace on a request that never answered")
+			return closed
+		}
+
+		It("stops asking Kubernetes about the pod when the grace has passed, and decides nothing", func() {
+			plane.podsStall = true
+
+			closed := closeWithin(5 * time.Second)
+			Expect(closed.Open).To(Equal(1))
+			Expect(closure()).To(BeEmpty())
+		})
+
+		It("stops asking the ledger of a dead pod's node when the grace has passed, and closes the execution as lost", func() {
+			plane.pods = shows(runtime.ExecutionPods{Dead: true, Interruption: deleted})
+			plane.ledgerStalls = true
+
+			closed := closeWithin(5 * time.Second)
+			Expect(closed.Lost).To(HaveLen(1))
+			Expect(closed.Lost[0].PodKnownDead).To(BeTrue())
+			Expect(closed.Lost[0].Ledger).To(ContainSubstring("did not answer"))
+			Expect(closure()).To(Equal("lost"), "the closure is recorded under a context of its own")
+		})
+
+		It("stops asking the ledger of a node whose pod is still being taken, and closes the execution with its pod not shown dead", func() {
+			plane.pods = shows(runtime.ExecutionPods{Taken: true, Interruption: deleted})
+			plane.ledgerStalls = true
+
+			closed := closeWithin(5 * time.Second)
+			Expect(closed.Lost).To(HaveLen(1))
+			Expect(closed.Lost[0].PodKnownDead).To(BeFalse())
 		})
 	})
 

@@ -31,6 +31,10 @@ type LostExecutionSource interface {
 // gives a lost run's pod (ADR-0015).
 const LostExecutionGrace = 2 * time.Minute
 
+// lostExecutionProbeFloor is the least time one ask of Kubernetes or of a
+// node is given, when less than that is left of the grace.
+const lostExecutionProbeFloor = 10 * time.Second
+
 // LostExecutions decides, for a Run build that ended while an exact
 // execution of it had no closure, whether that execution is lost, and closes
 // it as lost when it is (ADR-0017). It holds nothing in memory: every answer
@@ -129,6 +133,21 @@ func (s *LostExecutions) close(ctx context.Context, e db.OpenRunExecution) (lost
 			return nil
 		}
 	}
+	// Every ask of Kubernetes and of the node is given what is left of the
+	// grace and no more, so that a request that never answers cannot hold
+	// the build past it: it comes back as no answer, which the rule below
+	// already has a place for. An ask made as the grace runs out, or after
+	// it, still gets a little time of its own. What is decided is recorded
+	// under the caller's context, not a probe's.
+	probe := func() (context.Context, context.CancelFunc) {
+		least := min(grace, lostExecutionProbeFloor)
+		return context.WithTimeout(ctx, max(time.Until(deadline), least))
+	}
+	askLedger := func() (*executioncontrol.Acknowledgement, executioncontrol.Classification, error) {
+		asking, done := probe()
+		defer done()
+		return s.askLedger(asking, e)
+	}
 	var started executioncontrol.PodUID
 	if e.Start != nil {
 		started = e.Start.PodUID
@@ -153,7 +172,9 @@ func (s *LostExecutions) close(ctx context.Context, e db.OpenRunExecution) (lost
 	}
 
 	for {
-		pods, err := s.Source.ExecutionPods(ctx, e.Handle, a.NodeName, a.NodeUID, started)
+		asking, done := probe()
+		pods, err := s.Source.ExecutionPods(asking, e.Handle, a.NodeName, a.NodeUID, started)
+		done()
 		if err != nil {
 			// Kubernetes did not answer. Nothing is decided on no answer.
 			if time.Now().After(deadline) {
@@ -179,7 +200,7 @@ func (s *LostExecutions) close(ctx context.Context, e db.OpenRunExecution) (lost
 				// once, before anything is called lost. An outcome there is
 				// the execution's and is retained. Anything else leaves it
 				// what it was: lost, with its pod not shown dead.
-				outcome, answer, err := s.askLedger(ctx, e)
+				outcome, answer, err := askLedger()
 				switch {
 				case err != nil:
 					return record(pods, false, fmt.Sprintf("%s, and the ledger on node %s did not answer: %v", waited, a.NodeName, err))
@@ -201,7 +222,7 @@ func (s *LostExecutions) close(ctx context.Context, e db.OpenRunExecution) (lost
 			return record(pods, true, "node "+a.NodeName+" is gone, and its ledger with it")
 		}
 
-		outcome, answer, err := s.askLedger(ctx, e)
+		outcome, answer, err := askLedger()
 		switch {
 		case err != nil:
 			if time.Now().After(deadline) {

@@ -405,6 +405,12 @@ execution of the build:
   gate pauses the queue and nothing is admitted in its place. Before, such a
   Run waited out its gate and got the no-verdict retry beside the command.
 
+The two minutes bound the asking itself, not only the time between asks:
+each request to Kubernetes and to the node is given what is left of them
+(ten seconds at least, for one made as they run out), so a request that is
+accepted and never answered comes back as no answer. What is decided is
+recorded under the finish's own context.
+
 A build whose plan ended on nothing but unresolved exact outcomes and
 interruptions (`exec.EndedOnLostExecutions`) is then finished by the
 interruption of the first execution closed as lost. One that also errored
