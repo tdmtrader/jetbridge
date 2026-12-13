@@ -308,10 +308,20 @@ var _ = Describe("an exact execution closed as lost", func() {
 		Expect(build.HasOpenRunExecution()).To(BeFalse())
 	})
 
-	It("does not name, as ended, the plan of an execution closed as lost", func() {
+	It("does not name, as ended, the plan of an execution closed as lost with its pod not shown dead", func() {
 		admit(true)
 		lose(db.LostRunExecution{Interruption: spot, PodKnownDead: false, Ledger: "did not answer"})
 		Expect(build.EndedRunExecutionPlans()).To(BeEmpty())
+	})
+
+	// The closure was written on the pod its command ran in being dead. A
+	// pod of the step that is there afterwards is the pause pod a web made
+	// when it ran the step again, and never ran the command: the start was
+	// retained, and the execution is never started twice.
+	It("names, as ended, the plan of an execution closed as lost with its pod known dead", func() {
+		admit(true)
+		lose(dead)
+		Expect(build.EndedRunExecutionPlans()).To(Equal(map[atc.PlanID]bool{"task-step": true}))
 	})
 
 	It("records that the pod was not shown dead, which the build and its Run then say", func() {

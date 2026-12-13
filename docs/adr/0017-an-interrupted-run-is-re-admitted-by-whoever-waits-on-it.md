@@ -155,8 +155,18 @@ whoever admitted it and waits on it admits another Run in its place: a
     exec step runtime's pause pod outlives its command, and one whose task
     a web recovered after a restart has no exit recorded on it, so it reads
     as running. A closure with an outcome, a stop or as never started says
-    the command ended (`db.Build.EndedRunExecutionPlans`); a closure as
-    lost says nothing of the command, and its pod is asked about.
+    the command ended (`db.Build.EndedRunExecutionPlans`). So does a
+    closure as lost with `pod_known_dead: true`: it was written on the pod
+    the command ran in being terminal or gone, and a pod of that step which
+    is there afterwards is the pause pod a web made when it ran the step
+    again, in which the execution was not started (its start is retained,
+    and a step whose execution is closed as lost makes no pod at all). The
+    closer already reads only the pod the start names
+    (`runtime.ExecutionPods`); asked about here, the replacement pod read
+    as a lost run that may be alive, and a Run whose command was known dead
+    paused its queue instead of being admitted again. A closure as lost
+    with `pod_known_dead: false` says nothing of the command, and its pod
+    is asked about.
   - A Run says `lost_run_may_be_alive` when *any* build of it says so (the
     column, or an interruption's record), when
     any exact execution of it has a lost closure with `pod_known_dead:

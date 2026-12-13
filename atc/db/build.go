@@ -207,9 +207,12 @@ type Build interface {
 	// said to have left such a run: by this run of it or by a web before.
 	LostRunMayBeAlive() (bool, error)
 	// EndedRunExecutionPlans is the plans of the build's exact executions
-	// that are closed with an outcome, a stop or as never started: their
-	// commands are known to have ended. One closed as lost is not among
-	// them.
+	// whose commands are known to have ended: those closed with an outcome,
+	// a stop or as never started, and those closed as lost with the pod
+	// known dead. A pod of such a step that is still there ran no command:
+	// it is the pause pod a web made when it ran the step again, and the
+	// execution was not started in it. One closed as lost with its pod not
+	// shown dead is not among them: its pod is asked about.
 	EndedRunExecutionPlans() (map[atc.PlanID]bool, error)
 	// HasOpenRunExecution reports whether an exact execution of the build
 	// has no closure yet: such a build does not finish (ErrRunExecutionOpen)
@@ -1219,7 +1222,7 @@ func (b *build) HasOpenRunExecution() (bool, error) {
 func (b *build) EndedRunExecutionPlans() (map[atc.PlanID]bool, error) {
 	rows, err := b.conn.Query(`SELECT e.plan_id FROM pipeline_run_executions e
  JOIN pipeline_run_execution_closures c USING(execution_id,execution_fence)
- WHERE e.build_id=$1 AND c.classification<>'lost'`, b.id)
+ WHERE e.build_id=$1 AND (c.classification<>'lost' OR coalesce((c.observation->>'pod_known_dead')::boolean, false))`, b.id)
 	if err != nil {
 		return nil, err
 	}
