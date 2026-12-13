@@ -219,6 +219,11 @@ type RunStatus struct {
 	Run                   Run
 	Status                atc.RunStatus
 	CancellationRequested bool
+	// Interruption is set on an interrupted run: one that ended errored
+	// because step pods were lost with their nodes, and for no other
+	// reason. A consumer that waits on the run reads here whether to admit
+	// another in its place.
+	Interruption *atc.RunInterruption
 }
 
 // Terminal reports whether the run has published its final status.

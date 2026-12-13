@@ -184,6 +184,22 @@ func (step *TaskStep) finishSealed(logger lager.Logger, delegate TaskDelegate) (
 	return true, nil
 }
 
+// finishRecorded ends a task that is run again by the outcome its Run already
+// recorded for it, when the node it ran on can no longer be asked: a failed
+// command is a failed task, whatever became of its node since. Only a failed
+// outcome arrives here as an error that is no interruption
+// (runtime.RecordedOutcomeError); any other error is handed back.
+func (step *TaskStep) finishRecorded(logger lager.Logger, delegate TaskDelegate, err error) (bool, error) {
+	recorded, ok := runtime.RecordedOutcomeOf(err)
+	if _, interrupted := runtime.InterruptionOf(err); !ok || interrupted || recorded.ExitStatus == 0 {
+		return false, err
+	}
+	fmt.Fprintf(delegate.Stderr(), "this task ended with exit status %d before the build was resumed, and node %s it ran on can no longer be asked; not running it again\n",
+		recorded.ExitStatus, recorded.Node)
+	delegate.Finished(logger, ExitStatus(recorded.ExitStatus))
+	return false, nil
+}
+
 func (step *TaskStep) run(ctx context.Context, state RunState, delegate TaskDelegate) (bool, error) {
 	// A Run declaration requires the owning domain's retained-task admission.
 	runTask := step.plan.TaskID != "" || step.plan.RunResult != nil || len(step.plan.RunInputs) > 0
@@ -281,7 +297,7 @@ func (step *TaskStep) run(ctx context.Context, state RunState, delegate TaskDele
 					return step.finishSealed(logger, delegate)
 				}
 			}
-			return false, err
+			return step.finishRecorded(logger, delegate, err)
 		}
 	}
 
@@ -321,7 +337,7 @@ func (step *TaskStep) run(ctx context.Context, state RunState, delegate TaskDele
 
 	container, volumeMounts, err := worker.FindOrCreateContainer(ctx, owner, step.containerMetadata, containerSpec, delegate)
 	if err != nil {
-		return false, err
+		return step.finishRecorded(logger, delegate, err)
 	}
 
 	oteltrace.SpanFromContext(ctx).AddEvent("step.starting")
