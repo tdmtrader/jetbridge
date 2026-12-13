@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/concourse/concourse/atc"
+	"github.com/concourse/concourse/atc/landing"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 )
@@ -231,5 +232,72 @@ var _ = Describe("A queue whose compose or land Run was interrupted", func() {
 			Entry("failed", atc.RunStatusFailed),
 			Entry("aborted", atc.RunStatusAborted),
 		)
+
+		// A land Run can succeed without landing: its verdict says so. One
+		// that succeeded past a step that left a lost run possibly alive
+		// (under a `try`, say) is not followed by anything in its place.
+		Describe("that succeeded beside a lost run that may be alive", func() {
+			var landRun int
+
+			succeedBesideALostRun := func() {
+				GinkgoHelper()
+				landRun = runIDByNumber("landing-land", 1)
+				finishRun(landRun, atc.RunStatusSucceeded, "verdict")
+				body, err := json.Marshal(atc.RunInterruption{
+					Reason: "node_lost", Pod: "task-abc", Node: "spot-1", Job: "work", EndedOtherwise: true, LostRunMayBeAlive: true,
+					NotRepeated: "a lost run of a step of job work could not be shown to have ended, and nothing is run beside a command that may still be running",
+				})
+				Expect(err).NotTo(HaveOccurred())
+				// As finishRun does: the fixture's manifest is not one the
+				// terminal-result check would pass.
+				_, err = dbConn.Exec(`ALTER TABLE pipeline_runs DISABLE TRIGGER run_terminal_result_match`)
+				Expect(err).NotTo(HaveOccurred())
+				defer func() {
+					_, err := dbConn.Exec(`ALTER TABLE pipeline_runs ENABLE TRIGGER run_terminal_result_match`)
+					Expect(err).NotTo(HaveOccurred())
+				}()
+				_, err = dbConn.Exec(`UPDATE pipeline_runs SET interruption = $2 WHERE id = $1`, landRun, body)
+				Expect(err).NotTo(HaveOccurred())
+			}
+			itHolds := func(was string) {
+				GinkgoHelper()
+				pass()
+				pass()
+
+				Expect(runsOf("landing-land")).To(Equal(1), "a land Run was admitted beside a command that may still be running")
+				Expect(runsOf("landing-compose")).To(Equal(1), "the entry was composed again beside a command that may still be running")
+				paused := status()
+				Expect(paused.Paused).To(BeTrue())
+				Expect(paused.PauseReason).To(HavePrefix(fmt.Sprintf("land Run %d %s and may have pushed core", landRun, was)))
+				Expect(paused.PauseReason).To(ContainSubstring("do not resume until its node is known to be gone"))
+				Expect(entry().State).To(Equal(atc.LandingEntryInFlight))
+			}
+
+			It("pauses the queue when its verdict cannot be read", func() {
+				succeedBesideALostRun()
+				itHolds("succeeded with a verdict that could not be read")
+			})
+
+			It("pauses the queue when its verdict is that the landing failed", func() {
+				succeedBesideALostRun()
+				results.verdicts[landRun] = landing.Verdict{Outcome: landing.VerdictFailed, Reason: "push refused"}
+				itHolds("succeeded without landing (failed push refused)")
+			})
+
+			It("pauses the queue and composes nothing when its verdict is that the trunk moved", func() {
+				succeedBesideALostRun()
+				results.verdicts[landRun] = landing.Verdict{Outcome: landing.VerdictMoved}
+				itHolds("succeeded without landing (moved)")
+			})
+
+			It("lands the entry when its verdict is that it landed: nothing is admitted in its place", func() {
+				succeedBesideALostRun()
+				results.verdicts[landRun] = landing.Verdict{Outcome: landing.VerdictLanded, SHA: sha}
+				pass()
+
+				Expect(entry().State).To(Equal(atc.LandingEntryLanded))
+				Expect(status().Paused).To(BeFalse())
+			})
+		})
 	})
 })

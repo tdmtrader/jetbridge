@@ -169,7 +169,10 @@ whoever admitted it and waits on it admits another Run in its place: a
     word; `atc.RunInterruption.Interrupted()` is false for it and
     `MayBeAlive()` true. A Run that *succeeded* with such a build keeps the
     record too and is a succeeded Run to everyone who waits on it: nothing
-    is admitted in a succeeded Run's place.
+    is admitted in a succeeded Run's place. The one waiter that does admit
+    something after a succeeded Run reads the word first: a land Run that
+    succeeded and did not land (the landing queue's compose and land Runs,
+    below).
   - Every waiter holds on it before it reads the status as anything else: a
     gate pauses the queue instead of taking the no-verdict retry (also for a
     gate Run that was aborted); compose pauses the queue instead of ejecting
@@ -660,6 +663,17 @@ capture deadline passes, not two minutes after the loss.
   pauses the queue too, whatever its status: nothing is composed in a
   compose Run's place, and a land Run is not given the land Run a failed land
   gets at once.
+- **A land Run that succeeded did not thereby land.** Its verdict says
+  whether it did, and a verdict of `failed` or `moved`, or one that cannot
+  be read, is followed by more work: another land Run at once, or the entry
+  composed again and its gates and land Run after that. A land Run that
+  succeeded beside a lost run that may be alive (a `try` over the step that
+  left it) and did not land therefore pauses the queue too, before any of
+  those (`landing.Engine.settleLand`). A verdict of `landed` settles the
+  entry as it always did: nothing is admitted in the Run's place. A compose
+  Run or a gate Run that succeeded with the word is a succeeded Run: what
+  follows it (the gates, the land Run) is the next stage of the entry, not a
+  Run in its place, and is admitted as before.
 
 ## What this decision does not close
 

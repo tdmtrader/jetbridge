@@ -220,9 +220,27 @@ func (e *Engine) settleLand(ctx context.Context, queue db.LandingQueue, intent d
 	// verdict that cannot be read is a landing that cannot be proven: it counts
 	// as failed and the candidate gets another land Run, rather than the queue
 	// waiting on a result that may never come back.
+	//
+	// A Run that succeeded did not thereby land: its verdict says whether it
+	// did. One that succeeded beside a lost run that may be alive (a `try`
+	// over the step that left it) and did not land is held like any other
+	// land Run that did not: the land Run a failed landing is given at once,
+	// and the compose, gate and land Runs a moved trunk leads to, would all
+	// run beside that command. Only a verdict of landed settles it, and
+	// that admits nothing in the Run's place.
 	verdict, err := e.verdict(ctx, landRun)
 	if err != nil {
+		if lost.MayBeAlive() {
+			return e.landInterrupted(ctx, queue, intent, fmt.Sprintf("land Run %d succeeded with a verdict that could not be read", landRun), *lost)
+		}
 		return e.failLand(ctx, intent, fmt.Sprintf("land Run %d: verdict unread: %s", landRun, err.Error()))
+	}
+	if verdict.Outcome != VerdictLanded && lost.MayBeAlive() {
+		said := string(verdict.Outcome)
+		if verdict.Reason != "" {
+			said += " " + verdict.Reason
+		}
+		return e.landInterrupted(ctx, queue, intent, fmt.Sprintf("land Run %d succeeded without landing (%s)", landRun, said), *lost)
 	}
 	switch verdict.Outcome {
 	case VerdictLanded:
