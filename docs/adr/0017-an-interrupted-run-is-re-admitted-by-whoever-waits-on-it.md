@@ -748,18 +748,61 @@ capture deadline passes, not two minutes after the loss.
   Going on regardless was not chosen: the later attempt, once attached,
   may admit a Run in place of an interrupted one, which is what those two
   stops exist to prevent.
-- **A Run cancelled while its build waits.** The cancellation worker
-  finishes a cancelled Run's builds itself and publishes the Run
-  (`ExecuteCancellationFinality`), and does not wait for the engine. What
-  the engine would have written after that is not in the Run's record: the
-  word of a child run still stopping, and a step's word that was not yet
-  written when the build was finished. A Run's own exact executions are
-  not affected: their lost closures are read at publication from the
-  database, whoever finishes the build. An aborted Run carrying no word is
-  retried by a gate where one carrying it would pause the queue. The
-  engine's probe for an open execution and its finish are separate
-  statements, so the worker can also finish the build between them; the
-  engine's finish then finds the build completed and writes nothing.
+- **A cancelled Run does not wait for the child runs of its builds, and
+  does not carry their word.** This is known, it is real, and it is not
+  closed here. What happens, and where:
+  - A Run's cancellation is worked through by the cancellation worker, not
+    by the engine. For each build it sets the abort flag and finishes the
+    build aborted in one transaction (`runCancellationCommit.perform` and
+    `prepareBuild` in `atc/db/pipeline_run_cancel_finality.go`), as soon as
+    the build's own exact executions are closed and its captures settled.
+    It then publishes the Run aborted (`finalizeOutputRun`). It reads
+    nothing of the build's calls: no file of the cancellation path names a
+    child run, and core may not read the agentic context's tables (the
+    boundary `architecture_test.go` states).
+  - A build held only by a waited `run_pipeline` step has no open execution
+    of its own, so it is finished at once. Its step learns of the abort
+    from the flag that was written with the finish, and only then asks its
+    child to stop. Whatever the engine goes on to hear from that child
+    (`hearStoppedChildRuns`) it cannot write: its finish finds the build
+    completed, and the Run's record was written at publication
+    (`runInterruption` reads `builds.lost_run_may_be_alive` and each
+    build's record then, once). So the reviewer's case, a cancellation
+    that lands while the engine waits for a stopped child, is the narrow
+    form of this; the wide form is that the child has not even been asked
+    to stop when its parent Run is published.
+  - An aborted Run is never an *interrupted* Run (an abort wins, above), so
+    nothing is admitted in its place by the re-admission rule. That does
+    not cover a gate's no-verdict retry: `settleGate` takes an aborted Run
+    that carries no word as no verdict (`atc/landing/gates.go`, its default
+    case) and gives the gate its one retry, whose build makes the call
+    again and admits a child beside the one still stopping. A compose Run
+    that was aborted ejects its entry, and a land Run that was aborted is
+    given another at once (`failLand`). A waited `run_pipeline` step whose
+    child Run was aborted fails and admits nothing.
+  - What cancels a gate Run: a person, through the API; the queue, for a
+    gate that ran past its `wait` (the retry is then given in the same
+    transaction as the request to stop, whatever the Run says later: "An
+    overdue gate Run", above); and the queue, for the other gates of an
+    entry a red verdict ejected, which get no retry.
+  - Why it is not closed by a check in the cancellation worker: the worker
+    finishes the build before the step has asked the child to stop, so
+    there is no stopped child to find in the port's record at that moment,
+    and the record does not say which calls wait (a running child nobody
+    asked to stop reads like the child of a call that does not wait,
+    "A child whose stop request never landed", above). Closing it needs a
+    cancellation that descends: a waited call recorded as waited, the
+    cancellation of a Run asking the children of its builds' waited calls
+    to stop, and the Run's publication held until they end or, past a
+    bound, published saying a run of it may be alive. That is a change to
+    the composition record and to cancellation finality across the two
+    contexts, and a child whose node is lost never ends, so the bound and
+    what a queue does at it are decisions of their own.
+  - A Run's own exact executions are not affected: their lost closures are
+    read at publication from the database, whoever finishes the build. The
+    engine's probe for an open execution and its finish are separate
+    statements, so the worker can also finish the build between them; the
+    engine's finish then finds the build completed and writes nothing.
 - **A web that dies before the word is written.** The write is retried
   until the web lets the build go; a web killed before any write lands
   leaves no word, and the next web learns it only if its run of the plan
