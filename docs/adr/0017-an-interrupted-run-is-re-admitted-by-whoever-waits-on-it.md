@@ -235,8 +235,11 @@ whoever admitted it and waits on it admits another Run in its place: a
       announced, for a Run the port did not admit.
     - *The build, before it finishes.* The engine waits for each child a
       step of the build asked to stop to end before any finish, aborted
-      included, for two minutes in all. One that ends saying the word makes
-      the build say it. Which children those are is read from two places.
+      included, for two minutes in all. Each asking is a request to the
+      database and is given the same two minutes and no more, and is given
+      up when the web lets the build go: one that does not answer holds
+      neither the build's finish nor a web that drains. One that ends saying
+      the word makes the build say it. Which children those are is read from two places.
       The step leaves its child with the build
       (`exec.LostRuns.StoppedChildRuns`); that is in the engine's memory,
       ends with the web, and is not always rebuilt, because a plan run again

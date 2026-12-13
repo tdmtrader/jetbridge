@@ -1764,6 +1764,66 @@ var _ = Describe("Engine", func() {
 									})
 								})
 
+								// An observation is a request to the database, and
+								// one that does not answer must not hold the build
+								// past the time it waits, nor a web that drains.
+								Context("and a waited run_pipeline step of it left a child run it asked to stop, whose observation does not answer until it is given up", func() {
+									var finished chan struct{}
+
+									BeforeEach(func() {
+										fakeStep.RunStub = func(ctx context.Context, _ exec.RunState) (bool, error) {
+											exec.NoteStoppedChildRun(ctx, exec.StoppedChildRun{RunID: 42, Number: 7,
+												Observe: func(ctx context.Context) (exec.ChildRunStatus, error) {
+													<-ctx.Done()
+													return exec.ChildRunStatus{}, ctx.Err()
+												}})
+											return false, interrupted()
+										}
+									})
+
+									JustBeforeEach(func() {
+										finished = make(chan struct{})
+										go func() {
+											defer GinkgoRecover()
+											waitGroup.Wait()
+											close(finished)
+										}()
+									})
+
+									Context("when the build has waited as long as it waits", func() {
+										BeforeEach(func() {
+											DeferCleanup(SetStoppedChildWait(2*time.Millisecond, 60*time.Millisecond))
+										})
+
+										It("gives the observation up and finishes the build as one whose child run was not seen to end", func() {
+											Eventually(finished, 10*time.Second).Should(BeClosed())
+											Expect(realBuild.Reload()).To(BeTrue())
+											Expect(realBuild.Status()).To(Equal(db.BuildStatusErrored))
+											Expect(realBuild.Interruption()).NotTo(BeNil())
+											Expect(realBuild.Interruption().StoppedChildRunNotSeenToEnd).To(BeTrue())
+											Expect(pendingReruns()).To(BeEmpty())
+										})
+									})
+
+									Context("when the web lets the build go", func() {
+										BeforeEach(func() {
+											DeferCleanup(SetStoppedChildWait(2*time.Millisecond, time.Hour))
+											run := fakeStep.RunStub
+											fakeStep.RunStub = func(ctx context.Context, state exec.RunState) (bool, error) {
+												defer time.AfterFunc(30*time.Millisecond, func() { close(release) })
+												return run(ctx, state)
+											}
+										})
+
+										It("gives the observation up and leaves the build started for the next web", func() {
+											Eventually(finished, 10*time.Second).Should(BeClosed())
+											Expect(realBuild.Reload()).To(BeTrue())
+											Expect(realBuild.Status()).To(Equal(db.BuildStatusStarted))
+											Expect(realBuild.Interruption()).To(BeNil())
+										})
+									})
+								})
+
 								// What a step left with the build in memory ends
 								// with the web, and a plan run again does not
 								// always reach the step that would leave it again:

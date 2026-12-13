@@ -614,6 +614,10 @@ func (b *engineBuild) retryLostRunNote(logger lager.Logger) {
 //
 // heard is false when the web lets the build go first: the build is left
 // started, and the next web reads the port's record again.
+//
+// Every asking is bounded by the same wait and ends with the release, so an
+// observation that does not answer holds neither the build's finish nor a
+// web that drains (Engine.Drain waits for the build).
 func (b *engineBuild) hearStoppedChildRuns(logger lager.Logger) (notSeen string, heard bool) {
 	if b.build.Name() == db.CheckBuildName {
 		return "", true
@@ -623,8 +627,22 @@ func (b *engineBuild) hearStoppedChildRuns(logger lager.Logger) (notSeen string,
 		return "", true
 	}
 
-	ctx := lagerctx.NewContext(context.Background(), logger)
+	// What is asked is asked of the database, and a request that does not
+	// answer is given up when the build has waited as long as it waits, or
+	// when the web lets the build go: the wait and the release are looked
+	// at only between askings, so neither would end one that blocks.
 	deadline := time.Now().Add(stoppedChildWait)
+	ctx, cancel := context.WithDeadline(lagerctx.NewContext(context.Background(), logger), deadline)
+	defer cancel()
+	asked := make(chan struct{})
+	defer close(asked)
+	go func() {
+		select {
+		case <-b.release:
+			cancel()
+		case <-asked:
+		}
+	}()
 	ended := map[int]bool{}
 	hear := func(status exec.ChildRunStatus) {
 		ended[status.RunID] = true
@@ -687,6 +705,13 @@ func (b *engineBuild) hearStoppedChildRuns(logger lager.Logger) (notSeen string,
 		}
 		if len(pending) == 0 {
 			return "", true
+		}
+		select {
+		case <-b.release:
+			// What was pending may be so only because the asking was
+			// given up for the release.
+			return "", false
+		default:
 		}
 		if time.Now().After(deadline) {
 			logger.Info("stopped-child-runs-not-seen-to-end", lager.Data{"first": pending[0], "waited": stoppedChildWait.String()})
