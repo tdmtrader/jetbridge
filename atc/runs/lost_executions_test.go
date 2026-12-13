@@ -340,6 +340,52 @@ var _ = Describe("Closing a lost exact execution", func() {
 			Expect(closure()).To(Equal("lost"))
 		})
 
+		// The command can have ended and its outcome be on the node while
+		// the pod is still terminating and the web never heard: the
+		// acknowledgement was lost. A lost closure is immutable and would
+		// refuse that outcome for good.
+		Context("when the pod has neither ended nor gone after the grace, on a node that is still there", func() {
+			BeforeEach(func() {
+				plane.pods = shows(runtime.ExecutionPods{Taken: true, Interruption: deleted})
+			})
+
+			It("retains the outcome the node's ledger already holds, and does not call it lost", func() {
+				finish := ack(executioncontrol.AcknowledgementFinish, 2)
+				plane.classify = answers(executioncontrol.ClassificationAuthoritativeFinish, &finish)
+
+				closed, err := lost.CloseLost(ctx, build.ID())
+				Expect(err).NotTo(HaveOccurred())
+				Expect(closed.Lost).To(BeEmpty(), "an execution whose outcome is on its node was closed as lost")
+				Expect(closed.Open).To(BeZero())
+				Expect(closed.Retained).To(Equal(1))
+				Expect(closure()).To(Equal("authoritative_finish"))
+			})
+
+			It("closes it with the pod not shown dead when the ledger answers and holds no outcome, saying what it answered", func() {
+				plane.classify = answers(executioncontrol.ClassificationExecuting, nil)
+
+				closed, err := lost.CloseLost(ctx, build.ID())
+				Expect(err).NotTo(HaveOccurred())
+				Expect(closed.Lost).To(HaveLen(1))
+				Expect(closed.Lost[0].PodKnownDead).To(BeFalse())
+				Expect(closed.Lost[0].Ledger).To(ContainSubstring("the pod had neither ended nor left the API after"))
+				Expect(closed.Lost[0].Ledger).To(ContainSubstring("node spot-1 answered executing and holds no outcome"))
+				Expect(plane.classified).To(Equal(1), "the ledger is asked once, as the closure is decided")
+			})
+
+			It("closes it with the pod not shown dead when the ledger does not answer", func() {
+				plane.classify = func() (executioncontrol.ClassifyResult, error) {
+					return executioncontrol.ClassifyResult{}, errors.New("connection refused")
+				}
+
+				closed, err := lost.CloseLost(ctx, build.ID())
+				Expect(err).NotTo(HaveOccurred())
+				Expect(closed.Lost).To(HaveLen(1))
+				Expect(closed.Lost[0].PodKnownDead).To(BeFalse())
+				Expect(closed.Lost[0].Ledger).To(ContainSubstring("did not answer: connection refused"))
+			})
+		})
+
 		It("decides nothing while Kubernetes does not answer", func() {
 			plane.pods = func() (runtime.ExecutionPods, error) { return runtime.ExecutionPods{}, errors.New("etcd is sad") }
 			closed, err := lost.CloseLost(ctx, build.ID())

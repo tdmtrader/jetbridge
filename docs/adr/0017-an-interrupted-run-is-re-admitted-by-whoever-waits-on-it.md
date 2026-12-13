@@ -394,7 +394,13 @@ execution of the build:
   - the node says it never started: not lost. Closing a start that never
     happened is the cancellation worker's, by the node's stop fence.
 - *Its pod is being taken and is still not dead after the same two minutes.*
-  It is closed as lost with `pod_known_dead: false`. The build ends as one
+  The ledger of its node is asked once first, where Kubernetes still shows
+  the node: the command can have ended with its outcome on the node while
+  the pod is still terminating and the web never heard (a lost
+  acknowledgement), and a lost closure, being immutable, would refuse that
+  outcome when it came. An outcome there is retained and the execution is
+  closed by what happened. With no outcome, no answer, or no node,
+  it is closed as lost with `pod_known_dead: false`. The build ends as one
   whose lost run may be alive, so its Run says `lost_run_may_be_alive`: a
   gate pauses the queue and nothing is admitted in its place. Before, such a
   Run waited out its gate and got the no-verdict retry beside the command.

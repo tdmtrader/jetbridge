@@ -42,9 +42,12 @@ const LostExecutionGrace = 2 * time.Minute
 //
 //   - Its pod is not known dead (runtime.ExecutionPods.Dead) and nothing is
 //     taking it: it is not lost. It stays open, as it was before.
-//   - Its pod is being taken and is still not dead when the grace has passed:
-//     it is closed as lost with the pod not shown dead. Its Run ends saying a
-//     lost run may be alive, and nothing is admitted in its place.
+//   - Its pod is being taken and is still not dead when the grace has passed.
+//     The ledger of its node, if Kubernetes still shows the node, is asked
+//     once: an outcome there is the execution's outcome and is retained, and
+//     it is not lost. Otherwise it is closed as lost with the pod not shown
+//     dead. Its Run ends saying a lost run may be alive, and nothing is
+//     admitted in its place.
 //   - Its pod is known dead. Then the ledger of its node is asked. An outcome
 //     there is the execution's outcome and is retained: it is not lost. No
 //     outcome there, after what the dead pod left was read, is lost. A ledger
@@ -166,7 +169,28 @@ func (s *LostExecutions) close(ctx context.Context, e db.OpenRunExecution) (lost
 				return nil, false, nil
 			}
 			if time.Now().After(deadline) {
-				return record(pods, false, fmt.Sprintf("not asked: the pod had neither ended nor left the API after %s", grace))
+				waited := fmt.Sprintf("the pod had neither ended nor left the API after %s", grace)
+				if pods.NodeGone {
+					return record(pods, false, "not asked: "+waited)
+				}
+				// The closure is immutable, and the command may have ended
+				// with its outcome on the node while its pod is still being
+				// taken and the web never heard. So the ledger is asked,
+				// once, before anything is called lost. An outcome there is
+				// the execution's and is retained. Anything else leaves it
+				// what it was: lost, with its pod not shown dead.
+				outcome, answer, err := s.askLedger(ctx, e)
+				switch {
+				case err != nil:
+					return record(pods, false, fmt.Sprintf("%s, and the ledger on node %s did not answer: %v", waited, a.NodeName, err))
+				case outcome != nil:
+					if err := s.retain(ctx, e, *outcome); err != nil {
+						return nil, false, err
+					}
+					return nil, true, nil
+				default:
+					return record(pods, false, fmt.Sprintf("%s; node %s answered %s and holds no outcome", waited, a.NodeName, answer))
+				}
 			}
 			if err := wait(); err != nil {
 				return nil, false, err
