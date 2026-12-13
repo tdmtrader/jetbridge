@@ -191,3 +191,50 @@ func (f *pipelineRunFactory) LostRunExecutions(ctx context.Context, tx Tx, build
 	}
 	return all, rows.Err()
 }
+
+// RunExecutionClosure is how a step's exact execution is closed, as a step
+// that is run again reads it before it asks any node.
+type RunExecutionClosure struct {
+	Classification executioncontrol.Classification
+	// Lost is the web's observation, for a closure as lost and no other.
+	Lost *LostRunExecution
+	// Outcome is the exit the node acknowledged, for an authoritative finish
+	// and no other: the execution's recorded outcome, which nothing replaces.
+	Outcome *executioncontrol.ExitOutcome
+}
+
+// RunExecutionClosure reads the closure of the step's execution, nil when
+// the step has no execution or its execution is open.
+func (f *pipelineRunFactory) RunExecutionClosure(ctx context.Context, tx Tx, buildID int, planID atc.PlanID) (*RunExecutionClosure, error) {
+	a, found, err := f.RunExecution(ctx, tx, buildID, planID)
+	if err != nil || !found {
+		return nil, err
+	}
+	var classification string
+	var body []byte
+	err = tx.QueryRowContext(ctx, `SELECT classification,observation FROM pipeline_run_execution_closures
+ WHERE execution_id=$1 AND execution_fence=$2`, string(a.Identity.ExecutionID), int64(a.Identity.Fence)).Scan(&classification, &body)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	closure := &RunExecutionClosure{Classification: executioncontrol.Classification(classification)}
+	switch closure.Classification {
+	case executioncontrol.ClassificationLost:
+		closure.Lost = &LostRunExecution{}
+		if err := json.Unmarshal(body, closure.Lost); err != nil {
+			return nil, err
+		}
+	case executioncontrol.ClassificationAuthoritativeFinish:
+		var observation RunOutputCancellationEvidence
+		if err := json.Unmarshal(body, &observation); err != nil {
+			return nil, err
+		}
+		if ack := observation.Execution.Acknowledgement; ack != nil && ack.Kind == executioncontrol.AcknowledgementFinish {
+			closure.Outcome = ack.Outcome
+		}
+	}
+	return closure, nil
+}

@@ -456,6 +456,52 @@ interruption the closure records, before any node is asked or any pod made
 execution's node is gone ends by the loss of that node. The two-minute grace
 starts again with each ask.
 
+**A step run again over an execution whose outcome is recorded.** The web
+retains an outcome and can restart before it finishes the build; and a
+finish that found an outcome on the node retains it and leaves the plan to
+be run again (above). Either way a step is run again over an execution
+closed by an outcome, and normally it attaches to the node and takes that
+outcome from the ledger. If the node has gone meanwhile, or is there and
+cannot be asked, the step used to end by the loss of the node like a step
+whose execution is open. No execution of the build was open, so the finish
+asked nothing, the build was finished by the interruption and its Run was
+admitted again over a command whose success or failure was on record. Now
+the closure is read before the node's absence is taken for anything
+(`runs.ExecutionStarter.replayFailure`, `db.RunExecutionClosure`), and a
+closure wins:
+
+- *The command failed.* The step ends by the recorded exit
+  (`runtime.RecordedOutcomeError`), which is neither an interruption nor an
+  unresolved outcome. A task is a failed task by it, with the exit it had,
+  and the plan goes on as it does past any failed task; its Run is not
+  interrupted. A get, put or check has no way to end failed without the
+  node's answer, and errors for a reason of its own.
+- *The command succeeded.* The exit can be replayed and nothing else can:
+  what the step left on its node for the steps after it (a task's outputs, a
+  resource's version and its volume) went with the node, and the web keeps
+  no copy. The plan cannot go on from there, so the step still ends by the
+  loss of the node, and its error says the outcome is recorded. That
+  interruption says nothing of the build by itself. Before the build is
+  finished by it the build's executions are asked
+  (`engine.interruptionOverRecordedOutcome`, through the same closer): if
+  one of them is closed as lost, now or by an earlier web, a command of the
+  build was lost with a node and the build ends by the interruption, as
+  before. If none is lost and none is open, every command the build started
+  has an outcome and nothing was interrupted: the build is errored for a
+  reason of its own, its log says why, and nobody admits a Run in its
+  place. One still open, or one whose outcome its step has not taken,
+  leaves the build started as any other finish does. A web with no closer
+  to ask does not take the interruption either.
+- *The execution was stopped or cancelled before it started.* An error of
+  the step's own; its Run was cancelled, and an abort wins anyway.
+
+This is the common case and the rare one told apart. Common: a build whose
+first steps finished on a node that is then lost under a later step, with
+the plan run again from the top. The later step's execution is lost, and the
+Run is interrupted and re-admitted as before. Rare: the web restarted
+between retaining the last outcome and finishing the build, and the node
+went before the plan was run again. That build is no longer interrupted.
+
 **The plan run again while the node is still there and cannot be asked.** A
 node under notice of its preemption stops answering before its Node object
 goes: the kubelet ends the pod and the daemon exits, and the cloud removes
@@ -472,8 +518,6 @@ any other, and its Run was not interrupted. The rule is narrow on purpose:
 
 - only a step run again, over an execution the Run had already admitted. A
   step run for the first time whose node cannot be asked errors as before;
-- only a request that got no answer. A node that answers and refuses has
-  answered, and that error is the build's own;
 - not a step whose own context has ended: an abort is an abort and a
   `timeout:` a timeout;
 - it closes nothing and decides nothing. Whether the execution is lost, and
@@ -535,6 +579,31 @@ What this does not close:
   announced, beside a command that fails on its own.
 - **A recorded outcome is not taken back.** A web that restarts reads the
   acknowledged 137 as the outcome; nothing remembers what the pod said.
+- **A recorded success on a node that is gone is not replayed as a
+  success.** A build whose every command has a recorded outcome, run again
+  after its node went, ends errored for a reason of its own and not
+  succeeded: the plan cannot be walked to its end without what the steps
+  left on the node. Its Run is errored, not interrupted. For a land Run
+  whose push succeeded that is the ordinary failed land, which is given
+  another land Run at once and reads the trunk as moved (the blind spot
+  below). The window is a web restart between the last outcome being
+  retained and the build being finished, with the node lost before the plan
+  is run again.
+- **A step never admitted whose inputs went with a node.** Where every
+  earlier step's node is still there this cannot happen. Where a step run
+  again ends by the loss of a node over a recorded success, and no execution
+  of the build is lost because the next step had not been admitted yet, the
+  build is errored for a reason of its own although a node's loss is what
+  stopped it. Nothing is admitted in its Run's place by the interruption
+  rule; a gate takes it as no verdict.
+- **A recorded failure of a get, put or check on a node that is gone**
+  errors the build instead of failing it. No interruption is recorded
+  either way.
+- **A managed input read whose node goes between the two asks.** A task's
+  input reads are admitted at its node after `PrepareContainer` has asked
+  that node (`PrepareInputs`). A node lost in the milliseconds between ends
+  the step on the read admission's error, which is the build's own, and the
+  execution is then closed as lost under an errored build.
 - **An exit the command's own supervisor journaled.** An outcome read from
   the journal in the pod (the recovery path, and the finish's asking of the
   node) is believed whatever it is. A command that exits non-zero because it

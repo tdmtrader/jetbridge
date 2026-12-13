@@ -172,6 +172,10 @@ type engineBuild struct {
 	// endedOnLostExecutions is true when the plan's error has nothing but
 	// interruptions and unresolved exact outcomes as its causes.
 	endedOnLostExecutions bool
+	// endedOverRecordedOutcome is true when the plan's error has in it a
+	// step run again over an exact execution whose outcome was recorded, on
+	// a node that can no longer be asked (exec.EndedOverRecordedOutcome).
+	endedOverRecordedOutcome bool
 	// lostRunNoted is true once the build's row says a lost run of it may
 	// be alive (noteLostRunMayBeAlive).
 	lostRunNoted atomic.Bool
@@ -932,6 +936,7 @@ func (b *engineBuild) finish(logger lager.Logger, err error, succeeded bool, fro
 		// The build's pods are asked about as it is finished, once it is
 		// known to end (finishOverRunOutput, askPodsAsBuildEnds).
 		b.endedOnLostExecutions = exec.EndedOnLostExecutions(err)
+		b.endedOverRecordedOutcome = exec.EndedOverRecordedOutcome(err)
 		switch status, finished := b.saveStatusEndedBy(logger, atc.StatusErrored, ended, true); {
 		case !finished:
 		case status == atc.StatusAborted:
@@ -1063,6 +1068,21 @@ func (b *engineBuild) reportLatestCompleted(logger lager.Logger, status atc.Buil
 // errored: one aborted while it waited is finished aborted.
 func (b *engineBuild) finishOverRunOutput(logger lager.Logger, status atc.BuildStatus, ended *db.InterruptedBuild, askPods bool) (atc.BuildStatus, error) {
 	askedLost := false
+	if ended != nil && status == atc.StatusErrored && b.endedOverRecordedOutcome {
+		// The interruption is that of a step run again over an execution
+		// whose outcome is recorded: the step lost its node, not its
+		// command. The build is finished by it only when an execution of the
+		// build is lost.
+		askedLost = true
+		var finish bool
+		ended, finish = b.interruptionOverRecordedOutcome(logger, ended)
+		// The asking can hold the finish for minutes, and an abort wins.
+		if b.abortRequested(logger) {
+			status = atc.StatusAborted
+		} else if !finish {
+			return status, errLeftStarted
+		}
+	}
 	for {
 		// The build's pods are asked about once, and only when the build is
 		// known to end: not while an exact execution of it has no closure.
@@ -1102,7 +1122,7 @@ func (b *engineBuild) finishOverRunOutput(logger lager.Logger, status atc.BuildS
 			// else ended is then finished by that interruption.
 			if !askedLost && status == atc.StatusErrored && b.lostExecutions != nil {
 				askedLost = true
-				lost, closed := b.closeLostExecutions(logger, ended)
+				lost, closed, _ := b.closeLostExecutions(logger, ended)
 				// The asking can hold the finish for minutes. A build aborted
 				// meanwhile is finished aborted, whatever was closed: its
 				// user ended it, and neither it nor its Run is run again.
@@ -1157,7 +1177,10 @@ func (b *engineBuild) finishOverRunOutput(logger lager.Logger, status atc.BuildS
 // and the next web asks again from the top. An abort stops the wait too: the
 // build's own abort listener ended with its plan, so the flag is read here
 // while the closer waits.
-func (b *engineBuild) closeLostExecutions(logger lager.Logger, ended *db.InterruptedBuild) (*db.InterruptedBuild, bool) {
+//
+// lost is how many executions of the build are closed as lost, whoever
+// closed them.
+func (b *engineBuild) closeLostExecutions(logger lager.Logger, ended *db.InterruptedBuild) (_ *db.InterruptedBuild, closed bool, lost int) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go func() {
@@ -1179,16 +1202,16 @@ func (b *engineBuild) closeLostExecutions(logger lager.Logger, ended *db.Interru
 		}
 	}()
 
-	closed, err := b.lostExecutions.CloseLost(ctx, b.build.ID())
+	closedExecutions, err := b.lostExecutions.CloseLost(ctx, b.build.ID())
 	if err != nil {
 		logger.Error("failed-to-close-lost-executions", err)
-		return ended, false
+		return ended, false, 0
 	}
-	logger.Info("asked-about-open-executions", lager.Data{"lost": len(closed.Lost), "open": closed.Open})
-	if closed.Open > 0 {
-		return ended, false
+	logger.Info("asked-about-open-executions", lager.Data{"lost": len(closedExecutions.Lost), "open": closedExecutions.Open})
+	if closedExecutions.Open > 0 {
+		return ended, false, len(closedExecutions.Lost)
 	}
-	if len(closed.Lost) == 0 {
+	if len(closedExecutions.Lost) == 0 {
 		// Every execution the build ended over has an outcome, which the web
 		// has now retained, and none is lost. The step that ended over it
 		// never took that outcome: its error says only that the outcome was
@@ -1198,14 +1221,14 @@ func (b *engineBuild) closeLostExecutions(logger lager.Logger, ended *db.Interru
 		// again. The build is left started, and the tracker runs the plan
 		// again: the step attaches to its closed execution and takes the
 		// real outcome.
-		return ended, closed.Retained == 0
+		return ended, closedExecutions.Retained == 0, 0
 	}
 
 	// Whether a lost run of the build may be alive is read from every lost
 	// closure the build has, those a web before this one recorded included,
 	// and from what the plan's error and the build's own record said.
 	mayBeAlive := b.lostRuns.MayBeAlive() || b.lostRunNoted.Load() || (ended != nil && ended.CommandMayBeAlive)
-	for _, lost := range closed.Lost {
+	for _, lost := range closedExecutions.Lost {
 		said := "an exact execution of this build was " + lostExecutionSentence(lost)
 		b.saveErrorEvent(logger, said, &event.Interruption{
 			Reason: lost.Interruption.Reason, Pod: lost.Interruption.Pod, Node: lost.Interruption.Node,
@@ -1219,7 +1242,7 @@ func (b *engineBuild) closeLostExecutions(logger lager.Logger, ended *db.Interru
 	if b.endedOnLostExecutions && ended == nil {
 		// Nothing but the loss ended the build, now that its unresolved
 		// outcomes are closed as lost.
-		ended = &db.InterruptedBuild{Interruption: closed.Lost[0].Interruption}
+		ended = &db.InterruptedBuild{Interruption: closedExecutions.Lost[0].Interruption}
 	}
 	if mayBeAlive {
 		// Written on the row for a build an interruption ends too: it may
@@ -1229,11 +1252,52 @@ func (b *engineBuild) closeLostExecutions(logger lager.Logger, ended *db.Interru
 			ended.CommandMayBeAlive = true
 		}
 		if !b.noteLostRunMayBeAlive(logger) {
-			return ended, false
+			return ended, false, len(closedExecutions.Lost)
 		}
+	}
+	return ended, true, len(closedExecutions.Lost)
+}
+
+// interruptionOverRecordedOutcome decides whether a Run build whose plan
+// ended by an interruption, on a step run again over an exact execution whose
+// outcome its Run had recorded (endedOverRecordedOutcome), is finished by
+// that interruption. Such a step ends by the loss of its node because the
+// plan cannot go on without what it left there; its command was not lost,
+// and its outcome stands. So the interruption alone says nothing of the
+// build, and the build's executions are asked (closeLostExecutions):
+//
+//   - one of them is closed as lost, now or by a web before this one: the
+//     build did lose a command with a node, and is finished by the
+//     interruption;
+//   - none is lost and none is open: every command the build started has an
+//     outcome. Nothing was interrupted. The build cannot be finished from
+//     those outcomes without the node, so it is errored for a reason of its
+//     own, which no one admits a Run in the place of;
+//   - one is still open, one turned out to have an outcome its step never
+//     took, or the web cannot ask: the build is left started, as it is when
+//     any other finish meets them.
+//
+// finish is false when the build is left started.
+func (b *engineBuild) interruptionOverRecordedOutcome(logger lager.Logger, ended *db.InterruptedBuild) (_ *db.InterruptedBuild, finish bool) {
+	if b.lostExecutions == nil {
+		// Nobody to ask: the interruption is not taken on the step's word.
+		b.saveErrorEvent(logger, recordedOutcomesSentence, nil)
+		return nil, true
+	}
+	ended, closed, lost := b.closeLostExecutions(logger, ended)
+	if !closed {
+		return ended, false
+	}
+	if lost == 0 {
+		logger.Info("no-execution-lost-beside-recorded-outcomes")
+		b.saveErrorEvent(logger, recordedOutcomesSentence, nil)
+		return nil, true
 	}
 	return ended, true
 }
+
+const recordedOutcomesSentence = "every exact execution of this build has a recorded outcome and none is lost, so it is not a build an interruption ended; " +
+	"the node its steps ran on can no longer be asked for what they left, and the build cannot be finished from the record alone"
 
 // lostExecutionSentence says, for the build's log, what an execution was
 // lost with and what that means for it.

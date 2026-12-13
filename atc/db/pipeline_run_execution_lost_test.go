@@ -126,6 +126,58 @@ var _ = Describe("an exact execution closed as lost", func() {
 		Expect(executions[0].Start.PodUID).To(Equal(executioncontrol.PodUID("pod-uid")))
 	})
 
+	// A step that is run again reads how its execution is closed before it
+	// takes the absence of a node for anything.
+	Describe("reading a step's closure", func() {
+		closure := func() *db.RunExecutionClosure {
+			GinkgoHelper()
+			var read *db.RunExecutionClosure
+			Expect(inTx(func(tx db.Tx) error {
+				var err error
+				read, err = factory.RunExecutionClosure(ctx, tx, build.ID(), "task-step")
+				return err
+			})).To(Succeed())
+			return read
+		}
+
+		It("reads none for a step with no execution, and none for an execution that is open", func() {
+			Expect(closure()).To(BeNil())
+			admit(true)
+			Expect(closure()).To(BeNil())
+		})
+
+		It("reads a lost closure as the web's observation, with no outcome", func() {
+			admit(true)
+			lose(dead)
+			Expect(closure()).To(Equal(&db.RunExecutionClosure{Classification: executioncontrol.ClassificationLost, Lost: &dead}))
+		})
+
+		It("reads the exit the node acknowledged for an execution closed by its outcome", func() {
+			admission := admit(true)
+			finished := witness(admission, executioncontrol.AcknowledgementFinish, 2)
+			finished.Outcome = &executioncontrol.ExitOutcome{ExitCode: 3}
+			Expect(inTx(func(tx db.Tx) error {
+				return factory.RecordRunExecutionWitness(ctx, tx, build.ID(), admission.PlanID, finished)
+			})).To(Succeed())
+			Expect(closure()).To(Equal(&db.RunExecutionClosure{
+				Classification: executioncontrol.ClassificationAuthoritativeFinish,
+				Outcome:        &executioncontrol.ExitOutcome{ExitCode: 3},
+			}))
+		})
+
+		It("reads no outcome for an execution closed by a stop", func() {
+			admission := admit(true)
+			Expect(inTx(func(tx db.Tx) error {
+				return factory.RecordRunExecutionWitness(ctx, tx, build.ID(), admission.PlanID, witness(admission, executioncontrol.AcknowledgementStop, 2))
+			})).To(Succeed())
+			read := closure()
+			Expect(read).NotTo(BeNil())
+			Expect(read.Classification).To(Equal(executioncontrol.ClassificationAuthoritativeStop))
+			Expect(read.Outcome).To(BeNil())
+			Expect(read.Lost).To(BeNil())
+		})
+	})
+
 	It("keeps the build from finishing while the execution is open, and lets it end by the interruption once it is lost", func() {
 		admit(true)
 		_, err := build.FinishInterrupted(db.InterruptedBuild{Interruption: spot})

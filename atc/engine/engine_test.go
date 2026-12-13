@@ -1034,6 +1034,103 @@ var _ = Describe("Engine", func() {
 									})
 								})
 
+								// A step run again over an execution whose
+								// outcome its Run recorded, on a node that is
+								// gone, ends by the loss of the node: what it
+								// left there is gone. Its command was not lost.
+								// The build is one an interruption ended only
+								// when an execution of it is lost.
+								Context("when the plan ended on a step run again over a recorded success whose node is gone", func() {
+									var closer *scriptedLostExecutions
+									spot := atc.BuildInterruption{Reason: "preempted", Pod: "task-abc", Node: "spot-1", CommandStarted: true}
+
+									BeforeEach(func() {
+										fakeStep.RunReturns(false, fmt.Errorf("running the task: %w", runtime.NewInterruptionError(
+											runtime.Interruption{Reason: runtime.InterruptionNodeLost, Node: "spot-1", CommandStarted: true},
+											&runtime.RecordedOutcomeError{ExitStatus: 0, Node: "spot-1", Cause: "node spot-1 is gone"})))
+										pending.answers = nil
+										closer = &scriptedLostExecutions{}
+										lostExecutions = closer
+									})
+
+									Context("and every execution of the build has a recorded outcome", func() {
+										It("finishes the build errored for a reason of its own, with no interruption recorded", func() {
+											waitGroup.Wait()
+											Expect(closer.asked()).To(Equal([]int{realBuild.ID()}))
+											Expect(pending.finishes()).To(Equal([]db.BuildStatus{db.BuildStatusErrored}))
+											Expect(realBuild.Reload()).To(BeTrue())
+											Expect(realBuild.Status()).To(Equal(db.BuildStatusErrored))
+											Expect(realBuild.Interruption()).To(BeNil())
+										})
+
+										It("says so in the build's log", func() {
+											waitGroup.Wait()
+											Expect(recorder.events).To(ContainElement(WithTransform(func(e atc.Event) string {
+												if said, ok := e.(event.Error); ok {
+													return said.Message
+												}
+												return ""
+											}, ContainSubstring("every exact execution of this build has a recorded outcome and none is lost"))))
+										})
+									})
+
+									Context("and the web has nobody to ask about the build's executions", func() {
+										BeforeEach(func() {
+											lostExecutions = nil
+										})
+
+										It("does not take the interruption on the step's word", func() {
+											waitGroup.Wait()
+											Expect(realBuild.Reload()).To(BeTrue())
+											Expect(realBuild.Status()).To(Equal(db.BuildStatusErrored))
+											Expect(realBuild.Interruption()).To(BeNil())
+										})
+									})
+
+									Context("and another execution of the build is closed as lost", func() {
+										BeforeEach(func() {
+											closer.closed = db.ClosedLostRunExecutions{
+												Lost: []db.LostRunExecution{{Interruption: spot, PodKnownDead: true, Ledger: "node spot-1 is gone"}},
+											}
+										})
+
+										It("finishes the build by the interruption, asking once", func() {
+											waitGroup.Wait()
+											Expect(closer.asked()).To(HaveLen(1))
+											Expect(realBuild.Reload()).To(BeTrue())
+											Expect(realBuild.Status()).To(Equal(db.BuildStatusErrored))
+											Expect(realBuild.Interruption()).NotTo(BeNil())
+											Expect(realBuild.Interruption().Node).To(Equal("spot-1"))
+										})
+									})
+
+									Context("and an execution of the build is still open", func() {
+										BeforeEach(func() {
+											closer.closed = db.ClosedLostRunExecutions{Open: 1}
+										})
+
+										It("leaves the build started for the tracker", func() {
+											waitGroup.Wait()
+											Expect(pending.finishes()).To(BeEmpty())
+											Expect(realBuild.Reload()).To(BeTrue())
+											Expect(realBuild.Status()).To(Equal(db.BuildStatusStarted))
+										})
+									})
+
+									Context("and an open execution turned out to have an outcome its step never took", func() {
+										BeforeEach(func() {
+											closer.closed = db.ClosedLostRunExecutions{Retained: 1}
+										})
+
+										It("leaves the build started, so that the plan is run again and takes it", func() {
+											waitGroup.Wait()
+											Expect(pending.finishes()).To(BeEmpty())
+											Expect(realBuild.Reload()).To(BeTrue())
+											Expect(realBuild.Status()).To(Equal(db.BuildStatusStarted))
+										})
+									})
+								})
+
 								Context("when the web drains while it waits", func() {
 									BeforeEach(func() {
 										pending.answers = []error{atc.ErrRunOutputPending}

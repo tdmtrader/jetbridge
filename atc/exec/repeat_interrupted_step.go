@@ -566,6 +566,19 @@ func EndedOnLostExecutions(err error) bool {
 	return err != nil && onlyLostExecutions(err)
 }
 
+// EndedOverRecordedOutcome reports whether err, the error a build's plan
+// ended with, has in it a step that was run again over an exact execution
+// whose outcome its Run had already recorded, on a node that can no longer
+// be asked (runtime.RecordedOutcomeError). Where that outcome was a success
+// the step ended by the loss of the node, because what it left there for
+// the steps after it is gone; that alone does not make the build one an
+// interruption ended, and the engine asks the build's executions before it
+// finishes the build by one.
+func EndedOverRecordedOutcome(err error) bool {
+	_, recorded := runtime.RecordedOutcomeOf(err)
+	return recorded
+}
+
 func onlyLostExecutions(err error) bool {
 	switch err.(type) {
 	case *InterruptedStepError, runtime.InterruptionError:

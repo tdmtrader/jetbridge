@@ -586,4 +586,83 @@ var _ = Describe("Running again a step whose exact execution is lost", func() {
 		Expect(prepare()).To(Succeed())
 		Expect(plane.admitted).To(Equal([]string{"spot-1"}))
 	})
+
+	// The web retained the command's outcome and restarted before it
+	// finished the build, or the build's finish retained an outcome its step
+	// never took and left the plan to be run again. The node went meanwhile.
+	// The outcome stands: the loss of the node does not replace it.
+	Context("when the Run has recorded its execution's outcome", func() {
+		finish := func(exit int) {
+			GinkgoHelper()
+			Expect(inTx(func(tx db.Tx) error {
+				admission, _, err := runFactory.RunExecution(ctx, tx, build.ID(), "task")
+				if err != nil {
+					return err
+				}
+				ack := executioncontrol.Acknowledgement{
+					ProtocolVersion: executioncontrol.ProtocolVersion, Kind: executioncontrol.AcknowledgementStart, Identity: admission.Identity,
+					LedgerSequence: 1, NodeUID: "node-uid", PodUID: "pod-uid", ProcessIdentity: "process", ObservedAt: output.NewTimestamp(time.Now()),
+				}
+				if err := runFactory.RecordRunExecutionWitness(ctx, tx, build.ID(), "task", ack); err != nil {
+					return err
+				}
+				ack.Kind, ack.LedgerSequence, ack.Outcome = executioncontrol.AcknowledgementFinish, 2, &executioncontrol.ExitOutcome{ExitCode: exit}
+				return runFactory.RecordRunExecutionWitness(ctx, tx, build.ID(), "task", ack)
+			})).To(Succeed())
+		}
+		silent := fmt.Errorf("admit: %w", &url.Error{Op: "Post", URL: "https://192.168.104.3:7780/execution/v1/admit", Err: context.DeadlineExceeded})
+
+		for _, node := range []struct {
+			says string
+			lose func()
+		}{
+			{"is gone", func() { plane.gone = true }},
+			{"is still there and cannot be asked", func() { plane.fails = silent }},
+		} {
+			Context("and the node it was admitted on "+node.says, func() {
+				BeforeEach(node.lose)
+
+				It("ends by the recorded outcome when the command failed, which is no interruption and no unresolved outcome", func() {
+					finish(3)
+
+					err := prepare()
+					recorded, ok := runtime.RecordedOutcomeOf(err)
+					Expect(ok).To(BeTrue(), "got %v", err)
+					Expect(recorded.ExitStatus).To(Equal(3))
+					Expect(recorded.Node).To(Equal("spot-1"))
+					_, interrupted := runtime.InterruptionOf(err)
+					Expect(interrupted).To(BeFalse(), "a recorded failure was reported as an interruption")
+					Expect(errors.Is(err, runtime.ErrExactOutcomeUnresolved)).To(BeFalse())
+					Expect(exec.EndedOnLostExecutions(err)).To(BeFalse())
+					Expect(errors.Is(err, context.DeadlineExceeded)).To(BeFalse(), "the node plane's deadline read as the step's timeout")
+				})
+
+				It("ends by the loss of the node when the command succeeded, saying that its outcome is recorded", func() {
+					finish(0)
+
+					err := prepare()
+					interruption, interrupted := runtime.InterruptionOf(err)
+					Expect(interrupted).To(BeTrue(), "got %v", err)
+					Expect(interruption.Reason).To(Equal(runtime.InterruptionNodeLost))
+					Expect(interruption.Node).To(Equal("spot-1"))
+					recorded, ok := runtime.RecordedOutcomeOf(err)
+					Expect(ok).To(BeTrue(), "the interruption does not say the execution's outcome is recorded: %v", err)
+					Expect(recorded.ExitStatus).To(BeZero())
+					Expect(exec.EndedOverRecordedOutcome(err)).To(BeTrue())
+					Expect(errors.Is(err, runtime.ErrEarlierRunMayBeAlive)).To(BeFalse())
+				})
+			})
+		}
+
+		It("attaches to its execution as it always did when the node answers", func() {
+			finish(0)
+			Expect(prepare()).To(Succeed())
+			Expect(plane.admitted).To(Equal([]string{"spot-1"}))
+		})
+	})
+
+	It("says nothing of a recorded outcome when the node is gone under an execution that is open", func() {
+		plane.gone = true
+		Expect(exec.EndedOverRecordedOutcome(prepare())).To(BeFalse())
+	})
 })
