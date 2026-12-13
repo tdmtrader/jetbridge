@@ -66,7 +66,7 @@ func (s *OutputStarter) Prepare(ctx context.Context, buildID int, plan atc.TaskP
 	}
 	control, err := s.source.RuntimeControl(ctx, started.Capture)
 	if err != nil {
-		return nil, err
+		return nil, &captureNodeError{err: err}
 	}
 	if control == nil {
 		return nil, atc.ErrRunResultsUnavailable
@@ -76,6 +76,16 @@ func (s *OutputStarter) Prepare(ctx context.Context, buildID int, plan atc.TaskP
 	}
 	return control, nil
 }
+
+// captureNodeError is what the node plane answered when it was asked for a
+// capture's node. It reads as the error it holds. It exists so that a step
+// run again can tell the node's answer from everything else preparing a
+// capture can fail on: the same not-found and the same refusal of an
+// identity are also the database's, about other things.
+type captureNodeError struct{ err error }
+
+func (e *captureNodeError) Error() string { return e.err.Error() }
+func (e *captureNodeError) Unwrap() error { return e.err }
 
 func (s *OutputStarter) transaction(ctx context.Context, f func(db.Tx) error) error {
 	return inTransaction(ctx, s.conn, f)

@@ -1026,6 +1026,43 @@ var _ = Describe("TaskStep", func() {
 					})
 				})
 			})
+			// A web restart re-drove the build after the Run had recorded
+			// the task's outcome, and the node it ran on has gone since.
+			Context("when it is run again over a recorded outcome whose node can no longer be asked", func() {
+				Context("and the command had failed", func() {
+					BeforeEach(func() {
+						preparer.prepareErr = &runtime.RecordedOutcomeError{ExitStatus: 3, Node: "spot-1", Cause: "node spot-1 is gone"}
+					})
+
+					It("is a failed task, by the recorded exit, without a worker or a process", func() {
+						Expect(stepErr).NotTo(HaveOccurred())
+						Expect(stepOk).To(BeFalse())
+						Expect(fakePool.FindOrSelectWorkerCallCount()).To(BeZero())
+						Expect(chosenContainer.RunningProcesses()).To(BeEmpty())
+						Expect(execBuildLog(fixture, dbBuild, event.OriginSourceStderr)).To(ContainSubstring("ended with exit status 3 before the build was resumed"))
+						finished := persistedFinishTasks(fixture, dbBuild)
+						Expect(finished).To(HaveLen(1))
+						Expect(finished[0].ExitStatus).To(Equal(3))
+					})
+				})
+
+				Context("and the command had succeeded", func() {
+					var lost error
+
+					BeforeEach(func() {
+						lost = runtime.NewInterruptionError(
+							runtime.Interruption{Reason: runtime.InterruptionNodeLost, Node: "spot-1", CommandStarted: true},
+							&runtime.RecordedOutcomeError{ExitStatus: 0, Node: "spot-1", Cause: "node spot-1 is gone"})
+						preparer.prepareErr = lost
+					})
+
+					It("ends by the loss of the node, which the build's finish then weighs against its executions", func() {
+						Expect(stepErr).To(Equal(lost))
+						Expect(exec.EndedOverRecordedOutcome(stepErr)).To(BeTrue())
+						Expect(persistedFinishTasks(fixture, dbBuild)).To(BeEmpty())
+					})
+				})
+			})
 		})
 
 		Context("when the configuration specifies paths for outputs", func() {
