@@ -6,6 +6,7 @@ import (
 
 	"github.com/concourse/concourse/atc"
 	"github.com/concourse/concourse/atc/db"
+	"github.com/concourse/concourse/atc/db/dbtest"
 	"github.com/concourse/concourse/hangar/executioncontrol"
 	"github.com/concourse/concourse/hangar/output"
 	. "github.com/onsi/ginkgo/v2"
@@ -20,6 +21,7 @@ var _ = Describe("an exact execution closed as lost", func() {
 	var (
 		ctx     context.Context
 		factory db.PipelineRunFactory
+		run     db.PipelineRun
 		build   db.Build
 
 		spot = atc.BuildInterruption{Reason: "preempted", Pod: "task-abc", Node: "spot-1", CommandStarted: true}
@@ -109,7 +111,7 @@ var _ = Describe("an exact execution closed as lost", func() {
 			return err
 		})).To(Succeed())
 		Expect(creation.EntryBuilds).To(HaveLen(1))
-		build = creation.EntryBuilds[0]
+		run, build = creation.Run, creation.EntryBuilds[0]
 		started, err := build.Start(atc.Plan{ID: "the-plan", Task: &atc.TaskPlan{Name: "task"}})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(started).To(BeTrue())
@@ -176,6 +178,29 @@ var _ = Describe("an exact execution closed as lost", func() {
 		})
 	})
 
+	It("keeps the build from finishing while the execution is open, and lets it end by the interruption once it is lost", func() {
+		admit(true)
+		_, err := build.FinishInterrupted(db.InterruptedBuild{Interruption: spot})
+		Expect(err).To(MatchError(atc.ErrRunExecutionOpen))
+
+		Expect(lose(dead)).To(Equal(&dead))
+		Expect(open()).To(BeEmpty())
+
+		_, err = build.FinishInterrupted(db.InterruptedBuild{Interruption: spot})
+		Expect(err).NotTo(HaveOccurred())
+
+		_, err = dbConn.Exec(`UPDATE jobs SET last_scheduled=schedule_requested WHERE pipeline_id=(SELECT id FROM pipelines WHERE pipeline_run_id=$1)`, run.ID())
+		Expect(err).NotTo(HaveOccurred())
+		completed, err := dbtest.FinalizeRun(ctx, dbConn, factory, run.ID())
+		Expect(err).NotTo(HaveOccurred())
+		Expect(completed).To(BeTrue())
+		published, found, err := factory.GetRunByID(run.ID())
+		Expect(err).NotTo(HaveOccurred())
+		Expect(found).To(BeTrue())
+		Expect(published.Status()).To(Equal(atc.RunStatusErrored))
+		Expect(published.Interruption()).To(Equal(&atc.RunInterruption{Reason: "preempted", Pod: "task-abc", Node: "spot-1", Job: "entry"}))
+	})
+
 	It("closes an execution whose start was never retained: its node went before anyone could ask", func() {
 		admit(false)
 		Expect(lose(dead)).To(Equal(&dead))
@@ -214,6 +239,31 @@ var _ = Describe("an exact execution closed as lost", func() {
 		Expect(dbConn.QueryRow(`SELECT classification FROM pipeline_run_execution_closures WHERE execution_id=$1`,
 			string(admission.Identity.ExecutionID)).Scan(&classification)).To(Succeed())
 		Expect(classification).To(Equal("lost"))
+	})
+
+	It("refuses that late outcome after the Run has published as interrupted too, and the Run does not change", func() {
+		admission := admit(true)
+		lose(dead)
+		_, err := build.FinishInterrupted(db.InterruptedBuild{Interruption: spot})
+		Expect(err).NotTo(HaveOccurred())
+		_, err = dbConn.Exec(`UPDATE jobs SET last_scheduled=schedule_requested WHERE pipeline_id=(SELECT id FROM pipelines WHERE pipeline_run_id=$1)`, run.ID())
+		Expect(err).NotTo(HaveOccurred())
+		completed, err := dbtest.FinalizeRun(ctx, dbConn, factory, run.ID())
+		Expect(err).NotTo(HaveOccurred())
+		Expect(completed).To(BeTrue())
+
+		err = inTx(func(tx db.Tx) error {
+			return factory.RecordRunExecutionWitness(ctx, tx, build.ID(), admission.PlanID, witness(admission, executioncontrol.AcknowledgementFinish, 2))
+		})
+		Expect(err).To(HaveOccurred())
+
+		published, _, err := factory.GetRunByID(run.ID())
+		Expect(err).NotTo(HaveOccurred())
+		Expect(published.Status()).To(Equal(atc.RunStatusErrored))
+		Expect(published.Interruption()).NotTo(BeNil())
+		var buildStatus string
+		Expect(dbConn.QueryRow(`SELECT status FROM builds WHERE id=$1`, build.ID()).Scan(&buildStatus)).To(Succeed())
+		Expect(buildStatus).To(Equal("errored"))
 	})
 
 	It("does not replace an outcome the Run already retained", func() {
@@ -272,6 +322,38 @@ var _ = Describe("an exact execution closed as lost", func() {
 		admit(true)
 		lose(dead)
 		Expect(build.EndedRunExecutionPlans()).To(Equal(map[atc.PlanID]bool{"task-step": true}))
+	})
+
+	It("records that the pod was not shown dead, which the build and its Run then say", func() {
+		admit(true)
+		alive := db.LostRunExecution{Interruption: spot, PodKnownDead: false, Ledger: "did not answer"}
+		lose(alive)
+		_, err := build.FinishInterrupted(db.InterruptedBuild{Interruption: spot, CommandMayBeAlive: true})
+		Expect(err).NotTo(HaveOccurred())
+		_, err = dbConn.Exec(`UPDATE jobs SET last_scheduled=schedule_requested WHERE pipeline_id=(SELECT id FROM pipelines WHERE pipeline_run_id=$1)`, run.ID())
+		Expect(err).NotTo(HaveOccurred())
+		_, err = dbtest.FinalizeRun(ctx, dbConn, factory, run.ID())
+		Expect(err).NotTo(HaveOccurred())
+		published, _, err := factory.GetRunByID(run.ID())
+		Expect(err).NotTo(HaveOccurred())
+		Expect(published.Interruption()).NotTo(BeNil())
+		Expect(published.Interruption().LostRunMayBeAlive).To(BeTrue())
+	})
+
+	It("makes its Run say a lost run may be alive when the build then ended errored like any other", func() {
+		admit(true)
+		lose(db.LostRunExecution{Interruption: spot, PodKnownDead: false, Ledger: "did not answer"})
+		Expect(build.Finish(db.BuildStatusErrored)).To(Succeed())
+		_, err := dbConn.Exec(`UPDATE jobs SET last_scheduled=schedule_requested WHERE pipeline_id=(SELECT id FROM pipelines WHERE pipeline_run_id=$1)`, run.ID())
+		Expect(err).NotTo(HaveOccurred())
+		_, err = dbtest.FinalizeRun(ctx, dbConn, factory, run.ID())
+		Expect(err).NotTo(HaveOccurred())
+		published, _, err := factory.GetRunByID(run.ID())
+		Expect(err).NotTo(HaveOccurred())
+		Expect(published.Status()).To(Equal(atc.RunStatusErrored))
+		Expect(published.Interruption()).NotTo(BeNil())
+		Expect(published.Interruption().LostRunMayBeAlive).To(BeTrue())
+		Expect(published.Interruption().Interrupted()).To(BeFalse())
 	})
 
 	It("reads back every lost closure of the build, whichever web recorded it", func() {
