@@ -238,3 +238,20 @@ func (f *pipelineRunFactory) RunExecutionClosure(ctx context.Context, tx Tx, bui
 	}
 	return closure, nil
 }
+
+// RunTaskExecution reads the admitted execution of the task's capture: the
+// one a task with a Run result runs as. It is not found for a task whose
+// capture was started and whose execution the Run never admitted.
+func (f *pipelineRunFactory) RunTaskExecution(ctx context.Context, tx Tx, buildID int, taskID string) (RunExecutionAdmission, bool, error) {
+	var plan string
+	err := tx.QueryRowContext(ctx, `SELECT e.plan_id FROM pipeline_run_captures s
+ JOIN pipeline_run_executions e ON e.build_id=s.build_id AND e.execution_id=s.execution_id AND e.capture_output=s.output_name
+ WHERE s.build_id=$1 AND s.task_id=$2`, buildID, taskID).Scan(&plan)
+	if err == sql.ErrNoRows {
+		return RunExecutionAdmission{}, false, nil
+	}
+	if err != nil {
+		return RunExecutionAdmission{}, false, err
+	}
+	return f.RunExecution(ctx, tx, buildID, atc.PlanID(plan))
+}

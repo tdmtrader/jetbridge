@@ -14,6 +14,7 @@ import (
 	"github.com/concourse/concourse/atc/runtime"
 	"github.com/concourse/concourse/hangar/executioncontrol"
 	"github.com/concourse/concourse/hangar/output"
+	"github.com/google/uuid"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 )
@@ -664,5 +665,246 @@ var _ = Describe("Running again a step whose exact execution is lost", func() {
 	It("says nothing of a recorded outcome when the node is gone under an execution that is open", func() {
 		plane.gone = true
 		Expect(exec.EndedOverRecordedOutcome(prepare())).To(BeFalse())
+	})
+})
+
+// capturePlane is the node plane as a task with a Run result sees it when
+// its capture is prepared.
+type capturePlane struct {
+	relocationPlane
+	fails error
+	asked int
+	// before runs as the node is asked.
+	before func()
+}
+
+func (p *capturePlane) RuntimeControl(ctx context.Context, c output.Capture) (*runtime.ExecutionControl, error) {
+	p.asked++
+	if p.before != nil {
+		p.before()
+	}
+	if p.fails != nil {
+		return nil, p.fails
+	}
+	return p.relocationPlane.RuntimeControl(ctx, c)
+}
+
+// A task with a Run result is admitted on its capture's node before its
+// container is prepared. Run again after that node was lost, it meets the
+// node there first, and it ends as any step run again over an admitted
+// execution does.
+var _ = Describe("Running again a task with a Run result whose capture's node was lost", func() {
+	var (
+		ctx     context.Context
+		build   db.Build
+		author  atc.TaskPlan
+		plane   *capturePlane
+		starter *runs.ExecutionStarter
+		spec    runtime.ContainerSpec
+
+		gone   = fmt.Errorf("%w: output node spot-1 is gone", output.ErrNotFound)
+		silent = fmt.Errorf("admit: %w", &url.Error{Op: "Post", URL: "https://192.168.104.3:7780/execution/v1/admit", Err: context.DeadlineExceeded})
+	)
+
+	inTx := func(fn func(db.Tx) error) error {
+		tx, err := dbConn.Begin()
+		if err != nil {
+			return err
+		}
+		defer db.Rollback(tx)
+		if err := fn(tx); err != nil {
+			return err
+		}
+		return tx.Commit()
+	}
+	prepare := func() error {
+		_, err := starter.PrepareTask(ctx, build.ID(), author, spec)
+		return err
+	}
+	// capture starts the task's capture on spot-1, as its first preparation
+	// does; admit then admits its execution, as PrepareContainer does.
+	capture := func() db.RunCapture {
+		GinkgoHelper()
+		var started db.RunCapture
+		Expect(inTx(func(tx db.Tx) error {
+			var err error
+			started, err = runFactory.StartRunCapture(ctx, tx, build.ID(), author, time.Hour, "spot-1", "node-uid")
+			return err
+		})).To(Succeed())
+		return started
+	}
+	admit := func() db.RunExecutionAdmission {
+		GinkgoHelper()
+		started := capture()
+		var admission db.RunExecutionAdmission
+		Expect(inTx(func(tx db.Tx) error {
+			var err error
+			admission, _, err = runFactory.AdmitRunExecution(ctx, tx, db.RunExecutionRequest{
+				BuildID: build.ID(), PlanID: "author", Kind: db.ContainerTypeTask,
+				NodeName: "spot-1", NodeUID: "node-uid", Capture: started.Key(),
+			})
+			return err
+		})).To(Succeed())
+		return admission
+	}
+	finish := func(admission db.RunExecutionAdmission, exit int) {
+		GinkgoHelper()
+		Expect(inTx(func(tx db.Tx) error {
+			ack := executioncontrol.Acknowledgement{
+				ProtocolVersion: executioncontrol.ProtocolVersion, Kind: executioncontrol.AcknowledgementStart, Identity: admission.Identity,
+				LedgerSequence: 1, NodeUID: "node-uid", PodUID: "pod-uid", ProcessIdentity: "process", ObservedAt: output.NewTimestamp(time.Now()),
+			}
+			if err := runFactory.RecordRunExecutionWitness(ctx, tx, build.ID(), "author", ack); err != nil {
+				return err
+			}
+			ack.Kind, ack.LedgerSequence, ack.Outcome = executioncontrol.AcknowledgementFinish, 2, &executioncontrol.ExitOutcome{ExitCode: exit}
+			return runFactory.RecordRunExecutionWitness(ctx, tx, build.ID(), "author", ack)
+		})).To(Succeed())
+	}
+
+	BeforeEach(func() {
+		ctx = context.Background()
+		authorStep := &atc.TaskStep{
+			Name: "author", TaskID: uuid.NewString(), RunResult: &atc.RunResult{Name: "change", Output: "change"},
+			Config: &atc.TaskConfig{Platform: "linux", Run: atc.TaskRunConfig{Path: "true"}, Outputs: []atc.TaskOutputConfig{{Name: "change"}}},
+		}
+		template := savePipeline(defaultTeam, "lost-captures", atc.Config{Template: true, Jobs: atc.JobConfigs{
+			{Name: "implement", PlanSequence: []atc.Step{{Config: authorStep}}},
+		}})
+		var creation db.RunCreation
+		Expect(inTx(func(tx db.Tx) error {
+			var err error
+			creation, err = runFactory.CreateRunInTx(ctx, tx, template, db.RunParams{}, "creator", db.RunCreationOpts{HangarOutput: true})
+			return err
+		})).To(Succeed())
+		build = creation.EntryBuilds[0]
+		task := creation.Config.Jobs[0].PlanSequence[0].Config.(*atc.TaskStep)
+		author = atc.TaskPlan{Name: task.Name, TaskID: task.TaskID, RunResult: task.RunResult, Config: task.Config}
+		plane = &capturePlane{}
+		starter = &runs.ExecutionStarter{Conn: dbConn, Factory: runFactory, Source: plane,
+			Output: runs.NewOutputStarter(dbConn, runFactory, plane, time.Hour)}
+		spec = runtime.ContainerSpec{
+			TeamID: defaultTeam.ID(), Type: db.ContainerTypeTask, Dir: "/tmp/build/author",
+			Outputs: runtime.OutputPaths{"change": "/tmp/build/author/change/"},
+		}
+	})
+
+	It("ends by the loss of its node when the node is gone and its execution is open", func() {
+		admit()
+		plane.fails = gone
+
+		err := prepare()
+		interruption, lost := runtime.InterruptionOf(err)
+		Expect(lost).To(BeTrue(), "got %v", err)
+		Expect(interruption).To(Equal(runtime.Interruption{Reason: runtime.InterruptionNodeLost, Node: "spot-1", CommandStarted: true}))
+		Expect(exec.EndedOnLostExecutions(err)).To(BeTrue())
+		Expect(exec.EndedOverRecordedOutcome(err)).To(BeFalse())
+	})
+
+	It("ends on the unresolved outcome of its execution when the node is still there and cannot be asked", func() {
+		admit()
+		plane.fails = silent
+
+		err := prepare()
+		Expect(errors.Is(err, runtime.ErrExactOutcomeUnresolved)).To(BeTrue(), "got %v", err)
+		Expect(exec.EndedOnLostExecutions(err)).To(BeTrue(), "got %v", err)
+		_, lost := runtime.InterruptionOf(err)
+		Expect(lost).To(BeFalse(), "an unanswered node was taken for a lost one")
+		Expect(errors.Is(err, context.DeadlineExceeded)).To(BeFalse())
+	})
+
+	It("ends aborted, not unresolved, when the step was cancelled as it asked", func() {
+		admit()
+		cancelled, cancel := context.WithCancel(ctx)
+		defer cancel()
+		ctx = cancelled
+		plane.fails = fmt.Errorf("admit: %w", &url.Error{Op: "Post", URL: "https://192.168.104.3:7780", Err: context.Canceled})
+		// Cancelled once the Run's rows are read, as the node is asked.
+		plane.before = cancel
+
+		err := prepare()
+		Expect(errors.Is(err, context.Canceled)).To(BeTrue(), "got %v", err)
+		Expect(errors.Is(err, runtime.ErrExactOutcomeUnresolved)).To(BeFalse(), "got %v", err)
+		_, lost := runtime.InterruptionOf(err)
+		Expect(lost).To(BeFalse())
+	})
+
+	It("ends by the interruption its lost closure records, before the node is asked or its capture is read", func() {
+		admission := admit()
+		Expect(inTx(func(tx db.Tx) error {
+			_, err := runFactory.RecordLostRunExecution(ctx, tx, build.ID(), "author", db.LostRunExecution{
+				Interruption: atc.BuildInterruption{Reason: "preempted", Pod: "author-abc", Node: "spot-1", CommandStarted: true},
+				PodKnownDead: true, Ledger: "node spot-1 is gone",
+			})
+			return err
+		})).To(Succeed())
+		plane.fails = errors.New("the node plane was asked about a lost execution")
+
+		err := prepare()
+		interruption, lost := runtime.InterruptionOf(err)
+		Expect(lost).To(BeTrue(), "got %v", err)
+		Expect(interruption).To(Equal(runtime.Interruption{Reason: runtime.InterruptionPreempted, Pod: "author-abc", Node: "spot-1", CommandStarted: true}))
+		Expect(plane.asked).To(BeZero())
+
+		By("ending the same way once the capture's deadline has failed the capture")
+		captures := db.NewHangarOutputRepository(db.HangarConsumerPrefixForComponent())
+		Expect(inTx(func(tx db.Tx) error {
+			_, err := captures.MarkFailed(ctx, tx, admission.Capture, "capture deadline passed")
+			return err
+		})).To(Succeed())
+		Expect(prepare()).To(MatchError(err.Error()))
+	})
+
+	It("ends by the recorded outcome when the Run recorded that its command failed", func() {
+		finish(admit(), 2)
+		plane.fails = gone
+
+		err := prepare()
+		recorded, ok := runtime.RecordedOutcomeOf(err)
+		Expect(ok).To(BeTrue(), "got %v", err)
+		Expect(recorded.ExitStatus).To(Equal(2))
+		_, lost := runtime.InterruptionOf(err)
+		Expect(lost).To(BeFalse())
+	})
+
+	It("errors for a reason of its own when the node answers and refuses", func() {
+		admit()
+		plane.fails = fmt.Errorf("the output plane refused admit with 409: %w", output.ErrConflict)
+
+		err := prepare()
+		Expect(err).To(MatchError(plane.fails))
+		Expect(exec.EndedOnLostExecutions(err)).To(BeFalse())
+	})
+
+	// The capture is started and its node chosen before the Run admits the
+	// execution. A node lost in between took nothing of the Run's with it.
+	for _, node := range []struct {
+		says  string
+		fails *error
+	}{{"is gone", &gone}, {"cannot be asked", &silent}} {
+		It("errors for a reason of its own when its execution was never admitted and the node "+node.says, func() {
+			capture()
+			plane.fails = *node.fails
+
+			err := prepare()
+			Expect(err).To(MatchError(plane.fails))
+			_, lost := runtime.InterruptionOf(err)
+			Expect(lost).To(BeFalse(), "a first preparation's failure was taken for an interruption")
+			Expect(exec.EndedOnLostExecutions(err)).To(BeFalse())
+		})
+	}
+
+	It("errors for a reason of its own when it is prepared for the first time and its node cannot be asked", func() {
+		plane.fails = silent
+
+		err := prepare()
+		Expect(err).To(MatchError(plane.fails))
+		Expect(exec.EndedOnLostExecutions(err)).To(BeFalse())
+	})
+
+	It("prepares a task whose execution is open on a node that answers as it always did", func() {
+		admit()
+		Expect(prepare()).To(Succeed())
+		Expect(plane.asked).To(Equal(1))
 	})
 })

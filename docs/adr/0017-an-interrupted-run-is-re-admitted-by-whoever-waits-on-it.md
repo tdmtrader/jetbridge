@@ -517,7 +517,24 @@ execution was closed as lost two minutes later, the build was errored like
 any other, and its Run was not interrupted. The rule is narrow on purpose:
 
 - only a step run again, over an execution the Run had already admitted. A
-  step run for the first time whose node cannot be asked errors as before;
+  step run for the first time whose node cannot be asked errors as before.
+  A task with a Run result meets its node earlier than any other step, when
+  its capture is prepared (`runs.ExecutionStarter.PrepareTask`, before
+  `PrepareContainer`), and the same holds there: with an execution the Run
+  admitted, a closure as lost ends it by the closure's interruption before
+  the capture is read or the node asked, a node that is gone ends it by the
+  loss of the node, and a node that cannot be asked leaves its outcome
+  unresolved. It used to end on the node plane's error there, which read
+  as a reason of the build's own: the execution was closed as lost and the
+  Run was errored with no interruption, so a compose Run was ejected and a
+  land Run was given another at once. A capture whose node was chosen and
+  whose execution the Run never admitted is a first preparation, and its
+  error is its own;
+- only what the node plane answered when asked for the node. The same
+  not-found and the same refusal of an identity from the database, about a
+  capture or an admission, are the build's own error;
+- only a request that got no answer. A node that answers and refuses has
+  answered, and that error is the build's own;
 - not a step whose own context has ended: an abort is an abort and a
   `timeout:` a timeout;
 - it closes nothing and decides nothing. Whether the execution is lost, and
