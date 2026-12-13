@@ -1128,7 +1128,17 @@ func (b *engineBuild) finishOverRunOutput(logger lager.Logger, status atc.BuildS
 			// The executions the build ended over are asked about once. Those
 			// that are lost are closed as lost, and a build that nothing
 			// else ended is then finished by that interruption.
-			if !askedLost && status == atc.StatusErrored && b.lostExecutions != nil {
+			//
+			// They are asked about whatever the plan ended as. A plan ends
+			// succeeded or failed over an open execution when a `try` or a
+			// `timeout` took its step's error, or when a fail-fast sibling
+			// of a failed step was cancelled before it reattached; run
+			// again, it ends the same way, and nothing else would ever close
+			// the execution. Closing it does not change what the plan ended
+			// as: only an errored build that nothing else ended is finished
+			// by an interruption (closeLostExecutions), and the build is
+			// finished with the status it has.
+			if !askedLost && b.lostExecutions != nil {
 				askedLost = true
 				lost, closed, _ := b.closeLostExecutions(logger, ended)
 				// The asking can hold the finish for minutes. A build aborted

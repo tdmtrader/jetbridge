@@ -1034,6 +1034,89 @@ var _ = Describe("Engine", func() {
 									})
 								})
 
+								// The plan can end succeeded or failed over an
+								// execution with no closure: a `try` or a
+								// `timeout` swallowed its step's error, or a
+								// fail-fast sibling of a failed step was
+								// cancelled before it reattached. Nothing closes
+								// it while the plan is run again and again.
+								Context("when the build did not error, over an execution with no closure, and the web can ask whether it is lost", func() {
+									var closer *scriptedLostExecutions
+									spot := atc.BuildInterruption{Reason: "preempted", Pod: "task-abc", Node: "spot-1", CommandStarted: true}
+
+									BeforeEach(func() {
+										pending.answers = []error{atc.ErrRunExecutionOpen}
+										closer = &scriptedLostExecutions{closed: db.ClosedLostRunExecutions{
+											Lost: []db.LostRunExecution{{Interruption: spot, PodKnownDead: true, Ledger: "node spot-1 is gone"}},
+										}}
+										lostExecutions = closer
+									})
+
+									It("closes the lost execution and finishes the build succeeded, as its plan ended, with no interruption", func() {
+										waitGroup.Wait()
+										Expect(fakeStep.RunCallCount()).To(Equal(1))
+										Expect(closer.asked()).To(Equal([]int{realBuild.ID()}))
+										Expect(pending.finishes()).To(Equal([]db.BuildStatus{db.BuildStatusSucceeded, db.BuildStatusSucceeded}))
+										Expect(realBuild.Reload()).To(BeTrue())
+										Expect(realBuild.Status()).To(Equal(db.BuildStatusSucceeded))
+										Expect(realBuild.Interruption()).To(BeNil())
+										Expect(realBuild.LostRunMayBeAlive()).To(BeFalse())
+									})
+
+									Context("and its plan ended failed", func() {
+										BeforeEach(func() {
+											fakeStep.RunReturns(false, nil)
+										})
+
+										It("closes the lost execution and finishes the build failed", func() {
+											waitGroup.Wait()
+											Expect(closer.asked()).To(HaveLen(1))
+											Expect(realBuild.Reload()).To(BeTrue())
+											Expect(realBuild.Status()).To(Equal(db.BuildStatusFailed))
+											Expect(realBuild.Interruption()).To(BeNil())
+										})
+									})
+
+									Context("and the lost execution's pod was not shown dead", func() {
+										BeforeEach(func() {
+											closer.closed.Lost[0].PodKnownDead = false
+										})
+
+										It("finishes the build as its plan ended, and says on its row that a lost run of it may be alive", func() {
+											waitGroup.Wait()
+											Expect(realBuild.Reload()).To(BeTrue())
+											Expect(realBuild.Status()).To(Equal(db.BuildStatusSucceeded))
+											Expect(realBuild.LostRunMayBeAlive()).To(BeTrue())
+										})
+									})
+
+									Context("and the execution turned out to have an outcome on its node", func() {
+										BeforeEach(func() {
+											closer.closed = db.ClosedLostRunExecutions{Retained: 1}
+										})
+
+										It("leaves the build started: the plan is run again and its step takes the outcome", func() {
+											waitGroup.Wait()
+											Expect(pending.finishes()).To(HaveLen(1))
+											Expect(realBuild.Reload()).To(BeTrue())
+											Expect(realBuild.Status()).To(Equal(db.BuildStatusStarted))
+										})
+									})
+
+									Context("and the execution is still open after the web asked", func() {
+										BeforeEach(func() {
+											closer.closed = db.ClosedLostRunExecutions{Open: 1}
+										})
+
+										It("leaves the build started for the tracker", func() {
+											waitGroup.Wait()
+											Expect(closer.asked()).To(HaveLen(1))
+											Expect(realBuild.Reload()).To(BeTrue())
+											Expect(realBuild.Status()).To(Equal(db.BuildStatusStarted))
+										})
+									})
+								})
+
 								// A step run again over an execution whose
 								// outcome its Run recorded, on a node that is
 								// gone, ends by the loss of the node: what it

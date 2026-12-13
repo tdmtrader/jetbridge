@@ -363,10 +363,20 @@ never run again, by anyone; its build ends by the interruption, its Run
 publishes as interrupted, and the Run is what repeats, as a new Run with new
 exact executions that reuses nothing of the lost one.
 
-**Who decides, and when.** A Run build that ended `errored` and cannot
-finish over an open execution asks, once, at its finish
-(`engine.LostExecutionCloser`, `runs.LostExecutions`). For each open
-execution of the build:
+**Who decides, and when.** A Run build that cannot finish over an open
+execution asks, once, at its finish (`engine.LostExecutionCloser`,
+`runs.LostExecutions`), whatever its plan ended as. Mostly that is
+`errored`. A plan also ends succeeded or failed over an open execution: a
+`try` or a `timeout` took the error of the step that lost its pod, or a
+step run again ended failed by its recorded outcome and a fail-fast
+`in_parallel` cancelled a sibling before it reattached to its own
+execution. Run again, such a plan ends the same way, so a finish that asked
+only for an errored build left the build started and its Run running until
+its gate's `wait` ran out. Closing the execution does not change what the
+plan ended as: the build is finished succeeded or failed, with no
+interruption, and its Run is not an interrupted Run; a closure with
+`pod_known_dead: false` still makes the build, and its Run, say that a lost
+run may be alive. For each open execution of the build:
 
 - *Its pod is not known dead and nothing is taking it.* It is not lost. It
   stays open and the build is left to the tracker, as before. An unresolved
