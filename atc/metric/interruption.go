@@ -82,7 +82,7 @@ var stepInterruptionOutcomeLabels = []string{
 // Every family carries every member of its labels from the start, at zero: a
 // rate() over a reason or an outcome that has not happened reads 0, and an
 // alert on it is not "no data" on a cluster that has lost no node yet. The
-// sets are small and closed: 10, 20, 11, 5, 12 and 6 series.
+// sets are small and closed: 10, 20, 11, 5, 13 and 6 series.
 func init() {
 	for _, reason := range interruptionReasonLabels {
 		for _, started := range []bool{true, false} {

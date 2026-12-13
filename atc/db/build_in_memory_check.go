@@ -576,6 +576,24 @@ func (b *inMemoryCheckBuild) IsAbortedInDB() (bool, error) {
 
 // HasStepContainers is false: an in-memory check build is not resumed by
 // another web, and is never rerun.
+// NoteLostRunMayBeAlive records nothing: a check has no Run, and runs again
+// on its interval.
+func (b *inMemoryCheckBuild) NoteLostRunMayBeAlive() error { return nil }
+
+// EndedRunExecutionPlans is empty: a check has no exact execution.
+func (b *inMemoryCheckBuild) EndedRunExecutionPlans() (map[atc.PlanID]bool, error) {
+	return nil, nil
+}
+
+// HasOpenRunExecution is false: a check has no exact execution.
+func (b *inMemoryCheckBuild) HasOpenRunExecution() (bool, error) { return false, nil }
+
+// OfPipelineRun is false: a check is of no run.
+func (b *inMemoryCheckBuild) OfPipelineRun() bool { return false }
+
+// LostRunMayBeAlive is false, as nothing is recorded.
+func (b *inMemoryCheckBuild) LostRunMayBeAlive() (bool, error) { return false, nil }
+
 func (b *inMemoryCheckBuild) HasStepContainers() (bool, error) {
 	return false, nil
 }

@@ -50,6 +50,33 @@ type BuildInterruption struct {
 	Node   string `json:"node,omitempty"`
 	// CommandStarted is false only when nothing of the step's command ran.
 	CommandStarted bool `json:"command_started"`
+	// LostRunMayBeAlive is true when a lost run of one of the build's steps
+	// was not shown to have ended: its pod neither ended nor left the API,
+	// or a pod the build was given by a web before this one is not known
+	// dead.
+	// Nothing is run beside such a build: no automatic rerun of it, and no
+	// Run admitted again in place of its Run.
+	//
+	// It is always written, true or false. A record without it was written
+	// by a web that did not say, and is read as one that may be alive.
+	LostRunMayBeAlive bool `json:"lost_run_may_be_alive"`
+	// EarlierPodsUnanswered is true when the build was run before and its
+	// pods could not be asked about as it ended. That is no answer, and is
+	// not LostRunMayBeAlive: a job's build is not rerun automatically on it,
+	// and nothing else follows from it.
+	EarlierPodsUnanswered bool `json:"earlier_pods_unanswered,omitempty"`
+	// StoppedChildRunNotSeenToEnd is true when a waited run_pipeline step
+	// of the build asked its child run to stop and the build did not see
+	// that run end before it finished. A job's build is not rerun
+	// automatically on it: the rerun's step would admit another run beside
+	// that one. It is not the build's LostRunMayBeAlive, and its Run reads
+	// it as one: nothing is admitted in the place of a Run with such a
+	// build.
+	StoppedChildRunNotSeenToEnd bool `json:"stopped_child_run_not_seen_to_end,omitempty"`
+	// RepeatOff is true when the build's job says `repeat_on_node_loss:
+	// false`, or its config could not be read to tell: the job is gone, or
+	// its config does not parse.
+	RepeatOff bool `json:"repeat_off,omitempty"`
 }
 
 type RerunOfBuild struct {
