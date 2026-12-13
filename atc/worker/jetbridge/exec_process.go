@@ -548,12 +548,28 @@ func (p *execProcess) Wait(ctx context.Context) (result runtime.ProcessResult, r
 		}
 	}
 
+	// An exact execution whose pod only ended, with nothing saying it was
+	// taken, failed on its own: the exit its stream carried is its outcome,
+	// as it is when the pod's end reaches the API after the exit was
+	// recorded. Unresolved, it would be closed as lost and its Run admitted
+	// again. The pod is read once more below before the exit is recorded.
+	if p.control != nil && podLost.onlyEnded(err) {
+		logger.Info("exact-pod-ended-with-its-command", lager.Data{
+			"pod": p.podName, "evidence": podLost.evidence, "exec": fmt.Sprint(err),
+		})
+		podLost = nil
+	}
+
 	// The pod was lost under the running command. Whatever the stream made of
 	// it -- an exit code, an error, or the nil a clean exit gives -- is not
 	// the command's answer. A controlled execution asks its ledger, as it
 	// does for every other destroyed pod below.
 	if podLost != nil {
 		if p.control != nil {
+			logger.Info("exact-pod-lost-during-exec", lager.Data{
+				"pod": p.podName, "reason": string(podLost.reason), "evidence": podLost.evidence,
+				"exec": fmt.Sprint(err),
+			})
 			return p.reportExactOutcomeWithoutRerunning(commandCtx)
 		}
 		// What the transport made of it goes in the message, as it does when
@@ -602,6 +618,7 @@ func (p *execProcess) Wait(ctx context.Context) (result runtime.ProcessResult, r
 			// a non-zero exit may use.
 			if destroyed := p.confirmPodSurvivedExec(commandCtx, exitCode); destroyed != nil {
 				if p.control != nil {
+					logger.Info("exact-pod-destroyed-during-exec", lager.Data{"pod": p.podName, "error": destroyed.Error()})
 					return p.reportExactOutcomeWithoutRerunning(commandCtx)
 				}
 				logger.Error("pod-destroyed-during-exec", destroyed)
