@@ -63,13 +63,6 @@ const lostExecutionProbeFloor = 10 * time.Second
 //     and an outcome that node delivers later is refused by the closure.
 //   - Its node says it never started: it is not lost. Closing a start that
 //     never happened is the cancellation worker's, by the node's stop fence.
-//
-// Landing note, removed by the change that makes it untrue: nothing calls
-// CloseLost yet. The engine's finish path does, and the web's wiring builds
-// this for it; they land with the Run's publication of its interruption
-// (atc.RunInterruption), after everything that reads one. Until then a build
-// that ended over an open execution is refused its finish and run again by
-// the tracker, as it is on the trunk.
 type LostExecutions struct {
 	Conn    db.DbConn
 	Factory db.PipelineRunFactory

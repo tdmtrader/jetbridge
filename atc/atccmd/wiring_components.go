@@ -19,10 +19,12 @@ import (
 	"github.com/concourse/concourse/atc/creds/idtoken"
 	"github.com/concourse/concourse/atc/db"
 	"github.com/concourse/concourse/atc/db/lock"
+	"github.com/concourse/concourse/atc/exec"
 	"github.com/concourse/concourse/atc/gc"
 	"github.com/concourse/concourse/atc/imageresolver"
 	"github.com/concourse/concourse/atc/lidar"
 	"github.com/concourse/concourse/atc/pauser"
+	"github.com/concourse/concourse/atc/runs"
 	"github.com/concourse/concourse/atc/scheduler"
 	"github.com/concourse/concourse/atc/scheduler/algorithm"
 	"github.com/concourse/concourse/atc/util"
@@ -102,6 +104,20 @@ func (cmd *RunCommand) backendComponents(
 		imgResolver,
 		childRunAdmitter,
 	)
+	// A build that finishes reads the port's record of the child runs its
+	// run_pipeline steps admitted, for those asked to stop (ADR-0017).
+	if children, ok := childRunAdmitter.(exec.BuildChildRuns); ok {
+		engine = engine.WithChildRuns(children)
+	}
+	if cmd.runCancellationSource != nil {
+		if source, ok := cmd.runCancellationSource.(runs.LostExecutionSource); ok {
+			// A Run build that ended over an exact execution with no closure
+			// asks whether it is lost with its node (ADR-0017).
+			engine = engine.WithLostExecutions(&runs.LostExecutions{
+				Conn: dbConn, Factory: db.NewPipelineRunFactory(dbConn, lockFactory), Source: source,
+			})
+		}
+	}
 
 	components := []RunnableComponent{
 		{
