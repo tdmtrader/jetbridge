@@ -3,6 +3,7 @@ package composition_test
 import (
 	"context"
 	"sync"
+	"time"
 
 	"github.com/concourse/concourse/atc"
 	"github.com/concourse/concourse/atc/agent/composition"
@@ -136,5 +137,109 @@ var _ = Describe("two admissions of the same call, racing on two connections", f
 		// does.
 		Expect(results[0].Number).To(Equal(results[1].Number))
 		Expect(results[0].Number).To(Equal(runNumber(results[0].RunID)))
+	})
+})
+
+// metAdmitter is the real port with a meeting point in front of the
+// admission itself: by then a request has made every check this package
+// makes of the step's other attempts. Each side says it has arrived and
+// waits for the other, for a while: two requests that are serialized never
+// both arrive, and the one that holds the way goes on alone.
+type metAdmitter struct {
+	runs.Admitter
+
+	arrived     chan struct{}
+	peerArrived chan struct{}
+}
+
+func (a metAdmitter) AdmitVersionedRun(ctx context.Context, tx runs.Tx, admission runs.Admission) (runs.Run, bool, error) {
+	close(a.arrived)
+	select {
+	case <-a.peerArrived:
+	case <-time.After(time.Second):
+	}
+	return a.Admitter.AdmitVersionedRun(ctx, tx, admission)
+}
+
+// One child of a step runs at a time across its attempts. Two webs can ask
+// for the same build at once -- the tracking lock is released while a
+// draining web's step is still live -- and they need not ask the same thing:
+// the web that is draining asks for a Run in place of the earlier attempt's
+// interrupted one, while the web that took the build over, whose own run of
+// that attempt was cut short, asks for the later attempt's first.
+var _ = Describe("an earlier attempt's readmission and a later attempt's first admission, racing on two connections", func() {
+	It("admits one of them, and tells the other of it", func() {
+		ctx := context.Background()
+		earlier := composition.Request{
+			BuildID:     buildID,
+			PlanID:      atc.PlanID("race/first"),
+			Template:    templateRef,
+			Principal:   principal,
+			InputDigest: "sha256:raced",
+			Before:      []atc.PlanID{"race/second"},
+		}
+		first, err := service.Admit(ctx, earlier)
+		Expect(err).NotTo(HaveOccurred())
+		_, err = dbConn.Exec(`ALTER TABLE pipeline_runs DISABLE TRIGGER run_terminal_result_match`)
+		Expect(err).NotTo(HaveOccurred())
+		_, err = dbConn.Exec(`UPDATE pipeline_runs SET status = 'errored', completed_at = now(), result_manifest = '{}' WHERE id = $1`, first.RunID)
+		Expect(err).NotTo(HaveOccurred())
+		_, err = dbConn.Exec(`ALTER TABLE pipeline_runs ENABLE TRIGGER run_terminal_result_match`)
+		Expect(err).NotTo(HaveOccurred())
+
+		again := earlier
+		again.Readmission = 1
+		later := composition.Request{
+			BuildID:     buildID,
+			PlanID:      atc.PlanID("race/second"),
+			Template:    templateRef,
+			Principal:   principal,
+			InputDigest: "sha256:raced",
+			After:       []atc.PlanID{"race/first"},
+		}
+
+		meet := [2]chan struct{}{make(chan struct{}), make(chan struct{})}
+		var services [2]*composition.Service
+		for i := range services {
+			conn := postgresRunner.OpenConn()
+			DeferCleanup(func() {
+				Expect(conn.Close()).To(Succeed())
+			})
+			services[i] = composition.NewService(metAdmitter{
+				Admitter:    newAdmitter(conn),
+				arrived:     meet[i],
+				peerArrived: meet[1-i],
+			})
+		}
+
+		var (
+			results [2]composition.Result
+			errs    [2]error
+			wg      sync.WaitGroup
+		)
+		wg.Add(2)
+		for i, req := range []composition.Request{again, later} {
+			go func() {
+				defer GinkgoRecover()
+				defer wg.Done()
+				results[i], errs[i] = services[i].Admit(ctx, req)
+			}()
+		}
+		wg.Wait()
+		Expect(errs[0]).NotTo(HaveOccurred())
+		Expect(errs[1]).NotTo(HaveOccurred())
+
+		Expect(countOf("SELECT count(*) FROM pipeline_runs")).To(Equal(2), "both were admitted: two children of one step run at once")
+		readmitted, followed := results[0], results[1]
+		if readmitted.RunID != 0 {
+			By("the earlier attempt's readmission was first: the later attempt is held for its Run")
+			Expect(followed.RunID).To(BeZero())
+			Expect(followed.Earlier).NotTo(BeNil())
+			Expect(followed.Earlier.Run.ID).To(Equal(readmitted.RunID))
+		} else {
+			By("the later attempt was first: the earlier attempt is over")
+			Expect(readmitted.Superseded).To(BeTrue())
+			Expect(followed.RunID).NotTo(BeZero())
+		}
 	})
 })
