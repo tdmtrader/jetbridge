@@ -45,6 +45,15 @@ const (
 // Whoever admitted an interrupted Run and waits on it -- a landing queue's
 // gate, a waited run_pipeline step -- admits another Run in its place, at
 // most twice, unless NotRepeated says why not.
+//
+// Landing note, removed by the change that makes it untrue: nothing writes
+// this yet, so it is nil on every Run, and a Run lost with a node is an
+// errored Run to everyone, as it is on the trunk. It is written by the Run's
+// publication once the engine closes the Run's lost executions
+// (runs.LostExecutions.CloseLost). Those two land together and last, after
+// everything that reads this -- the run_pipeline step, the landing queue's
+// gates, compose and land -- so that each protection is deployed before
+// anything can be admitted in a Run's place.
 type RunInterruption struct {
 	// Reason, Pod and Node are the interruption of the first lost build, by
 	// build id; Job is that build's job in the Run.

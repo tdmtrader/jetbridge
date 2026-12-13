@@ -2,6 +2,7 @@ package runs
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"path/filepath"
@@ -24,7 +25,35 @@ func (s *ExecutionStarter) TaskSealed(ctx context.Context, buildID int, plan atc
 
 // PrepareTask supplies only retained inputs to a stable Run task. Leases are
 // minted later, after the worker has allocated the actual container handle.
+//
+// A task with a Run result is admitted on its capture's node here, before
+// PrepareContainer. So when the task is run again over an execution the Run
+// had already admitted, it is here that the execution's closure and its node
+// are first met, and they mean what they mean there (replayFailure): a
+// closure as lost ends the step by its interruption before anything else is
+// read or asked, and a node that is gone or silent is not an error of the
+// step's own.
 func (s *ExecutionStarter) PrepareTask(ctx context.Context, buildID int, plan atc.TaskPlan, spec runtime.ContainerSpec) (runtime.ContainerSpec, error) {
+	var admitted db.RunExecutionAdmission
+	var resumed bool
+	if plan.RunResult != nil && plan.TaskID != "" {
+		var closure *db.RunExecutionClosure
+		err := s.transaction(ctx, func(tx db.Tx) error {
+			var err error
+			admitted, resumed, err = s.Factory.RunTaskExecution(ctx, tx, buildID, plan.TaskID)
+			if err != nil || !resumed {
+				return err
+			}
+			closure, err = s.Factory.RunExecutionClosure(ctx, tx, buildID, admitted.PlanID)
+			return err
+		})
+		if err != nil {
+			return spec, err
+		}
+		if closure != nil && closure.Lost != nil {
+			return spec, LostExecutionError(*closure.Lost)
+		}
+	}
 	selected, err := s.loadRunTaskResults(ctx, buildID, plan.TaskID)
 	if err != nil {
 		return spec, err
@@ -54,6 +83,10 @@ func (s *ExecutionStarter) PrepareTask(ctx context.Context, buildID int, plan at
 		}
 		prepared.ExecutionControl, err = s.Output.Prepare(ctx, buildID, plan, prepared)
 		if err != nil {
+			var node *captureNodeError
+			if resumed && errors.As(err, &node) {
+				return spec, s.replayFailure(ctx, admitted, node.err)
+			}
 			return spec, err
 		}
 	}
