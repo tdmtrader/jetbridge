@@ -219,6 +219,13 @@ func terminalPausePod(res brine.Resources, rec *brine.Recorder, daemon HangarDae
 	// The DaemonSet storage backend, which is what carries the ledger
 	// classifier the refusal is read from.
 	ready.Locator = jetbridge.NewArtifactLocator()
+	// The node ledger, which a web that can admit an exact execution always
+	// reaches: Run asks it whether the command of an execution whose pause pod
+	// has ended had started, before it asks whether the source is held. The
+	// hold here is of an execution that never started, so the ledger says so
+	// and the decision this family pins is still the classifier's.
+	ready.OutputControls = jetbridge.NewOutputControls(ready.Config,
+		jetbridge.NewNodeIPResolver(ready.Clientset), daemon.Minter)
 	ready = ready.rebuild()
 
 	// The node the daemon is on. The ATC resolves a node's address before it
