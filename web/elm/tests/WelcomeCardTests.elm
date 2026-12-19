@@ -1,4 +1,4 @@
-module WelcomeCardTests exposing (all, hasWelcomeCard)
+module WelcomeCardTests exposing (all)
 
 import Application.Application as Application
 import ColorValues
