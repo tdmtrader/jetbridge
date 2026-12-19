@@ -22,7 +22,6 @@ import Data
 import Dict
 import Expect
 import Html.Attributes as Attr
-import Http
 import HoverState
 import Message.Callback as Callback
 import Message.Effects as Effects exposing (pipelinesSectionName)
@@ -1062,11 +1061,6 @@ iSeeItLaysOutVertically =
     Query.has [ style "display" "flex", style "flex-direction" "column" ]
 
 
-iAmViewingTheDashboardOnAPhoneScreen =
-    iAmViewingTheDashboard
-        >> iAmOnAPhoneScreen
-
-
 iAmOnAPhoneScreen =
     Tuple.first
         >> Application.handleCallback
@@ -1088,12 +1082,6 @@ iAmOnAPhoneScreen =
 iAmViewingTheDashboard =
     iVisitTheDashboard
         >> dataRefreshes
-
-
-iAmViewingTheDashboardForAnInstanceGroup =
-    iVisitTheDashboard
-        >> iNavigateToTheInstanceGroup
-        >> teamDataLoads
 
 
 iVisitTheDashboard _ =
@@ -1264,13 +1252,6 @@ iAmLookingAtTheTeam =
         >> Query.first
 
 
-iSeeItIsAsWideAsTheSideBarIcon =
-    Query.has
-        [ style "width" sidebarIconWidth
-        , style "box-sizing" "border-box"
-        ]
-
-
 iAmLookingAtTheTeamIcon =
     iAmLookingAtTheTeamHeader >> Query.children [] >> Query.index 1
 
@@ -1303,21 +1284,6 @@ iSeeTheTeamName =
 
 iDoNotSeeTheOtherTeam =
     Query.hasNot [ text "other-team" ]
-
-
-iSeeItSpreadsAndCentersContents =
-    Query.has
-        [ style "align-items" "center"
-        , style "justify-content" "space-between"
-        ]
-
-
-iSeeItHas5PxPadding =
-    Query.has [ style "padding" "5px" ]
-
-
-iSeeItHasPaddingAndMargin =
-    Query.has [ style "padding" "2.5px", style "margin" "2.5px" ]
 
 
 iSeeMediumFont =
@@ -1368,10 +1334,6 @@ iSeeItFillsHeight =
 
 iSeeItDoesNotShrink =
     Query.has [ style "flex-shrink" "0" ]
-
-
-iSeeItHasRightPadding =
-    Query.has [ style "padding-right" "10px" ]
 
 
 iSeeItHasBottomPadding =
@@ -1460,24 +1422,6 @@ iSeeThePipelineIconIsWhite =
         ]
 
 
-iSeeTheFavoritedIconIsDim =
-    Query.has
-        [ style "background-image" <|
-            Assets.backgroundImage <|
-                Just <|
-                    Assets.FavoritedToggleIcon { isFavorited = False, isHovered = False, isSideBar = True }
-        ]
-
-
-iSeeTheFavoritedIconIsBright =
-    Query.has
-        [ style "background-image" <|
-            Assets.backgroundImage <|
-                Just <|
-                    Assets.FavoritedToggleIcon { isFavorited = False, isHovered = True, isSideBar = True }
-        ]
-
-
 iSeeTheTeamIcon =
     Query.has
         [ style "background-image" <|
@@ -1492,10 +1436,6 @@ iSeeTheTextIsWhite =
 
 iSeeTheTextIsBright =
     Query.has [ style "color" ColorValues.grey20 ]
-
-
-iSeeItIsBright =
-    Query.has [ style "opacity" "1" ]
 
 
 iSeeItIsDim =
@@ -1583,18 +1523,6 @@ iToggledToHighDensity =
             )
 
 
-iNavigateToTheInstanceGroup =
-    Tuple.first
-        >> Application.update
-            (TopLevelMessage.DeliveryReceived <|
-                Subscription.RouteChanged <|
-                    Routes.Dashboard
-                        { searchType = Routes.Normal "team:\"team\" group:\"group\""
-                        , dashboardView = Routes.ViewNonArchivedPipelines
-                        }
-            )
-
-
 fiveSecondsPass =
     Tuple.first
         >> Application.handleDelivery
@@ -1632,10 +1560,6 @@ iHaveAnOpenSideBar =
 
 iSeeItHasTopPadding =
     Query.has [ style "padding-top" "5px" ]
-
-
-iSeeItHasInvisibleBorder =
-    Query.has [ style "border" <| "1px solid " ++ Colors.frame ]
 
 
 iSeeItHasNarrowerLines =
@@ -1706,18 +1630,6 @@ iSeeASideBar =
     Query.has [ id "side-bar" ]
 
 
-iAmLookingAtTheLeftSideOfThePage =
-    iAmLookingBelowTheTopBar
-        >> Query.children []
-        >> Query.first
-
-
-iAmLookingBelowTheTopBar =
-    Tuple.first
-        >> Common.queryView
-        >> Query.find [ id "page-below-top-bar" ]
-
-
 iAmViewingThePipelinePageOnANonPhoneScreen =
     iAmViewingThePipelinePage
         >> Application.handleCallback
@@ -1731,24 +1643,6 @@ iAmViewingThePipelinePageOnANonPhoneScreen =
                     , y = 0
                     , width = 1200
                     , height = 900
-                    }
-                }
-            )
-
-
-iAmViewingThePipelinePageOnAPhoneScreen =
-    iAmViewingThePipelinePage
-        >> Application.handleCallback
-            (Callback.ScreenResized
-                { scene =
-                    { width = 0
-                    , height = 0
-                    }
-                , viewport =
-                    { x = 0
-                    , y = 0
-                    , width = 360
-                    , height = 640
                     }
                 }
             )
@@ -1797,22 +1691,6 @@ iSeeADarkDividingLineToTheRight =
     Query.has
         [ style "border-right" <| "1px solid " ++ ColorValues.black
         , style "opacity" "1"
-        ]
-
-
-itIsHoverable domID =
-    Expect.all
-        [ Event.simulate Event.mouseEnter
-            >> Event.expect
-                (TopLevelMessage.Update <|
-                    Message.Hover <|
-                        Just domID
-                )
-        , Event.simulate Event.mouseLeave
-            >> Event.expect
-                (TopLevelMessage.Update <|
-                    Message.Hover Nothing
-                )
         ]
 
 
@@ -1964,24 +1842,8 @@ iSeeSomeChildren =
     Query.children [] >> Query.count (Expect.greaterThan 0)
 
 
-iAmLookingAtThePipelineGroup =
-    iAmLookingAtTheSideBar >> Query.children [] >> Query.first
-
-
-iAmLookingAtTheGroupHeader =
-    iAmLookingAtThePipelineGroup >> Query.children [] >> Query.first
-
-
-iAmLookingAtTheSecondPipelineGroup =
-    iAmLookingAtTheSideBar >> Query.children [] >> Query.index 1
-
-
 iSeeTheSecondTeamName =
     Query.has [ text "other-team" ]
-
-
-iSeeABlueBackground =
-    Query.has [ style "background-color" Colors.paused ]
 
 
 myBrowserFetchedNoPipelines =
@@ -2000,19 +1862,6 @@ iHoveredThePipelineLink =
                     Just <|
                         Message.SideBarPipeline AllPipelinesSection 0
             )
-
-
-iHoveredNothing =
-    Tuple.first
-        >> Application.update (TopLevelMessage.Update <| Message.Hover Nothing)
-
-
-iSeeTheTeamNameAbove =
-    Query.children [] >> Query.first >> Query.has [ text "team" ]
-
-
-iSeeThePipelineNameBelow =
-    Query.children [] >> Query.index 1 >> Query.has [ text "pipeline" ]
 
 
 iSeeTheInstanceGroup =
@@ -2042,10 +1891,6 @@ iClickedTheOtherPipelineGroup =
                 Message.Click <|
                     Message.SideBarTeam AllPipelinesSection "other-team"
             )
-
-
-iSeeTheSecondTeamsPipeline =
-    Query.has [ text "yet-another-pipeline" ]
 
 
 iAmLookingAtTheOtherPipelineGroup =
@@ -2096,13 +1941,6 @@ iSeeItAlignsWithTheTeamName =
     Query.has [ style "margin-left" "28px" ]
 
 
-iSeeItIsALinkToThePipeline =
-    Query.has
-        [ tag "a"
-        , attribute <| Attr.href "/teams/team/pipelines/pipeline"
-        ]
-
-
 iClickAPipelineLink =
     Tuple.first
         >> Application.update
@@ -2121,10 +1959,6 @@ iSeeThePipelineGroupIsStillExpanded =
 
 iSeeItIsExpanded =
     iSeeItContainsThePipelineName
-
-
-iSeeItIsCollapsed =
-    iSeeNoPipelineNames
 
 
 iNavigateToTheDashboard =
@@ -2183,56 +2017,6 @@ iOpenTheJobBuildPage =
         >> myBrowserFetchedTheBuild
 
 
-iAmLookingAtAOneOffBuildPageOnANonPhoneScreen =
-    iOpenTheBuildPage
-        >> Tuple.first
-        >> Application.handleCallback
-            (Callback.ScreenResized
-                { scene =
-                    { width = 0
-                    , height = 0
-                    }
-                , viewport =
-                    { x = 0
-                    , y = 0
-                    , width = 1200
-                    , height = 900
-                    }
-                }
-            )
-        >> Tuple.first
-        >> Application.handleCallback
-            (Callback.BuildFetched
-                (Ok
-                    { id = 1
-                    , name = "1"
-                    , teamName = "team"
-                    , job = Nothing
-                    , status = BuildStatusStarted
-                    , duration = { startedAt = Nothing, finishedAt = Nothing }
-                    , reapTime = Nothing
-                    , createdBy = Nothing
-                    , comment = ""
-                    }
-                )
-            )
-        >> Tuple.first
-        >> Application.handleCallback
-            (Callback.AllPipelinesFetched
-                (Ok
-                    [ Data.pipeline "team" 0 |> Data.withName "pipeline" ]
-                )
-            )
-        >> Tuple.first
-
-
-iAmLookingAtTheLeftSideOfTheTopBar =
-    Common.queryView
-        >> Query.find [ id "top-bar-app" ]
-        >> Query.children []
-        >> Query.first
-
-
 myBrowserFetchesScreenSize =
     Tuple.second
         >> Common.contains Effects.GetScreenSize
@@ -2265,10 +2049,6 @@ iOpenTheNotFoundPage =
         >> Tuple.first
         >> Application.handleCallback
             (Callback.JobFetched <| Data.httpNotFound)
-
-
-iSeeAGreyBackground =
-    Query.has [ style "background-color" "#353434" ]
 
 
 iSeeADarkBackground =
