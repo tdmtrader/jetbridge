@@ -143,12 +143,12 @@ func (pass *Pass) batch() int {
 	return pass.Batch
 }
 
-// DefaultDeleteTimeout bounds one conditional delete when none is configured.
-const DefaultDeleteTimeout = 2 * time.Minute
+// defaultDeleteTimeout bounds one conditional delete when none is configured.
+const defaultDeleteTimeout = 2 * time.Minute
 
 func deleteTimeout(configured time.Duration) time.Duration {
 	if configured <= 0 {
-		return DefaultDeleteTimeout
+		return defaultDeleteTimeout
 	}
 	return configured
 }
