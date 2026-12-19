@@ -7,7 +7,6 @@ import DashboardTests exposing (iconSelector)
 import Data exposing (flags)
 import Expect exposing (Expectation)
 import Html.Attributes as Attr
-import Message.Callback exposing (Callback(..))
 import Message.Effects as Effects
 import Message.Message
 import Message.Subscription as Subscription
@@ -18,7 +17,6 @@ import Test.Html.Query as Query
 import Test.Html.Selector
     exposing
         ( attribute
-        , containing
         , id
         , style
         , tag
@@ -195,11 +193,6 @@ allCases =
 
 type alias Query =
     Application.Model -> Query.Single Msgs.TopLevelMessage
-
-
-topBar : Query
-topBar =
-    queryView >> Query.find [ id "top-bar-app" ]
 
 
 successCard : Query
@@ -545,25 +538,6 @@ firstParagraphFailureText =
                     >> Query.has
                         [ text "however, your token could not be" ]
                 , Query.index 2 >> Query.has [ text "sent to fly." ]
-                ]
-
-
-pasteInstructions : Query -> Property
-pasteInstructions query =
-    property query
-        ("says 'after copying, return to fly and paste your token "
-            ++ "into the prompt.'"
-        )
-    <|
-        Query.children []
-            >> Expect.all
-                [ Query.count (Expect.equal 3)
-                , Query.index 0
-                    >> Query.has
-                        [ text "after copying, return to fly and paste" ]
-                , Query.index 2
-                    >> Query.has
-                        [ text "your token into the prompt." ]
                 ]
 
 
