@@ -3,7 +3,6 @@ package vault
 import (
 	"crypto/tls"
 	"errors"
-	"fmt"
 	"net/http"
 	"os"
 	"path"
@@ -345,7 +344,7 @@ func (ac *APIClient) configureTLS(config *tls.Config) error {
 
 		foundClientCert = true
 	case ac.tlsConfig.ClientCert != "" || ac.tlsConfig.ClientKey != "":
-		return fmt.Errorf("both client cert and client key must be provided")
+		return errors.New("both client cert and client key must be provided")
 	}
 
 	if foundClientCert {
