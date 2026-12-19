@@ -1,27 +1,9 @@
 module FlySuccessTests exposing (all)
 
-import Common exposing (defineHoverBehaviour, queryView)
+import Common
 import FlySuccess.FlySuccess as FlySuccess
-import Html.Attributes as Attr
-import Http
-import Message.Callback exposing (Callback(..))
 import Message.Effects as Effects
-import Message.Message
-import Message.Subscription as Subscription
-import Message.TopLevelMessage as Msgs
 import Test exposing (..)
-import Test.Html.Event as Event
-import Test.Html.Query as Query
-import Test.Html.Selector
-    exposing
-        ( attribute
-        , containing
-        , id
-        , style
-        , tag
-        , text
-        )
-import Url
 
 
 all : Test
