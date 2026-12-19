@@ -78,8 +78,8 @@ Jobs whose task config interpolates `((var))` need the value exported
 
 ### Issue tracker
 
-Work is tracked in the anvil hearth at `../jetbridge-hearth` (tracks under proposals; sparks for
-unscoped ideas), never GitHub Issues or `.scratch/`. See `docs/agents/issue-tracker.md`.
+Work is tracked in Linear, in the Jetbridge project (issue keys `KOI-`), never GitHub Issues or
+`.scratch/`. The anvil hearth is a read-only archive. See `docs/agents/issue-tracker.md`.
 
 ### Domain docs
 

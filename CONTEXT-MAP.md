@@ -92,7 +92,8 @@ and variable interpolation (`vars`). They carry no vocabulary of their own.
 
 ## Words that are not in this repo
 
-Track, ticket, workflow and playbook belong to the hearth's process
-vocabulary and to the removed agentic layer. They name nothing in this
+Issue, ticket, milestone, track, workflow and playbook belong to the issue
+tracker's process vocabulary (Linear, and the retired hearth) and to the
+removed agentic layer. They name nothing in this
 codebase and must not appear in its glossaries. *Agent* is reserved for the
 Agentic context and appears in no other glossary.

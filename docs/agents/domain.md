@@ -50,9 +50,9 @@ If your output contradicts an ADR, say so explicitly instead of overriding it:
 
 > _Contradicts ADR-0002 (Hangar fails closed), but worth reopening because…_
 
-## Hearth decisions vs ADRs
+## Issue decisions vs ADRs
 
-A hearth **decision** artifact records a track-level trade-off; an ADR records
-a standing architectural rule the code must keep honouring. Something can be
-both. When a track's decision should outlive the track, write the ADR in the
-same commit.
+A decision recorded on a Linear issue is an issue-level trade-off; an ADR
+records a standing architectural rule the code must keep honouring. Something
+can be both. When an issue's decision should outlive the issue, write the ADR
+in the same commit.
