@@ -711,11 +711,11 @@ func scanPipeline(p *pipeline, scan scannable) error {
 		ttlDays              sql.NullInt64
 		cacheScope           sql.NullString
 		pipelineRunID        sql.NullInt64
-		templatePipelineID   sql.NullInt64
+		templateID           sql.NullInt64
 		runNumber            sql.NullInt64
 		templatePipelineName sql.NullString
 	)
-	err := scan.Scan(&p.id, &p.name, &groups, &varSources, &display, &nonce, &p.configVersion, &p.teamID, &p.teamName, &p.paused, &p.public, &p.archived, &lastUpdated, &parentJobID, &parentBuildID, &instanceVars, &pausedBy, &pausedAt, &p.template, &params, &keepLast, &ttlDays, &cacheScope, &p.lastRunNumber, &pipelineRunID, &templatePipelineID, &runNumber, &templatePipelineName)
+	err := scan.Scan(&p.id, &p.name, &groups, &varSources, &display, &nonce, &p.configVersion, &p.teamID, &p.teamName, &p.paused, &p.public, &p.archived, &lastUpdated, &parentJobID, &parentBuildID, &instanceVars, &pausedBy, &pausedAt, &p.template, &params, &keepLast, &ttlDays, &cacheScope, &p.lastRunNumber, &pipelineRunID, &templateID, &runNumber, &templatePipelineName)
 	if err != nil {
 		return err
 	}
@@ -724,7 +724,7 @@ func scanPipeline(p *pipeline, scan scannable) error {
 	p.parentJobID = int(parentJobID.Int64)
 	p.parentBuildID = int(parentBuildID.Int64)
 	p.pipelineRunID = int(pipelineRunID.Int64)
-	p.templateID = int(templatePipelineID.Int64)
+	p.templateID = int(templateID.Int64)
 	p.runNumber = int(runNumber.Int64)
 	p.templateName = templatePipelineName.String
 	p.cacheScope = cacheScope.String
