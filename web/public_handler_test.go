@@ -1,6 +1,7 @@
 package web_test
 
 import (
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -25,9 +26,7 @@ var _ = Describe("PublicHandler", func() {
 		recorder := httptest.NewRecorder()
 		request, err := http.NewRequest("GET", target, nil)
 		Expect(err).ToNot(HaveOccurred())
-		for k, v := range header {
-			request.Header[k] = v
-		}
+		maps.Copy(request.Header, header)
 		handler.ServeHTTP(recorder, request)
 		return recorder
 	}
