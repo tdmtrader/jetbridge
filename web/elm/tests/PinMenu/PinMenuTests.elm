@@ -1,12 +1,9 @@
 module PinMenu.PinMenuTests exposing (all)
 
 import Colors
-import Concourse
 import Data
-import Dict
 import Expect
 import HoverState
-import Json.Encode as JE
 import Message.Message exposing (DomID(..), Message(..))
 import Pipeline.PinMenu.PinMenu as PinMenu
 import Pipeline.PinMenu.Views as Views
@@ -14,9 +11,6 @@ import Pipeline.Pipeline as Pipeline
 import Routes
 import SideBar.Styles as SS
 import Test exposing (Test, describe, test)
-import Test.Html.Event as Event
-import Test.Html.Query as Query
-import Test.Html.Selector exposing (id)
 import Views.Styles
 
 
