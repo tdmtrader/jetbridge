@@ -93,8 +93,5 @@ func (w *wall) scanWall(wall *atc.Wall, scan scannable) error {
 
 func (w wall) Clear() error {
 	_, err := psql.Delete("wall").RunWith(w.conn).Exec()
-	if err != nil {
-		return err
-	}
-	return nil
+	return err
 }
