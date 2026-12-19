@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -170,9 +171,7 @@ func TestAuthenticatedExactObjectsAndNamespaceIsolation(t *testing.T) {
 	// A credential the store does not know is refused at the configuration,
 	// not admitted as some role.
 	unknown := map[string]string{"input": strings.Repeat("i", 32)}
-	for role, token := range f.tokens {
-		unknown[role] = token
-	}
+	maps.Copy(unknown, f.tokens)
 	otherRoot := t.TempDir()
 	if err := disk.Initialize(otherRoot, "other-store"); err != nil {
 		t.Fatal(err)
