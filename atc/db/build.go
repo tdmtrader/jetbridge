@@ -443,13 +443,13 @@ func (b *build) RunJobKey() string                    { return b.runJobKey }
 //
 // Ordinary pipelines are untouched: their caches stay keyed on their own job.
 func (b *build) TaskCacheIdentity() (atc.TaskCacheIdentity, bool) {
-	if b.pipelineRunID != 0 && b.templatePipelineID != 0 && b.runJobName != "" {
+	if b.pipelineRunID != 0 && b.templateID != 0 && b.runJobName != "" {
 		if b.templateCacheScope != atc.CacheScopeTemplate {
 			return atc.TaskCacheIdentity{}, false
 		}
 		return atc.TaskCacheIdentity{
 			TeamID:             b.teamID,
-			TemplatePipelineID: b.templatePipelineID,
+			TemplatePipelineID: b.templateID,
 			RunJobName:         b.runJobName,
 		}, true
 	}
@@ -1686,7 +1686,7 @@ func scanBuild(b *build, row scannable, encryptionStrategy encryption.Strategy) 
 	b.pipelineID = int(pipelineID.Int64)
 	b.pipelineName = pipelineName.String
 	b.pipelineRunID = 0
-	b.templatePipelineID = int(templatePipelineID.Int64)
+	b.templateID = int(templatePipelineID.Int64)
 	b.templatePipelineName = templatePipelineName.String
 	b.templateCacheScope = templateCacheScope.String
 	if buildPipelineRunID.Valid {
