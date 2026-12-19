@@ -1,20 +1,15 @@
 module SideBar.TeamTests exposing (all)
 
-import Common
-import Concourse
 import Data
 import Dict
 import Expect
 import HoverState exposing (TooltipPosition(..))
-import Html exposing (Html)
-import Message.Message exposing (DomID(..), Message, PipelinesSection(..))
+import Message.Message exposing (DomID(..), PipelinesSection(..))
 import Set
 import SideBar.Styles as Styles
 import SideBar.Team as Team
 import SideBar.Views as Views
 import Test exposing (Test, describe, test)
-import Test.Html.Query as Query
-import Test.Html.Selector exposing (style)
 
 
 defaultState =
