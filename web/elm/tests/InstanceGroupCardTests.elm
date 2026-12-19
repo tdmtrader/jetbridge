@@ -7,13 +7,11 @@ import Colors
 import Common
     exposing
         ( defineHoverBehaviour
-        , givenDataUnauthenticated
         , gotPipelines
         , isColorWithStripes
         )
-import Concourse exposing (Job, JsonValue(..), Pipeline)
+import Concourse
 import Concourse.BuildStatus exposing (BuildStatus(..))
-import Concourse.PipelineStatus exposing (PipelineStatus(..), StatusDetails(..))
 import DashboardInstanceGroupTests
     exposing
         ( archived
@@ -21,46 +19,23 @@ import DashboardInstanceGroupTests
         )
 import DashboardTests
     exposing
-        ( afterSeconds
-        , amber
-        , apiData
-        , blue
-        , brown
-        , circularJobs
-        , darkGrey
-        , fadedGreen
-        , givenDataAndUser
-        , green
-        , iconSelector
-        , job
-        , jobWithNameTransitionedAt
-        , lightGrey
-        , middleGrey
-        , orange
-        , otherJob
-        , red
-        , running
-        , userWithRoles
+        ( iconSelector
         , whenOnDashboard
         , whenOnDashboardViewingAllPipelines
-        , white
         )
 import Data
-import Dict
-import Expect exposing (Expectation)
-import Html.Attributes as Attr
+import Expect
 import Message.Callback as Callback
 import Message.Effects as Effects
 import Message.Message as Msgs exposing (DomID(..), PipelinesSection(..))
-import Message.Subscription exposing (Delivery(..), Interval(..))
+import Message.Subscription exposing (Delivery(..))
 import Message.TopLevelMessage as ApplicationMsgs
 import Routes
 import Set
 import Test exposing (Test, describe, test)
 import Test.Html.Event as Event
 import Test.Html.Query as Query
-import Test.Html.Selector exposing (attribute, class, containing, id, style, tag, text)
-import Time
+import Test.Html.Selector exposing (class, containing, id, style, tag, text)
 
 
 all : Test
