@@ -724,7 +724,7 @@ func scanPipeline(p *pipeline, scan scannable) error {
 	p.parentJobID = int(parentJobID.Int64)
 	p.parentBuildID = int(parentBuildID.Int64)
 	p.pipelineRunID = int(pipelineRunID.Int64)
-	p.templatePipelineID = int(templatePipelineID.Int64)
+	p.templateID = int(templatePipelineID.Int64)
 	p.runNumber = int(runNumber.Int64)
 	p.templatePipelineName = templatePipelineName.String
 	p.cacheScope = cacheScope.String
