@@ -64,6 +64,7 @@ type WorkerReady struct {
 	VolumeRepo       db.VolumeRepository
 	Executor         jetbridge.PodExecutor
 	DaemonClient     *jetbridge.DaemonClient
+	OutputControls   jetbridge.OutputControlResolver
 	Locator          *jetbridge.ArtifactLocator
 	ProducerExecutor jetbridge.PodExecutor
 	Daemon           *realDaemon
@@ -1377,6 +1378,7 @@ func (w WorkerReady) rebuildWith(executor jetbridge.PodExecutor) WorkerReady {
 		VolumeRepo:      w.VolumeRepo,
 		ArtifactLocator: w.Locator,
 		DaemonClient:    w.DaemonClient,
+		OutputControls:  w.OutputControls,
 	})
 	return w
 }
