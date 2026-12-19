@@ -71,12 +71,11 @@ var _ = Describe("CheckAuthorizationHandler", func() {
 		})
 
 		JustBeforeEach(func() {
-			var err error
-
 			if authorization != "" {
 				request.Header.Set("Authorization", authorization)
 			}
 
+			var err error
 			response, err = client.Do(request)
 			Expect(err).NotTo(HaveOccurred())
 		})
