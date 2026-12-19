@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 
 	"github.com/concourse/concourse/atc"
@@ -145,12 +146,9 @@ func CheckForUnknownInputMappings(inputMappings []flaghelpers.InputPairFlag, val
 }
 
 func TaskInputsContainsName(inputs []atc.TaskInputConfig, name string) bool {
-	for _, input := range inputs {
-		if input.Name == name {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(inputs, func(input atc.TaskInputConfig) bool {
+		return input.Name == name
+	})
 }
 
 func GenerateLocalInputs(
