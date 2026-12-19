@@ -1,21 +1,16 @@
 module SideBar.PipelineTests exposing (instancedPipeline, regularPipeline)
 
 import Assets
-import Colors
-import Common
 import Concourse
 import Data
 import Expect
 import HoverState exposing (TooltipPosition(..))
-import Html exposing (Html)
-import Message.Message exposing (DomID(..), Message, PipelinesSection(..))
+import Message.Message exposing (DomID(..), PipelinesSection(..))
 import Set
 import SideBar.Pipeline as Pipeline
 import SideBar.Styles as Styles
 import SideBar.Views as Views
 import Test exposing (Test, describe, test)
-import Test.Html.Query as Query
-import Test.Html.Selector exposing (style)
 
 
 defaultState =
@@ -293,17 +288,3 @@ viewInstancedPipeline { active, hovered, favorited, isFavoritesSection } p =
 
 pipeline =
     Data.pipeline "team" 0 |> Data.withName "pipeline"
-
-
-pipelineIcon : Html Message -> Query.Single Message
-pipelineIcon =
-    Query.fromHtml
-        >> Query.children []
-        >> Query.index 0
-
-
-pipelineName : Html Message -> Query.Single Message
-pipelineName =
-    Query.fromHtml
-        >> Query.children []
-        >> Query.index 1
