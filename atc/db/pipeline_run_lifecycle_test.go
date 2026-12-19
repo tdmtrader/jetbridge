@@ -660,7 +660,11 @@ var _ = Describe("Pipeline run lifecycle structural guard", func() {
 		consumeBody := string(jobSource)[consumeStart : consumeStart+consumeEnd]
 		Expect(consumeBody).To(ContainSubstring("attemptRunCompletion("), "schedule consumption must be the second completion call site")
 		Expect(consumeBody).NotTo(ContainSubstring("noBuild"), "schedule consumption must not gate completion on a scheduler no-build hint")
-		Expect(string(jobSource)).NotTo(ContainSubstring("UpdateLastScheduled"), "the obsolete independent consumer must be removed")
+		for _, name := range typeSourceFiles("job") {
+			source, err := os.ReadFile(name)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(string(source)).NotTo(ContainSubstring("UpdateLastScheduled"), "the obsolete independent consumer must be removed ("+name+")")
+		}
 
 		pauseStart := strings.Index(string(pipelineSource), "func (p *pipeline) Pause(pausedBy string)")
 		Expect(pauseStart).To(BeNumerically(">=", 0), "guard must find payload pause")
@@ -687,8 +691,9 @@ var _ = Describe("Pipeline run lifecycle structural guard", func() {
 
 		Expect(string(lockSource)).To(ContainSubstring("ErrPipelineRunTerminal{"), "canonical admission must own the terminal refusal")
 		Expect(string(lockSource)).NotTo(ContainSubstring("ReopenTerminal"), "no caller may opt out of the terminal refusal")
-		reopenScan := []string{"pipeline_run_lock.go", "pipeline_run_lifecycle.go", "job.go", "pipeline.go"}
+		reopenScan := []string{"pipeline_run_lock.go", "pipeline_run_lifecycle.go", "pipeline.go"}
 		reopenScan = append(reopenScan, typeSourceFiles("build")...)
+		reopenScan = append(reopenScan, typeSourceFiles("job")...)
 		for _, name := range reopenScan {
 			source, err := os.ReadFile(name)
 			Expect(err).NotTo(HaveOccurred())

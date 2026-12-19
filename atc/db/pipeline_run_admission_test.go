@@ -276,10 +276,12 @@ var _ = Describe("run build identity structural guard", func() {
 		}
 		Expect(matchedWriteSites).To(BeNumerically(">", 0), "guard must discover build write sites")
 
-		jobSource, err := os.ReadFile("job.go")
-		Expect(err).NotTo(HaveOccurred())
-		Expect(string(jobSource)).NotTo(ContainSubstring("INSERT INTO builds"))
-		Expect(string(jobSource)).NotTo(ContainSubstring("Insert(\"builds\")"))
+		for _, name := range typeSourceFiles("job") {
+			jobSource, err := os.ReadFile(name)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(string(jobSource)).NotTo(ContainSubstring("INSERT INTO builds"), name)
+			Expect(string(jobSource)).NotTo(ContainSubstring("Insert(\"builds\")"), name)
+		}
 
 		pipelineSource, err := os.ReadFile("pipeline.go")
 		Expect(err).NotTo(HaveOccurred())
