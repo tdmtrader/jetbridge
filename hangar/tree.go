@@ -1106,7 +1106,7 @@ func normalizeExistingDirectory(root *os.Root, name string) (fs.FileInfo, error)
 		return nil, err
 	}
 	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-		return nil, fmt.Errorf("path is not the materialized directory")
+		return nil, errors.New("path is not the materialized directory")
 	}
 	directory, err := root.Open(name)
 	if err != nil {
@@ -1114,7 +1114,7 @@ func normalizeExistingDirectory(root *os.Root, name string) (fs.FileInfo, error)
 	}
 	openedInfo, statErr := directory.Stat()
 	if statErr == nil && (!openedInfo.IsDir() || !os.SameFile(info, openedInfo)) {
-		statErr = fmt.Errorf("directory changed while opening")
+		statErr = errors.New("directory changed while opening")
 	}
 	chmodErr := error(nil)
 	if statErr == nil {
