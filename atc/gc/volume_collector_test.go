@@ -64,9 +64,9 @@ var _ = Describe("VolumeCollector", func() {
 		})
 
 		Context("when there are volumes the worker has stopped reporting", func() {
-			// RemoveMissingVolumes deletes created/failed volumes whose
-			// missing_since is further back than the grace period
-			// (volume_repository.go:167-173). missing_since is set by the
+			// RemoveMissingVolumes (volume_repository_gc.go) deletes
+			// created/failed volumes whose missing_since is further back than
+			// the grace period. missing_since is set by the
 			// container/volume reaper, so fixtures write it directly -- the same
 			// thing the sibling volume_repository_test.go does.
 			//
