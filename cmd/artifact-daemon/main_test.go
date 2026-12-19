@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"flag"
 	"slices"
 	"strings"
 	"testing"
@@ -135,5 +137,33 @@ func TestCleanupRemovesTheLabelThenShutsDownThenClosesThePlane(t *testing.T) {
 	// A daemon that never got that far passes nothing, and cleanup still runs.
 	if err := cleanupDaemonServices(context.Background(), nil, nil, nil); err != nil {
 		t.Fatalf("cleanup with nothing to clean up: %v", err)
+	}
+}
+
+// Validate refuses under the action the log line names, checking the TLS
+// triple before either key, so each refusal is reported as the daemon always
+// reported it.
+func TestValidateNamesTheRefusedSetting(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		args   []string
+		action string
+	}{
+		{"partial tls triple", []string{"--tls-cert=/tls/tls.crt", "--resolve-capability-key=/nonexistent"}, "tls-config-invalid"},
+		{"no resolve key", nil, "failed-to-load-resolve-capability-key"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			flags := flag.NewFlagSet("artifact-daemon", flag.ContinueOnError)
+			var config Config
+			BindFlags(flags, &config)
+			if err := flags.Parse(tc.args); err != nil {
+				t.Fatal(err)
+			}
+			_, err := config.Validate()
+			var refusal *startupRefusal
+			if !errors.As(err, &refusal) || refusal.action != tc.action {
+				t.Errorf("Validate() = %v, want a refusal logged as %q", err, tc.action)
+			}
+		})
 	}
 }
