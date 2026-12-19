@@ -8,7 +8,7 @@ import (
 	"code.cloudfoundry.org/lager/v3/lagerctx"
 )
 
-const AbortedLogMessage = "interrupted"
+const abortedLogMessage = "interrupted"
 const TimeoutLogMessage = "timeout exceeded"
 
 type LogErrorStep struct {
@@ -38,7 +38,7 @@ func (step LogErrorStep) Run(ctx context.Context, state RunState) (bool, error) 
 	// some budget underneath it, which is not the step timing out.
 	switch {
 	case errors.Is(runErr, context.Canceled) || errors.Is(ctx.Err(), context.Canceled):
-		message = AbortedLogMessage
+		message = abortedLogMessage
 	case isStepTimeout(runErr) || stepTimedOut(ctx):
 		message = TimeoutLogMessage
 	default:
@@ -54,7 +54,7 @@ func (step LogErrorStep) Run(ctx context.Context, state RunState) (bool, error) 
 	// its error event records what was lost; one that was not run again says
 	// that too (InterruptedStepError). An abort or a timeout that came
 	// with it is reported as itself, above.
-	if message != AbortedLogMessage && message != TimeoutLogMessage {
+	if message != abortedLogMessage && message != TimeoutLogMessage {
 		if interruption, lost, ok := InterruptionMessage(runErr); ok {
 			delegate.Interrupted(logger, interruption, lost)
 			return runOk, runErr
