@@ -67,6 +67,12 @@ type execProcess struct {
 	// so a web before this one may have started the step's command in it.
 	foundPod bool
 
+	// begunWithoutLivePod records that Run found this pause pod ended or
+	// gone, over an exact execution whose command had started
+	// (exact_ended_pod.go). Wait then reports what is durably known of it
+	// and sends nothing.
+	begunWithoutLivePod bool
+
 	// runningNodeName is retained from readiness, before teardown can remove
 	// the Pod whose hostPath holds a cancelled command's partial outputs.
 	runningNodeName string
@@ -255,6 +261,15 @@ func (p *execProcess) Wait(ctx context.Context) (result runtime.ProcessResult, r
 	if recovered, ok, err := p.recoverReleasedCapture(ctx); ok {
 		spanErr = err
 		return recovered, err
+	}
+
+	// An execution that started in a pod that has since ended or gone has no
+	// pod to wait for and no command to send: it is reconciled against its
+	// ledger, as it is when a start is found recorded below.
+	if p.begunWithoutLivePod {
+		result, err := p.reportExactOutcomeWithoutRerunning(ctx)
+		spanErr = err
+		return result, err
 	}
 
 	// Admit the exact identity as soon as the scheduler binds the Pod, which

@@ -158,9 +158,11 @@ whoever admitted it and waits on it admits another Run in its place: a
     the command ended (`db.Build.EndedRunExecutionPlans`). So does a
     closure as lost with `pod_known_dead: true`: it was written on the pod
     the command ran in being terminal or gone, and a pod of that step which
-    is there afterwards is the pause pod a web made when it ran the step
-    again, in which the execution was not started (its start is retained,
-    and a step whose execution is closed as lost makes no pod at all). The
+    is there afterwards is a pause pod in which the execution was not
+    started: its start is retained. An older web made one when it ran the
+    step again; a step run again over an execution that started now makes
+    none ("The plan run again while the execution's pod is ending", below),
+    and one whose execution is closed as lost never did. The
     closer already reads only the pod the start names
     (`runtime.ExecutionPods`); asked about here, the replacement pod read
     as a lost run that may be alive, and a Run whose command was known dead
@@ -526,6 +528,52 @@ interruption the closure records, before any node is asked or any pod made
 (`runs.ExecutionStarter.PrepareContainer`). A step run again whose
 execution's node is gone ends by the loss of that node. The two-minute grace
 starts again with each ask.
+
+**The plan run again while the execution's pod is ending.** A web that
+drains while a step's pod is being taken leaves the build started: its
+closer is cancelled with it, and the execution stays open. The next web runs
+the plan again within a second, and the step, with no exit recorded on its
+pod, comes to the runtime to be run. The runtime used to make a pause pod
+there whatever had run in the one before: it deleted a pod that had ended
+and created its replacement at once, and created one in place of a pod that
+had gone. A pod that ended under a deletion keeps its name until the kubelet
+confirms, for about a second, and a creation under that name is refused
+(`object is being deleted: pods "…" already exists`). The step ended on that
+refusal, which read as a reason of the build's own: the finish closed the
+execution as lost and finished the build errored like any other, and its Run
+published no interruption. A gate spent its one retry for a Run with no
+verdict on a node loss; a compose Run would have ejected its entry and a
+waited `run_pipeline` step failed. Seen on one web restart of six on a
+three-node simulation, in a window 0.85 s wide.
+
+The runtime now asks the node's ledger, before it deletes or makes anything,
+whether the execution's command had started (`Container.Run`,
+`exact_ended_pod.go`):
+
+- *It started.* No pod is made and none is deleted: the command is never run
+  again, and the pod it ran in keeps the last state that says what it was
+  lost with. The step ends by what is durably known, the outcome the ledger
+  holds or an unresolved one (`runtime.ErrExactOutcomeUnresolved`), as it
+  does when it finds the pod still running. The build is then one that
+  nothing but lost executions ended, and its finish closes the execution and
+  finishes it by the interruption.
+- *It never started.* The pod is made, or replaced once the ended one has
+  left the API, as before. An ended pod that does not leave in fifteen
+  seconds ends the step by that pod's interruption, and nothing is made over
+  it.
+- *The ledger cannot be asked.* Unresolved, and nothing is touched; the
+  finish asks again.
+
+This holds for a pod that has ended and not been deleted, and for one that
+has gone, as well as for the window above. The second mattered apart from
+the refusal: a pod made on the node the execution was admitted on is never
+scheduled when that node is cordoned, a started execution is not relocated,
+and the step ended on the scheduling timeout, a reason of the build's own
+again. The engine's rule is unchanged, and on purpose: a finish that closes
+an execution as lost still finishes the build by that interruption only when
+nothing else ended it. A build that errored for a reason of its own beside a
+loss is errored, so the step has to end on what it knows and not on what
+the runtime tripped over.
 
 **A step run again over an execution whose outcome is recorded.** The web
 retains an outcome and can restart before it finishes the build; and a
