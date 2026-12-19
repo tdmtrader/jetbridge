@@ -502,7 +502,8 @@ var _ = Describe("Pipeline run completion notifications", func() {
 		// announced only one of them.
 		announced, attempted := 0, 0
 		names := typeSourceFiles("build")
-		names = append(names, "job.go", "pipeline.go")
+		names = append(names, typeSourceFiles("job")...)
+		names = append(names, "pipeline.go")
 		for _, name := range names {
 			file := parseCompletionSource(name)
 			announces := callsToFunc(file, "announceRunCompletion")
