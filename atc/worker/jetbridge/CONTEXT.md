@@ -214,7 +214,12 @@ started. Never after the command has begun, never when a capture holds the
 source, never when the pod's own init container failed. A failed
 replacement still spends the one attempt. An exact execution's start names
 the replacement, not the Pod admission saw, and a replacement on a node other
-than the admitted one is refused before the start.
+than the admitted one is refused before the start. A step run again over an
+exact execution asks the node's ledger whether the command had started
+before it deletes or makes a pod: one that started is given none, whether
+its pod has ended or gone, and ends by what the ledger holds or by an
+**Unresolved outcome**; one that never started is replaced once an ended pod
+has left the API.
 
 **Relocation**:
 Moving an exact execution to another node when its pause pod was never bound

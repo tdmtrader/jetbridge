@@ -396,6 +396,25 @@ func (c *Container) Run(ctx context.Context, spec runtime.ProcessSpec, io runtim
 			}
 		}
 
+		// An exact execution whose pause pod has ended with no exit recorded
+		// on it, or has gone under a step that may have run before, is given
+		// a pod only when its command never started. One that started is
+		// never given a pod: it ends by what the node's ledger and the pod it
+		// ran in still say (exact_ended_pod.go).
+		if !c.lookedUp && c.containerSpec.ExecutionControl != nil &&
+			((getErr == nil && podTerminal(existingPod)) || (needsCreate && c.mayHaveRunBefore())) {
+			// A read that found no pod returns an empty one, not nil.
+			ended := existingPod
+			if getErr != nil {
+				ended = nil
+			}
+			var begun runtime.Process
+			begun, err = c.begunExecutionWithoutLivePod(ctx, podName, ended, processID, spec, io)
+			if err != nil || begun != nil {
+				return begun, err
+			}
+		}
+
 		if getErr == nil && (existingPod.Status.Phase == corev1.PodSucceeded || existingPod.Status.Phase == corev1.PodFailed) {
 			// A replacement is a NEW POD UID getting a write-capable mount over
 			// this step's tree, and for a capture-selected step that tree is
@@ -418,6 +437,12 @@ func (c *Container) Run(ctx context.Context, spec runtime.ProcessSpec, io runtim
 				"phase": string(existingPod.Status.Phase),
 			})
 			_ = c.clientset.CoreV1().Pods(c.config.Namespace).Delete(ctx, c.podName, metav1.DeleteOptions{})
+			// The pod keeps its name in the API until the kubelet confirms a
+			// deletion asked of it while it ran, and nothing is created under
+			// that name before it has gone.
+			if err = c.awaitEndedPodGone(ctx, existingPod); err != nil {
+				return nil, err
+			}
 			needsCreate = true
 		}
 
