@@ -50,8 +50,8 @@ import (
 	"github.com/concourse/concourse/hangar/output"
 )
 
-// DefaultBatchSize bounds each of a pass's queries.
-const DefaultBatchSize = 100
+// defaultBatchSize bounds each of a pass's queries.
+const defaultBatchSize = 100
 
 // DefaultConcurrency is how many pending captures one pass advances at once.
 const DefaultConcurrency = 8
@@ -151,7 +151,7 @@ func (coordinator *Coordinator) now() time.Time {
 
 func (coordinator *Coordinator) batch() int {
 	if coordinator.BatchSize <= 0 {
-		return DefaultBatchSize
+		return defaultBatchSize
 	}
 
 	return coordinator.BatchSize
