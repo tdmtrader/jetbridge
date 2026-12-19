@@ -27,7 +27,9 @@ func prepareLiveImagePull(database JetbridgeDB, capture SpanCapture, rec *brine.
 	const handle = "observed-pull"
 	name := jetbridge.GeneratePodName(db.ContainerMetadata{Type: db.ContainerTypeTask}, handle)
 	grace := int64(1)
-	pod, err := w.Clientset.CoreV1().Pods(w.Namespace).Create(w.Ctx, &corev1.Pod{
+	// What Create returns is not the pod observed below: the gate is read from
+	// a Get, so only the error is kept here.
+	if _, err := w.Clientset.CoreV1().Pods(w.Namespace).Create(w.Ctx, &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: name},
 		Spec: corev1.PodSpec{
 			AutomountServiceAccountToken: plantedNoToken(),
@@ -35,10 +37,10 @@ func prepareLiveImagePull(database JetbridgeDB, capture SpanCapture, rec *brine.
 			SchedulingGates: []corev1.PodSchedulingGate{{Name: startupSchedulingGate}},
 			Containers:      []corev1.Container{{Name: "main", Image: "busybox:1.37.0", ImagePullPolicy: corev1.PullAlways, Command: []string{"sleep", "600"}}},
 		},
-	}, metav1.CreateOptions{})
-	if err != nil {
+	}, metav1.CreateOptions{}); err != nil {
 		return ExecStepRunning{}, err
 	}
+	var pod *corev1.Pod
 	for {
 		pod, err = w.Clientset.CoreV1().Pods(w.Namespace).Get(w.Ctx, name, metav1.GetOptions{})
 		if err != nil {
