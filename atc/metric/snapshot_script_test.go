@@ -64,7 +64,6 @@ func driveEveryMetric() {
 	metric.LatestCompletedBuildStatus("main", "pipeline", "job", "failed")
 	metric.BuildFinished(tracedBuild{})
 
-	// Workers.
 	metric.WorkersRegistered(map[string]db.WorkerState{"worker": db.WorkerStateRunning})
 
 	// Garbage collection.
