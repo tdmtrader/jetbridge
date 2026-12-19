@@ -1347,7 +1347,7 @@ func validateSpoolContents(ctx context.Context, spool *os.File, index *captureIn
 		return fmt.Errorf("hangar: restat content spool: %w", err)
 	}
 	if !os.SameFile(initialInfo, finalInfo) {
-		return fmt.Errorf("hangar: content spool descriptor identity changed during verification")
+		return errors.New("hangar: content spool descriptor identity changed during verification")
 	}
 	return validateSpoolLayout(index, finalInfo.Size())
 }
