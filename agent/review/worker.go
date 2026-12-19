@@ -141,7 +141,9 @@ func reviewSession(ctx context.Context, opts WorkerOptions, bundle *Bundle, pare
 }
 
 // reviewItem keeps the inspection vocabulary closed: a newly introduced tool
-// needs an explicit review before it can run in this inspection-only worker.
+// needs an explicit review before this inspection-only worker accepts it.
+// Any other item fails the run: the provider's process group is killed and no
+// report is published.
 func reviewItem(e session.Event) error {
 	switch e.Item {
 	case session.ItemReasoning, session.ItemMessage, session.ItemTodo:

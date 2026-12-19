@@ -46,7 +46,10 @@ type Policy struct {
 	OutputSchema, LastMessage string
 }
 
-// ToolServer is a private stdio MCP server started by the provider.
+// ToolServer is a private stdio MCP server started by the provider. The item
+// verdict comes after the call, so a tool's handler is the only thing that
+// confines it, and a tool with an effect outside the session must never rely
+// on the verdict.
 type ToolServer struct {
 	Name    string
 	Command string

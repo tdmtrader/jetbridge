@@ -152,7 +152,9 @@ func (s *Session) Close() error {
 // Run executes one provider turn under p. The prompt is stdin; stderr is
 // discarded because provider diagnostics can contain credentials. Every event
 // is decoded into the closed vocabulary; the turn lifecycle is judged here and
-// every item is judged by allow. Any refusal stops the provider at once.
+// every item is judged by allow. A refused item fails the run: the provider's
+// process group is killed and nothing is published. The verdict follows the
+// item, so the provider may already have run it and gone on.
 func (s *Session) Run(ctx context.Context, p Policy, prompt string, allow func(Event) error) error {
 	cmd := exec.CommandContext(ctx, s.executable, s.provider.Command(p, s.Home)...)
 	cmd.Dir = p.WorkDir
