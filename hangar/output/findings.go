@@ -57,7 +57,7 @@ func IntegrityViolations() []IntegrityViolation {
 	return []IntegrityViolation{ViolationOutOfBandAbsence, ViolationRuntimePrincipalDenied}
 }
 
-func ParseIntegrityViolation(value string) (IntegrityViolation, error) {
+func parseIntegrityViolation(value string) (IntegrityViolation, error) {
 	for _, member := range IntegrityViolations() {
 		if string(member) == value {
 			return member, nil
@@ -73,7 +73,7 @@ func (violation *IntegrityViolation) UnmarshalJSON(raw []byte) error {
 	if err := json.Unmarshal(raw, &text); err != nil {
 		return err
 	}
-	parsed, err := ParseIntegrityViolation(text)
+	parsed, err := parseIntegrityViolation(text)
 	if err != nil {
 		return err
 	}
@@ -83,7 +83,7 @@ func (violation *IntegrityViolation) UnmarshalJSON(raw []byte) error {
 }
 
 func (violation IntegrityViolation) Validate() error {
-	_, err := ParseIntegrityViolation(string(violation))
+	_, err := parseIntegrityViolation(string(violation))
 
 	return err
 }
