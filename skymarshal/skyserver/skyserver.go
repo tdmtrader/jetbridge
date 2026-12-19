@@ -57,7 +57,7 @@ func (s *SkyServer) Login(w http.ResponseWriter, r *http.Request) {
 
 	tokenString := s.config.TokenMiddleware.GetAuthToken(r)
 	if tokenString == "" {
-		s.NewLogin(w, r)
+		s.newLogin(w, r)
 		return
 	}
 
@@ -69,20 +69,20 @@ func (s *SkyServer) Login(w http.ResponseWriter, r *http.Request) {
 	parts := strings.Split(tokenString, " ")
 	if len(parts) != 2 || !strings.EqualFold(parts[0], "bearer") {
 		logger.Info("failed-to-parse-cookie")
-		s.NewLogin(w, r)
+		s.newLogin(w, r)
 		return
 	}
 
 	expiry, err := parseJWTExpiry(parts[1])
 	if err != nil {
 		logger.Error("failed-to-parse-expiration", err)
-		s.NewLogin(w, r)
+		s.newLogin(w, r)
 		return
 	}
 
 	if time.Now().After(expiry) {
 		logger.Info("token-is-expired")
-		s.NewLogin(w, r)
+		s.newLogin(w, r)
 		return
 	}
 
@@ -112,7 +112,7 @@ func localRedirectURL(redirectURI string) (*url.URL, error) {
 	return redirectURL, nil
 }
 
-func (s *SkyServer) NewLogin(w http.ResponseWriter, r *http.Request) {
+func (s *SkyServer) newLogin(w http.ResponseWriter, r *http.Request) {
 	logger := s.config.Logger.Session("new-login")
 
 	redirectURI := r.FormValue("redirect_uri")
