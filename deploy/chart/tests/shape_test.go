@@ -680,12 +680,9 @@ func isTyped(root, node map[string]any) bool {
 }
 
 func inDeferredGroup(path string) bool {
-	for _, group := range deferredGroups {
-		if path == group || strings.HasPrefix(path, group+".") {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(deferredGroups, func(group string) bool {
+		return path == group || strings.HasPrefix(path, group+".")
+	})
 }
 
 // walkValues visits every key in a values tree by dotted path, descending
