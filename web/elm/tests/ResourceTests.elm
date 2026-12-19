@@ -122,11 +122,6 @@ darkGreyHex =
     "#1e1d1d"
 
 
-failureRed : String
-failureRed =
-    "#ed4b35"
-
-
 all : Test
 all =
     describe "resource page"
