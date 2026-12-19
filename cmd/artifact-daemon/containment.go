@@ -9,7 +9,6 @@ import (
 	"io/fs"
 	"math/rand/v2"
 	"net/http"
-	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -216,25 +215,6 @@ func containedRelKey(root, candidate string) (RelKey, error) {
 func validateContainedPath(root, candidate string) error {
 	_, err := containedRelKey(root, candidate)
 	return err
-}
-
-// peerURL builds an outbound request URL from a key this daemon has already
-// validated.
-//
-// Splicing the key into a Sprintf'd URL let it inject path structure into the
-// peer's route, since the peer TrimPrefixes r.URL.Path and gets it decoded —
-// the confused-deputy half of what the inbound validators close.
-//
-// url.URL.String() leaves "/" structural, so a conforming key is
-// BYTE-IDENTICAL to the old form. That is the rolling-upgrade guarantee: the
-// only keys that differ are ones validateRequestKey refuses anyway.
-func peerURL(scheme, host string, port int, prefix, key string) string {
-	u := url.URL{
-		Scheme: scheme,
-		Host:   fmt.Sprintf("%s:%d", host, port),
-		Path:   prefix + key,
-	}
-	return u.String()
 }
 
 // structuralDirs are the directories that give the store its shape rather than
