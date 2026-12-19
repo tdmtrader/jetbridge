@@ -80,16 +80,16 @@ func TestUnloadableTLSIsAnError(t *testing.T) {
 // Status classification is the only place a number becomes a meaning.
 func TestRefusalClassification(t *testing.T) {
 	for _, tc := range []struct {
-		status                               int
-		refused, notFound, held, unavailable bool
+		status                                              int
+		refused, notFound, held, undeliverable, unavailable bool
 	}{
-		{http.StatusBadRequest, true, false, false, false},
-		{http.StatusForbidden, true, false, false, false},
-		{http.StatusNotFound, true, true, false, false},
-		{http.StatusConflict, true, false, true, false},
-		{http.StatusUnprocessableEntity, true, false, false, false},
-		{http.StatusInternalServerError, false, false, false, true},
-		{http.StatusServiceUnavailable, false, false, false, true},
+		{http.StatusBadRequest, true, false, false, false, false},
+		{http.StatusForbidden, true, false, false, false, false},
+		{http.StatusNotFound, true, true, false, false, false},
+		{http.StatusConflict, true, false, true, false, false},
+		{http.StatusUnprocessableEntity, true, false, false, true, false},
+		{http.StatusInternalServerError, false, false, false, false, true},
+		{http.StatusServiceUnavailable, false, false, false, false, true},
 	} {
 		var err error = &Refusal{Method: "POST", URL: "http://d/register", Status: tc.status}
 		if got := errors.Is(err, ErrRefused); got != tc.refused {
@@ -100,6 +100,9 @@ func TestRefusalClassification(t *testing.T) {
 		}
 		if got := errors.Is(err, ErrHeld); got != tc.held {
 			t.Errorf("%d: ErrHeld=%v want %v", tc.status, got, tc.held)
+		}
+		if got := errors.Is(err, ErrUndeliverable); got != tc.undeliverable {
+			t.Errorf("%d: ErrUndeliverable=%v want %v", tc.status, got, tc.undeliverable)
 		}
 		if got := errors.Is(err, ErrUnavailable); got != tc.unavailable {
 			t.Errorf("%d: ErrUnavailable=%v want %v", tc.status, got, tc.unavailable)
