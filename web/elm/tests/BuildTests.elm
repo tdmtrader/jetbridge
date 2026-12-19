@@ -1,6 +1,5 @@
 module BuildTests exposing (all)
 
-import Ansi exposing (Color(..))
 import Application.Application as Application
 import Array
 import Assets
@@ -139,10 +138,6 @@ all =
                     (Msgs.Update
                         (Message.Message.Click ToggleBuildCommentButton)
                     )
-
-            csrfToken : String
-            csrfToken =
-                "csrf_token"
 
             eventsUrl : String
             eventsUrl =
@@ -4032,11 +4027,6 @@ brightAmber =
     "#DE951D"
 
 
-darkAmber : String
-darkAmber =
-    "#B57200"
-
-
 darkGreen : String
 darkGreen =
     "#0D9448"
@@ -4052,19 +4042,9 @@ brightGrey =
     "#A4A4A4"
 
 
-darkGrey : String
-darkGrey =
-    "#3d3c3c"
-
-
 brightBrown : String
 brightBrown =
     "#6E4500"
-
-
-darkBrown : String
-darkBrown =
-    "#4A3107"
 
 
 receiveEvent :
