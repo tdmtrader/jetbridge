@@ -27,6 +27,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"math/big"
@@ -382,6 +383,15 @@ func waitForReady(client *http.Client, endpoint string) error {
 	return fmt.Errorf("the output plane never became ready: %w", last)
 }
 
+// harnessDaemonBindFailure is what the daemon logs when it cannot bind its
+// port; with "address already in use" in the same line, another process holds
+// the port.
+const harnessDaemonBindFailure = "failed-to-bind-listener"
+
+// errHarnessPortTaken is a daemon that exited because another process held
+// the port it was told to bind.
+var errHarnessPortTaken = errors.New("the harness daemon's port is held by another process")
+
 // harnessDaemonBanner is the line the daemon prints once it holds its
 // listener, followed by the address it bound.
 const harnessDaemonBanner = "artifact-daemon listening on "
@@ -407,9 +417,13 @@ func startHarnessDaemon(daemon *exec.Cmd) (string, error) {
 	defer silent.Stop()
 
 	lines := bufio.NewReader(reader)
+	portTaken := false
 	for {
 		line, err := lines.ReadString('\n')
 		_, _ = os.Stderr.WriteString(line)
+		if strings.Contains(line, harnessDaemonBindFailure) && strings.Contains(line, "address already in use") {
+			portTaken = true
+		}
 		if address, ok := strings.CutPrefix(strings.TrimSpace(line), harnessDaemonBanner); ok {
 			go func() {
 				_, _ = io.Copy(os.Stderr, lines)
@@ -423,6 +437,9 @@ func startHarnessDaemon(daemon *exec.Cmd) (string, error) {
 			_ = daemon.Process.Kill()
 			_, _ = daemon.Process.Wait()
 
+			if portTaken {
+				return "", errHarnessPortTaken
+			}
 			return "", fmt.Errorf("the harness daemon ended before it bound a listener: %w", err)
 		}
 	}

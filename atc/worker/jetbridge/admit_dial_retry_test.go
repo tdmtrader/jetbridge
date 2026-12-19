@@ -46,9 +46,12 @@ func (harness *outputDaemonHarness) restart() error {
 		}
 		daemon := exec.Command(harness.cmd.Path, args...)
 		address, err := startHarnessDaemon(daemon)
-		if err != nil {
-			// It could not bind the port it had.
+		if errors.Is(err, errHarnessPortTaken) {
+			// Another process took the port it had.
 			continue
+		}
+		if err != nil {
+			return err
 		}
 		harness.cmd = daemon
 		harness.Endpoint = "https://" + address
