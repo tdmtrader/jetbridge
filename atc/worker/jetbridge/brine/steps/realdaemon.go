@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -62,6 +63,10 @@ type daemonOutput struct {
 	buf      []byte
 	dropped  bool
 	capacity int
+
+	// listening receives the address the daemon says it bound, the first time
+	// it says so on stdout. See stdout.
+	listening chan string
 }
 
 // daemonOutputBytes is how much of a daemon's talking is kept. A boot failure
@@ -69,7 +74,54 @@ type daemonOutput struct {
 const daemonOutputBytes = 8 << 10
 
 func newDaemonOutput() *daemonOutput {
-	return &daemonOutput{capacity: daemonOutputBytes}
+	return &daemonOutput{capacity: daemonOutputBytes, listening: make(chan string, 1)}
+}
+
+// daemonListeningBanner is the line the artifact daemon prints on stdout once
+// it holds its listener, followed by the address it bound.
+const daemonListeningBanner = "artifact-daemon listening on "
+
+// stdout is the writer for one process's stdout: everything goes into the
+// capture, and the address on the daemon's listening line goes to listening.
+// It has a line buffer of its own, so a line is never read across a write
+// stderr made in between.
+func (o *daemonOutput) stdout() io.Writer {
+	return &listeningWatcher{output: o}
+}
+
+type listeningWatcher struct {
+	output *daemonOutput
+	line   []byte
+	heard  bool
+}
+
+func (w *listeningWatcher) Write(p []byte) (int, error) {
+	n, err := w.output.Write(p)
+	if w.heard {
+		return n, err
+	}
+	w.line = append(w.line, p...)
+	for {
+		end := bytes.IndexByte(w.line, '\n')
+		if end < 0 {
+			break
+		}
+		if address, ok := strings.CutPrefix(strings.TrimSpace(string(w.line[:end])), daemonListeningBanner); ok {
+			w.heard, w.line = true, nil
+			select {
+			case w.output.listening <- address:
+			default:
+			}
+
+			return n, err
+		}
+		w.line = w.line[end+1:]
+	}
+	if len(w.line) > w.output.capacity {
+		w.line = w.line[len(w.line)-w.output.capacity:]
+	}
+
+	return n, err
 }
 
 // Write keeps the LAST capacity bytes, because the end of a dying process's
@@ -208,25 +260,12 @@ func repoRoot() string {
 // answer as a reservation: bind-zero, read the port, close, hand it to a
 // subprocess that binds it later is a race with every other process on the
 // host, including a second adapter running this same suite in parallel. The
-// daemon binds it, so the daemon is where the collision has to be survived --
-// see launchDaemon, which retries on EADDRINUSE with a fresh port.
+// artifact daemon needs it only when it discovers peers (see launchDaemon);
+// otherwise it binds port 0 and the launcher reads the address it prints. The
+// trace collector takes only an endpoint and prints nothing about what it
+// bound, so it survives the collision instead; see startTraceCapture.
 func freePort() (int, error) {
 	return freePortOn("127.0.0.1")
-}
-
-// freePortOn is freePort asked about THE ADDRESS THE DAEMON WILL BIND.
-//
-// A port is free per (address, port) pair, not per host. The peer fixtures bind
-// 10.x addresses the private-network runner sets up and used to ask 127.0.0.1
-// whether the port was free -- a question about a different socket, whose
-// answer said nothing about the one they were about to open.
-func freePortOn(host string) (int, error) {
-	l, err := net.Listen("tcp", net.JoinHostPort(host, "0"))
-	if err != nil {
-		return 0, err
-	}
-	defer l.Close()
-	return l.Addr().(*net.TCPAddr).Port, nil
 }
 
 // freePortForHosts finds one port free on EVERY address given, holding all the
@@ -237,7 +276,7 @@ func freePortOn(host string) (int, error) {
 // it and binding 10.0.0.2 and 10.0.0.3 tested nothing; asking each address in
 // turn would leave the window in which the second address's port is taken while
 // the first is being checked. Holding them simultaneously closes that window
-// for this process, and the daemon's EADDRINUSE retry closes what is left
+// for this process, and startSharedPortDaemons's retry survives what is left
 // against other processes.
 func freePortForHosts(hosts ...string) (int, error) {
 	if len(hosts) == 0 {
@@ -298,13 +337,14 @@ var errAddressInUse = errors.New("daemon port already in use")
 // answers with is a guess about the next instant, not a reservation: a second
 // adapter running this same suite in parallel probes the same addresses with
 // the same code, and outside run-private-network's netns those addresses are
-// just addresses on this one host. launchDaemon's own EADDRINUSE retry cannot
-// rescue this case, because it would move ONE daemon of the group to a
-// different port while the EndpointSlice publishes a single one -- so it
-// refuses to move a caller-named port at all, and the retry has to happen out
-// here, where the whole group can move together: stop every daemon of the
-// failed attempt (stop() removes the root it made), pick a new shared port,
-// start over.
+// just addresses on this one host. A lone daemon binds port 0 and reports the
+// port the kernel gave it, but a group cannot: the second daemon has to bind
+// the port the first one got, on its own address, and that address's port can
+// already be taken. Moving ONE daemon of the group to a different port would
+// leave the EndpointSlice publishing a single one, so launchDaemon refuses to
+// move a caller-named port at all, and the retry has to happen out here, where
+// the whole group can move together: stop every daemon of the failed attempt
+// (stop() removes the root it made), pick a new shared port, start over.
 //
 // Handing the daemon an already-bound listener would close the window instead
 // of surviving it, but cmd/artifact-daemon has no such flag -- --port and
@@ -369,8 +409,8 @@ func holdPortOn(hosts []string, port int) ([]net.Listener, error) {
 	return held, nil
 }
 
-// daemonPortAttempts is how many ports a daemon start will try before it gives
-// up and says so. A collision is rare and independent, so three is the
+// daemonPortAttempts is how many ports a shared-port daemon group or the trace
+// collector will try before it gives up and says so. A collision is rare and independent, so three is the
 // difference between "flakes sometimes" and "does not flake"; the point of a
 // bound at all is that a daemon which refuses to start for its OWN reason must
 // not be retried forever under the name of a port collision.
@@ -471,16 +511,14 @@ func startConfiguredDaemon(scheme string, client *http.Client, options daemonOpt
 
 // launchDaemon is the one launcher every start* wrapper reaches.
 //
-// It owns the port when the caller did not choose one, and a port this process
-// found free is not a port this process holds: between the probe closing its
-// listener and the daemon opening its own, anything on the host can take it --
-// most plausibly a second adapter running this same suite in parallel, which
-// probes the same loopback address with the same code a millisecond apart. That
-// showed up as "artifact-daemon exited during startup: exit status 1", with the
-// kernel's explanation written to a stderr this function sent to /dev/null.
-// Both halves are fixed here: the output is captured, and a start that died of
-// EADDRINUSE is retried on a fresh port instead of being reported as a
-// mysterious boot failure.
+// When the caller did not choose a port, and the daemon does not discover
+// peers, the daemon binds port 0 and the kernel picks one as it binds, and the
+// address is read from the line the daemon prints for that purpose. A port this process found free and closed
+// for the daemon to bind later is not a port this process holds: between the
+// two, anything on the host can take it -- most plausibly a second adapter
+// running this same suite in parallel -- which showed up as "artifact-daemon
+// exited during startup: exit status 1". The output is captured either way,
+// so a daemon that fails to boot says why.
 func launchDaemon(command, root, scheme string, ready func(url string) error,
 	options daemonOptions, extraArgs ...string) (_ *realDaemon, err error) {
 	bin, err := daemonBinary(command)
@@ -509,64 +547,170 @@ func launchDaemon(command, root, scheme string, ready func(url string) error,
 		extraArgs = append(extraArgs, "--listen-address", host)
 	}
 
-	// A caller that named a port meant that port: the peer fixtures need two
-	// daemons at ONE DaemonSet port on two addresses, and silently moving one
-	// of them would leave the scenario passing while testing nothing. Only a
-	// port this function chose may be rechosen.
-	attempts := daemonPortAttempts
-	if options.Port != 0 {
-		attempts = 1
-	}
-
-	for attempt := 1; ; attempt++ {
-		port := options.Port
-		if port == 0 {
-			port, err = freePortOn(host)
+	switch {
+	case options.Port != 0:
+		// A caller that named a port meant that port: the peer fixtures need
+		// two daemons at ONE DaemonSet port on two addresses, and silently
+		// moving one of them would leave the scenario passing while testing
+		// nothing. Whoever chose it can choose another, so a collision is
+		// reported wearing a marker that says which failure it was. See
+		// startSharedPortDaemons.
+		return launchOnPort(bin, command, root, host, scheme, shared, options.Port, ready, options.Env, extraArgs)
+	case discoversPeers(extraArgs):
+		// A daemon that discovers peers dials them at its own --port
+		// (NewPeerResolver and the mirror are given config.Port), so it cannot
+		// be started on port 0: it would dial its peers at port 0. It gets a
+		// port picked here, which another process can take before the daemon
+		// binds it, and a daemon that dies of that is started again on another.
+		for attempt := 1; ; attempt++ {
+			port, err := freePortOn(host)
 			if err != nil {
 				return nil, err
 			}
-		}
-
-		// Ask the kernel about THIS (address, port) pair before spending a
-		// process on it. A daemon that dies of EADDRINUSE cannot be detected
-		// by the readiness probe alone: /healthz is answered identically by
-		// whatever is already on the port, so the corpse would look ready.
-		// This is a check about the next instant, not a reservation -- the
-		// daemon's own dying words below still cover the rest of the window.
-		if bindErr := portIsBindable(host, port); bindErr != nil {
-			if !addressInUse(bindErr.Error()) {
-				return nil, bindErr
+			d, err := launchOnPort(bin, command, root, host, scheme, shared, port, ready, options.Env, extraArgs)
+			if err == nil || !errors.Is(err, errAddressInUse) || attempt >= daemonPortAttempts {
+				return d, err
 			}
-			if attempt >= attempts {
-				return nil, fmt.Errorf("%w: %w", errAddressInUse, bindErr)
-			}
-			continue
 		}
+	}
 
-		d, output, startErr := startDaemonProcess(bin, command, root, host, scheme, port, shared,
+	d, output, err := startListeningDaemon(bin, command, root, host, scheme, shared, options, extraArgs)
+	if err != nil {
+		return nil, err
+	}
+	_, readyErr := awaitDaemon(d, command, ready, output)
+	if readyErr != nil {
+		return nil, readyErr
+	}
+	return d, nil
+}
+
+// discoversPeers answers whether a daemon's arguments give it a Kubernetes
+// client, which is what wires its peer resolver and mirror.
+func discoversPeers(args []string) bool {
+	for _, arg := range args {
+		if arg == "--kubeconfig" || strings.HasPrefix(arg, "--kubeconfig=") {
+			return true
+		}
+	}
+	return false
+}
+
+// freePortOn answers with a port that was free on host a moment ago; see
+// freePort for why that is a guess, not a reservation. A port is free per
+// (address, port) pair, so it asks about the address the daemon will bind.
+func freePortOn(host string) (int, error) {
+	l, err := net.Listen("tcp", net.JoinHostPort(host, "0"))
+	if err != nil {
+		return 0, err
+	}
+	defer l.Close()
+	return l.Addr().(*net.TCPAddr).Port, nil
+}
+
+// launchOnPort starts a daemon on a port chosen before it starts, and reports a
+// collision on that port wearing errAddressInUse.
+func launchOnPort(bin, command, root, host, scheme string, shared bool, port int,
+	ready func(url string) error, env, extraArgs []string) (*realDaemon, error) {
+	// Ask the kernel about THIS (address, port) pair before spending a process
+	// on it. A daemon that dies of EADDRINUSE cannot be detected by the
+	// readiness probe alone: /healthz is answered identically by whatever is
+	// already on the port, so the corpse would look ready. This is a check
+	// about the next instant, not a reservation -- the daemon's own dying words
+	// below still cover the rest of the window.
+	if bindErr := portIsBindable(host, port); bindErr != nil {
+		if !addressInUse(bindErr.Error()) {
+			return nil, bindErr
+		}
+		return nil, fmt.Errorf("%w: %w", errAddressInUse, bindErr)
+	}
+	d, output, err := startDaemonProcess(bin, command, root, host, scheme, port, shared, env, extraArgs)
+	if err != nil {
+		return nil, err
+	}
+	exited, readyErr := awaitDaemon(d, command, ready, output)
+	if readyErr == nil {
+		return d, nil
+	}
+	if exited && addressInUse(output.tail()) {
+		return nil, fmt.Errorf("%w: %w", errAddressInUse, readyErr)
+	}
+	return nil, readyErr
+}
+
+// startListeningDaemon starts the daemon on port 0, and the URL takes the port
+// the daemon says it bound, with the host this launcher dials and the
+// fixtures' certificates name.
+//
+// A daemon that binds every address -- its banner names an unspecified host --
+// needs one more check. On BSD-derived kernels a port the kernel picks for a
+// wildcard bind can be one another process already holds on 127.0.0.1 alone --
+// SO_REUSEADDR lets the two coexist there (see daemon_cross_node.go) -- and
+// that more specific listener takes every connection to the address this
+// launcher dials: limactl's port forwards did exactly that on a developer's
+// Mac. Such a daemon is ended and started again on another port. Linux refuses
+// that bind, so it never happens there. A daemon bound to one address is never
+// checked: probing its own address would find the daemon itself.
+func startListeningDaemon(bin, command, root, host, scheme string, shared bool,
+	options daemonOptions, extraArgs []string) (*realDaemon, *daemonOutput, error) {
+	for attempt := 1; ; attempt++ {
+		d, output, err := startDaemonProcess(bin, command, root, host, scheme, 0, shared,
 			options.Env, extraArgs)
-		if startErr != nil {
-			return nil, startErr
+		if err != nil {
+			return nil, nil, err
 		}
+		address, err := awaitListening(d, command, output)
+		if err != nil {
+			return nil, nil, err
+		}
+		bound, port, err := net.SplitHostPort(address)
+		if err != nil {
+			_ = d.stop()
+			return nil, nil, fmt.Errorf("%s said it listens on %q: %w", command, address, err)
+		}
+		d.URL = scheme + "://" + net.JoinHostPort(host, port)
+		if ip := net.ParseIP(bound); ip == nil || !ip.IsUnspecified() || !loopbackShadowed(port) {
+			return d, output, nil
+		}
+		// crash, not stop: the root goes on to the next attempt.
+		if err := d.crash(); err != nil {
+			return nil, nil, err
+		}
+		if attempt >= daemonPortAttempts {
+			return nil, nil, fmt.Errorf("%w: every port the kernel gave %s was held on 127.0.0.1 by another process",
+				errAddressInUse, command)
+		}
+	}
+}
 
-		exited, readyErr := awaitDaemon(d, command, ready, output)
-		if readyErr == nil {
-			return d, nil
-		}
-		if !exited || !addressInUse(output.tail()) {
-			return nil, readyErr
-		}
-		if attempt >= attempts {
-			// Out of attempts on a port collision -- which, when the CALLER
-			// named the port, is the first attempt. This function may not move
-			// that port, but whoever chose it can choose another, so the
-			// failure is reported wearing a marker that says which failure it
-			// was. See startSharedPortDaemons.
-			return nil, fmt.Errorf("%w: %w", errAddressInUse, readyErr)
-		}
-		// Its own root came with it if it made one; the daemon that died never
-		// wrote anything but the port complaint, and the next attempt reuses
-		// the directory this function already made.
+// loopbackShadowed answers whether another process holds 127.0.0.1:port, where
+// a daemon holds the same port on every address. See startListeningDaemon.
+func loopbackShadowed(port string) bool {
+	if runtime.GOOS == "linux" {
+		return false
+	}
+	n, err := strconv.Atoi(port)
+	if err != nil {
+		return false
+	}
+	bindErr := portIsBindable("127.0.0.1", n)
+	return bindErr != nil && addressInUse(bindErr.Error())
+}
+
+// awaitListening waits for the address a daemon started on port 0 says it
+// bound. A daemon that exits first, or says nothing for twenty seconds, is an
+// error, and is not left running.
+func awaitListening(d *realDaemon, command string, output *daemonOutput) (string, error) {
+	timer := time.NewTimer(20 * time.Second)
+	defer timer.Stop()
+	select {
+	case address := <-output.listening:
+		return address, nil
+	case err := <-d.done:
+		return "", fmt.Errorf("%s exited during startup: %w%s", command, err, output.report())
+	case <-timer.C:
+		_ = d.stop()
+		return "", fmt.Errorf("%s did not bind a listener within 20s%s", command, output.report())
 	}
 }
 
@@ -620,7 +764,7 @@ func startDaemonProcess(bin, command, root, host, scheme string, port int, share
 // is removed. The channel is closed after the one exit status, so a second
 // reader -- stop() after crash() -- sees the exit too instead of blocking.
 func (d *realDaemon) launch(cmd *exec.Cmd, output *daemonOutput) error {
-	cmd.Stdout, cmd.Stderr = output, output
+	cmd.Stdout, cmd.Stderr = output.stdout(), output
 	inOwnProcessGroup(cmd)
 	if err := cmd.Start(); err != nil {
 		return err
@@ -695,10 +839,22 @@ func (d *realDaemon) crash() error {
 }
 
 // restart uses the same executable, keys, address and durable node directory,
-// and the same launch, so the restarted process is stopped like the first.
+// and the same launch, so the restarted process is stopped like the first. A
+// daemon first started on port 0 is restarted on the port the kernel gave it,
+// which is the one its URL names.
 func (d *realDaemon) restart(ctx context.Context, client *http.Client) error {
 	previous := d.cmd
-	next := exec.Command(previous.Path, previous.Args[1:]...)
+	args := append([]string(nil), previous.Args[1:]...)
+	if _, address, ok := strings.Cut(d.URL, "://"); ok {
+		if _, port, err := net.SplitHostPort(address); err == nil {
+			for i := 0; i+1 < len(args); i++ {
+				if args[i] == "--port" {
+					args[i+1] = port
+				}
+			}
+		}
+	}
+	next := exec.Command(previous.Path, args...)
 	next.Env, next.Dir = previous.Env, previous.Dir
 	output := d.output
 	if output == nil {
