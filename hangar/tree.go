@@ -1230,7 +1230,7 @@ func sealContentSpool(root *os.Root, writable *os.File, index *captureIndex) (*o
 		return closeWritable(fmt.Errorf("hangar: inspect content spool path identity: %w", err))
 	}
 	if !os.SameFile(writableInfo, pathInfo) {
-		return closeWritable(fmt.Errorf("hangar: content spool path identity changed before sealing"))
+		return closeWritable(errors.New("hangar: content spool path identity changed before sealing"))
 	}
 	if err := validateSpoolLayout(index, writableInfo.Size()); err != nil {
 		return closeWritable(err)
@@ -1255,7 +1255,7 @@ func sealContentSpool(root *os.Root, writable *os.File, index *captureIndex) (*o
 		return closeSealed(fmt.Errorf("hangar: recheck content spool path identity: %w", err))
 	}
 	if !os.SameFile(writableInfo, sealedInfo) || !os.SameFile(writableInfo, sealedPathInfo) {
-		return closeSealed(fmt.Errorf("hangar: content spool path identity changed while sealing"))
+		return closeSealed(errors.New("hangar: content spool path identity changed while sealing"))
 	}
 	if !sealedInfo.Mode().IsRegular() || sealedInfo.Mode().Perm() != 0600 {
 		return closeSealed(fmt.Errorf("hangar: sealed content spool has unexpected type or mode %v", sealedInfo.Mode()))
@@ -1268,7 +1268,7 @@ func sealContentSpool(root *os.Root, writable *os.File, index *captureIndex) (*o
 	}
 	if _, err := root.Lstat("content.spool"); !errors.Is(err, fs.ErrNotExist) {
 		if err == nil {
-			err = fmt.Errorf("path still exists")
+			err = errors.New("path still exists")
 		}
 		return closeSealed(fmt.Errorf("hangar: verify sealed content spool is unlinked: %w", err))
 	}
