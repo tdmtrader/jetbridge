@@ -32,7 +32,7 @@ func (c *OutputControlClient) StageInput(ctx context.Context, node executioncont
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
-		return stage, &OutputControlRefusal{Operation: "input-stage", Status: response.StatusCode}
+		return stage, &OutputControlRefusal{Operation: "input-stage", status: response.StatusCode}
 	}
 	if err := decodeInputResponse(response.Body, &stage); err != nil {
 		return stage, err
@@ -58,7 +58,7 @@ func (c *OutputControlClient) PublishInput(ctx context.Context, stage output.Inp
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
-		return publication, &OutputControlRefusal{Operation: "input-publish", Status: response.StatusCode}
+		return publication, &OutputControlRefusal{Operation: "input-publish", status: response.StatusCode}
 	}
 	if err := decodeInputResponse(response.Body, &publication); err != nil {
 		return publication, err

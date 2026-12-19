@@ -41,8 +41,10 @@ import (
 //
 // The four base operations are Classify, Observe, RequestStop and
 // CleanupEligible -- the protocol's closed set. Admit, RecordStart and
-// RecordOutcome are the writes admission and the supervisor make. The rest is
-// the capture extension.
+// RecordOutcome are the writes admission and the supervisor make. The capture
+// extension (output.SourceControl) is not on it: the runtime never drives a
+// capture, and the coordinator that does reaches the same client through
+// OutputSource.
 type OutputControl interface {
 	Admit(ctx context.Context, envelope executioncontrol.Envelope) (executioncontrol.ClassifyResult, error)
 	Classify(ctx context.Context, id executioncontrol.Identity) (executioncontrol.ClassifyResult, error)
@@ -61,11 +63,6 @@ type OutputControl interface {
 		id executioncontrol.Identity) (executioncontrol.RequestSourcePreservingStopResult, error)
 	CleanupEligible(ctx context.Context,
 		id executioncontrol.Identity) (executioncontrol.DestructiveCleanupEligibleResult, error)
-
-	// The capture routes, which the control plane's capture coordinator
-	// drives. They are on this interface rather than a second one because an
-	// execution's truth lives on exactly one node.
-	output.SourceControl
 }
 
 // OutputControlClient is the HTTP implementation, bound to one endpoint.
@@ -101,7 +98,11 @@ func NewOutputControlClient(endpoint string, httpClient *http.Client,
 	return &OutputControlClient{endpoint: endpoint, http: httpClient, signer: signer, readTimeout: output.DefaultOperationTimeout}
 }
 
-var _ OutputControl = (*OutputControlClient)(nil)
+// One client serves both: an execution's truth lives on exactly one node.
+var (
+	_ OutputControl        = (*OutputControlClient)(nil)
+	_ output.SourceControl = (*OutputControlClient)(nil)
+)
 
 // MintGrant mints a control warrant under one purpose for one operation on
 // one execution.
@@ -161,7 +162,7 @@ func (client *OutputControlClient) call(ctx context.Context, purpose hangar.Purp
 		// on, so the status is carried rather than flattened into "failed".
 		return &OutputControlRefusal{
 			Operation: operation,
-			Status:    response.StatusCode,
+			status:    response.StatusCode,
 			Body:      string(bytes.TrimSpace(answer)),
 		}
 	}
@@ -184,13 +185,13 @@ func (client *OutputControlClient) call(ctx context.Context, purpose hangar.Purp
 // caller that saw only "an error" would treat all three the same.
 type OutputControlRefusal struct {
 	Operation string
-	Status    int
+	status    int
 	Body      string
 }
 
 func (refusal *OutputControlRefusal) Error() string {
 	return fmt.Sprintf("the output plane refused %s with %d: %s",
-		refusal.Operation, refusal.Status, refusal.Body)
+		refusal.Operation, refusal.status, refusal.Body)
 }
 
 // Unwrap maps the status back onto the leaf sentinel the daemon raised.
@@ -204,7 +205,7 @@ func (refusal *OutputControlRefusal) Error() string {
 // That is exactly the distinction a caller acts on, and the one that survives
 // HTTP.
 func (refusal *OutputControlRefusal) Unwrap() error {
-	switch refusal.Status {
+	switch refusal.status {
 	case http.StatusForbidden, http.StatusUnauthorized:
 		return output.ErrUnauthorized
 	case http.StatusNotFound:
