@@ -25,15 +25,15 @@ type LandingQueueConfig struct {
 // a Run of for every candidate, with the compose Run's composition bound as
 // its `composition` run input and the queue's repository, trunk and entries as
 // its params, and how long that Run may take before it counts as no verdict.
-// Wait is a Go duration ("45m"); empty means DefaultLandingGateWait.
+// Wait is a Go duration ("45m"); empty means defaultLandingGateWait.
 type LandingQueueGate struct {
 	Template string `json:"template"`
 	Wait     string `json:"wait,omitempty"`
 }
 
-// DefaultLandingGateWait is how long a gate Run may take when its gate names
+// defaultLandingGateWait is how long a gate Run may take when its gate names
 // no wait: the pipeline's own unit-tests task budget.
-const DefaultLandingGateWait = 45 * time.Minute
+const defaultLandingGateWait = 45 * time.Minute
 
 // MaxLandingGateWait bounds a gate's wait, so a typo cannot park a queue for
 // a week.
@@ -44,7 +44,7 @@ const MaxLandingGateWait = 24 * time.Hour
 func (gate LandingQueueGate) WaitDuration() time.Duration {
 	wait, err := time.ParseDuration(gate.Wait)
 	if gate.Wait == "" || err != nil || wait < time.Second {
-		return DefaultLandingGateWait
+		return defaultLandingGateWait
 	}
 	return wait
 }
