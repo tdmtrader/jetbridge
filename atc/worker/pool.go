@@ -110,19 +110,6 @@ func (pool Pool) findWorkerForContainer(logger lager.Logger, owner db.ContainerO
 	return nil, compatibleWorkers, false, nil
 }
 
-func (pool Pool) FindWorker(logger lager.Logger, name string) (runtime.Worker, bool, error) {
-	worker, found, err := pool.db.WorkerFactory.GetWorker(name)
-	if err != nil {
-		logger.Error("failed-to-get-worker", err)
-		return nil, false, err
-	}
-	if !found {
-		logger.Info("worker-not-found", lager.Data{"worker": name})
-		return nil, false, nil
-	}
-	return pool.factory.NewWorker(logger, worker), true, nil
-}
-
 func (pool Pool) LocateVolume(ctx context.Context, teamID int, handle string) (runtime.Volume, runtime.Worker, bool, error) {
 	logger := lagerctx.FromContext(ctx).Session("worker-for-volume", lager.Data{"handle": handle, "team-id": teamID})
 	team := pool.db.TeamFactory.GetByID(teamID)
