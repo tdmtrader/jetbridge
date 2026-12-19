@@ -1,16 +1,16 @@
 module DownloadFlyTests exposing (all)
 
 import Application.Application as Application
-import Common exposing (initRoute, queryView)
+import Common exposing (queryView)
 import DownloadFly.DownloadFly as DownloadFly
-import Expect exposing (..)
+import Expect
 import Html.Attributes as Attr
-import Message.Message as Message exposing (Message(..))
+import Message.Message as Message
 import Message.TopLevelMessage as Msgs
-import Routes exposing (Route(..))
+import Routes
 import Test exposing (..)
 import Test.Html.Query as Query
-import Test.Html.Selector as Selector exposing (attribute, class, text)
+import Test.Html.Selector exposing (attribute, class, text)
 
 
 all : Test
