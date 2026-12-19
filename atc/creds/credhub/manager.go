@@ -2,6 +2,7 @@ package credhub
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -106,7 +107,7 @@ func (manager CredHubManager) Validate() error {
 	// "foo" will parse without error (as a Path, with an empty Host)
 	// so we'll do a few additional sanity checks that this is a valid URL
 	if parsedUrl.Host == "" || !(parsedUrl.Scheme == "http" || parsedUrl.Scheme == "https") {
-		return fmt.Errorf("invalid URL (must be http or https)")
+		return errors.New("invalid URL (must be http or https)")
 	}
 
 	return nil
