@@ -253,8 +253,8 @@ func (j *job) TaskCacheIdentity() (atc.TaskCacheIdentity, error) {
 		return atc.TaskCacheIdentity{}, err
 	}
 	if found {
-		if templatePipelineID := pipeline.TemplatePipelineID(); templatePipelineID != 0 {
-			return atc.TaskCacheIdentity{TeamID: j.teamID, TemplatePipelineID: templatePipelineID, RunJobName: j.name}, nil
+		if templateID := pipeline.TemplatePipelineID(); templateID != 0 {
+			return atc.TaskCacheIdentity{TeamID: j.teamID, TemplatePipelineID: templateID, RunJobName: j.name}, nil
 		}
 		if pipeline.Template() {
 			if len(vars.NewTemplate([]byte(j.name)).ExtraVarNames()) != 0 {
