@@ -4,7 +4,7 @@ import Concourse exposing (JsonValue(..))
 import Data
 import Dict
 import Expect
-import HoverState exposing (TooltipPosition(..))
+import HoverState
 import Message.Message exposing (DomID(..), PipelinesSection(..))
 import Set
 import SideBar.InstanceGroup as InstanceGroup
