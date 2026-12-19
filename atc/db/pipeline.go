@@ -120,32 +120,32 @@ type Pipeline interface {
 }
 
 type pipeline struct {
-	id                   int
-	name                 string
-	teamID               int
-	teamName             string
-	instanceVars         atc.InstanceVars
-	parentJobID          int
-	parentBuildID        int
-	groups               atc.GroupConfigs
-	varSources           atc.VarSourceConfigs
-	display              *atc.DisplayConfig
-	configVersion        ConfigVersion
-	paused               bool
-	pausedBy             string
-	pausedAt             time.Time
-	public               bool
-	archived             bool
-	template             bool
-	params               []atc.ParamSchema
-	runRetention         *atc.RunRetentionConfig
-	cacheScope           string
-	lastRunNumber        int
-	lastUpdated          time.Time
-	pipelineRunID        int
-	runNumber            int
-	templateID           int
-	templatePipelineName string
+	id            int
+	name          string
+	teamID        int
+	teamName      string
+	instanceVars  atc.InstanceVars
+	parentJobID   int
+	parentBuildID int
+	groups        atc.GroupConfigs
+	varSources    atc.VarSourceConfigs
+	display       *atc.DisplayConfig
+	configVersion ConfigVersion
+	paused        bool
+	pausedBy      string
+	pausedAt      time.Time
+	public        bool
+	archived      bool
+	template      bool
+	params        []atc.ParamSchema
+	runRetention  *atc.RunRetentionConfig
+	cacheScope    string
+	lastRunNumber int
+	lastUpdated   time.Time
+	pipelineRunID int
+	runNumber     int
+	templateID    int
+	templateName  string
 
 	conn        DbConn
 	lockFactory lock.LockFactory
@@ -227,7 +227,7 @@ func (p *pipeline) TemplatePipelineRef() (atc.PipelineRef, bool) {
 	if p.templateID == 0 {
 		return atc.PipelineRef{}, false
 	}
-	return atc.PipelineRef{Name: p.templatePipelineName}, true
+	return atc.PipelineRef{Name: p.templateName}, true
 }
 
 func (p *pipeline) CheckPaused() (bool, error) {
