@@ -269,7 +269,7 @@ func run(logger lager.Logger, config Config) int {
 	if config.ExecutionControl {
 		config.Plane.NodeName = config.NodeName
 		config.Plane.ControlDir = config.StoragePath
-		config.Plane.StepsDir = filepath.Join(config.StoragePath, "steps")
+		config.Plane.StepsDir = outputStepsDir(config.StoragePath)
 		if err := validateOutputScratch(config.Plane.ScratchDir, config.StoragePath); err != nil {
 			logger.Error("output-scratch-invalid", err)
 			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -676,4 +676,10 @@ func cleanupDaemonServices(ctx context.Context, labeler *NodeLabeler, shutdown, 
 // ServiceAccount that may not patch nodes.
 func daemonClientNeeded(nodeName string, peerDiscovery bool) bool {
 	return nodeName != "" || peerDiscovery
+}
+
+// outputStepsDir is the directory under the storage path that holds step
+// directories. The suffix is a constant: no key is joined.
+func outputStepsDir(storagePath string) string {
+	return filepath.Join(storagePath, "steps")
 }

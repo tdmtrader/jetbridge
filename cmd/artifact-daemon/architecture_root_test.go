@@ -172,13 +172,7 @@ func TestArchitecture_NoAmbientWriteThroughAJoinedKey(t *testing.T) {
 	// went with the files. Step directories are removed in removeStepDir,
 	// which the scanner does not flag. The next entry here must be one the
 	// scan flagged first.
-	//
-	// run is one: it joins the constant "steps" onto --storage-path and makes
-	// that directory at startup. No key is joined. The same code sat in main,
-	// where it read *storagePath, a dereference the scan does not match.
-	known := map[string]string{
-		"main.go:run": "joins the constant steps/ suffix onto --storage-path at startup; no key is joined",
-	}
+	known := map[string]string{}
 
 	mutating := map[string]bool{
 		"Create": true, "CreateTemp": true, "MkdirAll": true, "Mkdir": true,
