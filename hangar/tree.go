@@ -979,7 +979,7 @@ func validateHeader(hdr *tar.Header) error {
 			}
 		case "linkpath":
 			if hdr.Typeflag != tar.TypeSymlink {
-				return fmt.Errorf("hangar: PAX linkpath is only permitted for symlink entries")
+				return errors.New("hangar: PAX linkpath is only permitted for symlink entries")
 			}
 			if value != hdr.Linkname {
 				return fmt.Errorf("hangar: inconsistent PAX link metadata for %q", hdr.Name)
