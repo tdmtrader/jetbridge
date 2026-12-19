@@ -21,9 +21,13 @@ var _ = Describe("Pod Resilience", func() {
 	// the step goes on -- deliberate policy, see recreatePausePod -- so a spec
 	// that deletes the pod the moment it appears exercises that path and
 	// legitimately ends green. This one waits for the command's own output to
-	// reach `fly watch` first. That is the point past which the runtime
-	// refuses to run anything a second time, and from there the pod's
-	// destruction has to end the build rather than be absorbed.
+	// reach `fly watch` first.
+	//
+	// The job says `repeat_on_node_loss: false`. Since ADR-0015 a step whose
+	// pod is lost, mid-command or not, is run again in place by default, and
+	// that repeat ends green (the spec below holds it). Opted out, nothing
+	// runs the command a second time, and the pod's destruction has to end
+	// the build rather than be absorbed.
 	//
 	// It is the case the exec transport cannot see on its own: a command's
 	// exit status arrives on the SPDY error stream, and a pod destroyed
@@ -33,6 +37,7 @@ var _ = Describe("Pod Resilience", func() {
 		cfg := writePipelineFile("eviction.yml", `
 jobs:
 - name: eviction-job
+  repeat_on_node_loss: false
   plan:
   - task: work
     config:
@@ -116,17 +121,19 @@ jobs:
 		Expect(sess.ExitCode()).ToNot(Equal(0))
 	})
 
-	It("handles node failure by marking build as errored", func() {
-		// This test validates that when a pod's node becomes unavailable,
-		// the build is eventually marked as errored. We simulate this by
-		// deleting the pod (since we cannot safely drain a node in tests).
+	It("runs a step whose pod is deleted mid-command again in place, and the build succeeds", func() {
+		// A pod lost while its command runs -- deleted here, since a node
+		// cannot safely be drained in a test -- is an interruption, and a
+		// task interrupted that way is run again in place, up to twice, and
+		// the build goes on with the run that was not interrupted (ADR-0015).
+		// The job says nothing of repeat_on_node_loss, so the default holds.
 		//
-		// The deletion has to land while the command is running, for the
-		// reason the eviction spec above spells out: a pause pod taken away
-		// before its command starts is replaced and the build goes green.
-		// Build 192 deleted the pod ~200ms after the trigger and failed on
-		// exactly that. Same sentinel discipline as above -- printf keeps it
-		// out of the command line fly echoes.
+		// The deletion has to land while the command is running: a pause pod
+		// taken away before its command starts is replaced without a repeat,
+		// and this spec would pass without exercising one. Build 192 deleted
+		// the pod ~200ms after the trigger. Same sentinel discipline as the
+		// eviction spec above -- printf keeps it out of the command line fly
+		// echoes.
 		cfg := writePipelineFile("node-fail.yml", `
 jobs:
 - name: node-fail-job
@@ -152,9 +159,13 @@ jobs:
 			context.Background(), pods[0].Name, metav1.DeleteOptions{},
 		)).To(Succeed())
 
-		By("verifying the build errors out")
-		Eventually(sess, 5*time.Minute).Should(gexec.Exit())
-		Expect(sess.ExitCode()).ToNot(Equal(0))
+		By("verifying the step says it lost its pod, runs again and the build succeeds")
+		Eventually(sess.Out, 3*time.Minute).Should(gbytes.Say(
+			`was lost: it was deleted on node \S+; its command had started; preparing to run the step again \(repeat 1 of 2\)`))
+		Eventually(sess.Out, 3*time.Minute).Should(gbytes.Say(`running the step again on another node \(repeat 1 of 2\)`))
+		Eventually(sess.Out, 3*time.Minute).Should(gbytes.Say("node-fail-running"))
+		Eventually(sess, 5*time.Minute).Should(gexec.Exit(0),
+			"the repeat of a step whose pod was lost decides the build")
 	})
 
 	It("recovers from external pod deletion", func() {
