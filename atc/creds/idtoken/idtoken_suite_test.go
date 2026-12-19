@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"math"
 	"math/big"
+	"slices"
 	"strconv"
 	"sync"
 	"testing"
@@ -103,10 +104,7 @@ func allSigningKeys() []db.SigningKey {
 }
 
 func signingKeyExists(id string) bool {
-	for _, key := range allSigningKeys() {
-		if key.ID() == id {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(allSigningKeys(), func(key db.SigningKey) bool {
+		return key.ID() == id
+	})
 }
