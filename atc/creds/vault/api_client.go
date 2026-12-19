@@ -194,7 +194,7 @@ func (ac *APIClient) Renew() (time.Duration, error) {
 	}
 
 	if tokenInfo == nil {
-		err := fmt.Errorf("unexpected nil response from Vault during token lookup")
+		err := errors.New("unexpected nil response from Vault during token lookup")
 		logger.Error("vault-token-info-missing", err)
 		return time.Second, err
 	}
