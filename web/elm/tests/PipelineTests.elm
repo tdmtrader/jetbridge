@@ -13,14 +13,13 @@ import Html.Attributes as Attr
 import Keyboard
 import Message.Callback as Callback
 import Message.Effects as Effects
-import Message.Message exposing (DomID(..), Message(..), PipelinesSection(..))
+import Message.Message
 import Message.Subscription as Subscription
     exposing
         ( Delivery(..)
         , Interval(..)
         )
 import Message.TopLevelMessage as Msgs
-import Pipeline.Pipeline exposing (update)
 import Set
 import Test exposing (..)
 import Test.Html.Event as Event
