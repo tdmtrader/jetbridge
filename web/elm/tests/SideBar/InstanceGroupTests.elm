@@ -1,22 +1,16 @@
 module SideBar.InstanceGroupTests exposing (all)
 
-import Assets
-import Colors
-import Common
 import Concourse exposing (JsonValue(..))
 import Data
 import Dict
 import Expect
 import HoverState exposing (TooltipPosition(..))
-import Html exposing (Html)
-import Message.Message exposing (DomID(..), Message, PipelinesSection(..))
+import Message.Message exposing (DomID(..), PipelinesSection(..))
 import Set
 import SideBar.InstanceGroup as InstanceGroup
 import SideBar.Styles as Styles
 import SideBar.Views as Views
 import Test exposing (Test, describe, test)
-import Test.Html.Query as Query
-import Test.Html.Selector exposing (style)
 
 
 defaultState =
