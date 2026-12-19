@@ -17,6 +17,12 @@ var (
 	// ErrHeld is a 409: a durable output capture still holds the source, and
 	// the daemon will not destroy or re-alias it.
 	ErrHeld = errors.New("a capture holds the source")
+	// ErrUndeliverable is a 422: the request was well formed and the daemon's
+	// answer about these bytes is no — a containment refusal (an absolute
+	// symlink, a key naming the control ledger) or a capture-held resolve
+	// destination. Unlike a 404 it is the same answer on every node and every
+	// retry.
+	ErrUndeliverable = errors.New("the artifact daemon will not deliver the artifact")
 	// ErrUnavailable is a 5xx: the daemon could not answer, and a retry may.
 	ErrUnavailable = errors.New("the artifact daemon could not answer")
 )
@@ -48,6 +54,8 @@ func (r *Refusal) Is(target error) bool {
 		return r.Status == http.StatusNotFound
 	case ErrHeld:
 		return r.Status == http.StatusConflict
+	case ErrUndeliverable:
+		return r.Status == http.StatusUnprocessableEntity
 	case ErrUnavailable:
 		return r.Status >= 500
 	}
