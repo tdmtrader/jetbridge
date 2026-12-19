@@ -115,16 +115,6 @@ type alias DatabaseID =
     Int
 
 
-authTokenFromTuple : ( String, String ) -> Result Json.Decode.Error AuthToken
-authTokenFromTuple ( t, token ) =
-    case t of
-        "Bearer" ->
-            Ok token
-
-        _ ->
-            Err <| Json.Decode.Failure "unknown token type" <| Json.Encode.string token
-
-
 
 -- CSRF token
 
@@ -136,16 +126,6 @@ type alias CSRFToken =
 csrfTokenHeaderName : String
 csrfTokenHeaderName =
     "X-Csrf-Token"
-
-
-keysToLower : Dict String a -> Dict String a
-keysToLower =
-    Dict.fromList << List.map fstToLower << Dict.toList
-
-
-fstToLower : ( String, a ) -> ( String, a )
-fstToLower ( x, y ) =
-    ( String.toLower x, y )
 
 
 
