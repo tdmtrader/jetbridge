@@ -501,7 +501,9 @@ var _ = Describe("Pipeline run completion notifications", func() {
 		// both channels, so a text scan stayed green when the helper itself
 		// announced only one of them.
 		announced, attempted := 0, 0
-		for _, name := range []string{"build.go", "job.go", "pipeline.go"} {
+		names := typeSourceFiles("build")
+		names = append(names, "job.go", "pipeline.go")
+		for _, name := range names {
 			file := parseCompletionSource(name)
 			announces := callsToFunc(file, "announceRunCompletion")
 			attempts := callsToFunc(file, "attemptRunCompletion")
