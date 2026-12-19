@@ -137,10 +137,10 @@ func materializeCapturedTreeAt(ctx context.Context, steps *os.File, stepsPath, h
 			return err
 		}
 		if same, err := sameOpenEntryAt(steps, handle, handleDir); err != nil || !same {
-			return errors.Join(err, fmt.Errorf("materialization handle authority changed"))
+			return errors.Join(err, errors.New("materialization handle authority changed"))
 		}
 		if same, err := sameOpenEntryAt(handleDir, volume, destination); err != nil || !same {
-			return errors.Join(err, fmt.Errorf("materialization destination authority changed"))
+			return errors.Join(err, errors.New("materialization destination authority changed"))
 		}
 		return nil
 	}
