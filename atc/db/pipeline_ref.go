@@ -29,7 +29,7 @@ type pipelineRef struct {
 	pipelineInstanceVars atc.InstanceVars
 	pipelineRunID        int
 	templateID           int
-	templatePipelineName string
+	templateName         string
 
 	conn        DbConn
 	lockFactory lock.LockFactory
@@ -75,7 +75,7 @@ func (r pipelineRef) TemplatePipelineRef() (atc.PipelineRef, bool) {
 	if r.templateID == 0 {
 		return atc.PipelineRef{}, false
 	}
-	return atc.PipelineRef{Name: r.templatePipelineName}, true
+	return atc.PipelineRef{Name: r.templateName}, true
 }
 
 func (r pipelineRef) Pipeline() (Pipeline, bool, error) {

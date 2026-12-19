@@ -1687,7 +1687,7 @@ func scanBuild(b *build, row scannable, encryptionStrategy encryption.Strategy) 
 	b.pipelineName = pipelineName.String
 	b.pipelineRunID = 0
 	b.templateID = int(templatePipelineID.Int64)
-	b.templatePipelineName = templatePipelineName.String
+	b.templateName = templatePipelineName.String
 	b.templateCacheScope = templateCacheScope.String
 	if buildPipelineRunID.Valid {
 		b.pipelineRunID = int(buildPipelineRunID.Int64)
