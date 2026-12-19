@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/concourse/concourse/artifactwire"
-	"github.com/concourse/concourse/atc"
 	"github.com/concourse/concourse/atc/compression"
 	"github.com/concourse/concourse/atc/db"
 	"github.com/concourse/concourse/atc/runtime"
@@ -23,10 +22,10 @@ var _ runtime.Volume = (*DaemonSetVolume)(nil)
 // DaemonSetVolume represents an artifact stored on a DaemonSet node.
 // StreamOut fetches via HTTP from the DaemonSet pod on the source node.
 type DaemonSetVolume struct {
-	key            string // artifact key (the volume handle)
-	handle         string
-	workerName     string
-	dbVolume       db.CreatedVolume
+	key        string // artifact key (the volume handle)
+	handle     string
+	workerName string
+	volumeRow
 	sourceNode     string
 	sourceIP       string // when set, used directly instead of resolving sourceNode
 	wire           *artifactwire.Client
@@ -44,7 +43,7 @@ func NewDaemonSetVolume(key, handle, workerName string, dbVolume db.CreatedVolum
 		key:            key,
 		handle:         handle,
 		workerName:     workerName,
-		dbVolume:       dbVolume,
+		volumeRow:      volumeRow{dbVolume: dbVolume},
 		sourceNode:     sourceNode,
 		wire:           newWireClient(config),
 		nodeIPResolver: nodeIPResolver,
@@ -288,27 +287,6 @@ func (v *DaemonSetVolume) StreamIn(ctx context.Context, path string, compression
 	}
 
 	return nil
-}
-
-func (v *DaemonSetVolume) InitializeResourceCache(ctx context.Context, cache db.ResourceCache) (*db.UsedWorkerResourceCache, error) {
-	if v.dbVolume == nil {
-		return nil, nil
-	}
-	return v.dbVolume.InitializeResourceCache(cache)
-}
-
-func (v *DaemonSetVolume) InitializeStreamedResourceCache(ctx context.Context, cache db.ResourceCache, sourceWorkerResourceCacheID int) (*db.UsedWorkerResourceCache, error) {
-	if v.dbVolume == nil {
-		return nil, nil
-	}
-	return v.dbVolume.InitializeStreamedResourceCache(cache, sourceWorkerResourceCacheID)
-}
-
-func (v *DaemonSetVolume) InitializeTaskCache(ctx context.Context, identity atc.TaskCacheIdentity, stepName string, path string, privileged bool) error {
-	if v.dbVolume == nil {
-		return nil
-	}
-	return v.dbVolume.InitializeTaskCache(identity, stepName, path)
 }
 
 // fetchArtifactWithPeerFallback gets the artifact tar from the recorded
