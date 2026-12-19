@@ -16,7 +16,6 @@ import Common
         , when
         )
 import Concourse exposing (JsonValue(..))
-import Concourse.BuildStatus exposing (BuildStatus(..))
 import DashboardTests exposing (iconSelector)
 import Data
 import Dict
@@ -1532,7 +1531,7 @@ fiveSecondsPass =
             )
 
 
-myBrowserFetchesPipelines ( a, effects ) =
+myBrowserFetchesPipelines ( _, effects ) =
     let
         pipelinesDirectly =
             List.member Effects.FetchAllPipelines effects
