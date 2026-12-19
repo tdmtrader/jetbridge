@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"code.cloudfoundry.org/lager/v3/lagertest"
+	"github.com/concourse/concourse/artifactwire"
 	discoveryv1 "k8s.io/api/discovery/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
@@ -84,7 +85,7 @@ func TestPeerPathsVerifyThePeerByServiceNameWhenDialedByIP(t *testing.T) {
 
 	// The local daemon presents its own server certificate to peers, as
 	// main does, and names the peer the way main does.
-	peerTLS := &PeerTLSConfig{
+	peerTLS := &artifactwire.TLS{
 		CertPath:   certs.certPath,
 		KeyPath:    certs.keyPath,
 		CACertPath: certs.caPath,

@@ -3,8 +3,6 @@ package main
 import (
 	"archive/tar"
 	"context"
-	"crypto/tls"
-	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
@@ -18,6 +16,7 @@ import (
 	"time"
 
 	"code.cloudfoundry.org/lager/v3"
+	"github.com/concourse/concourse/artifactwire"
 	discoveryv1 "k8s.io/api/discovery/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
@@ -37,20 +36,6 @@ type PeerResolver struct {
 	fetchClient *http.Client
 }
 
-// PeerTLSConfig holds optional mTLS configuration for peer communication.
-type PeerTLSConfig struct {
-	CertPath   string
-	KeyPath    string
-	CACertPath string
-
-	// ServerName is the name every peer's server certificate is verified
-	// against. Peers are dialed by pod IP — EndpointSlice addresses — and a
-	// pod IP cannot be a SAN on a certificate issued before the pod exists;
-	// the chart's certificate names the headless service instead. Left empty,
-	// Go verifies against the dialed IP and every peer fails verification.
-	ServerName string
-}
-
 // peerTLSServerName is the name a peer daemon's certificate is verified
 // against: the headless service's in-cluster DNS name, <service>.<namespace>.svc,
 // which the chart puts on the daemon certificate. The ATC verifies the daemon
@@ -61,29 +46,6 @@ func peerTLSServerName(service, namespace string) string {
 		return ""
 	}
 	return service + "." + namespace + ".svc"
-}
-
-// clientTLS is the one place the peer client's TLS config is built, for the
-// probe and fetch clients and for the mirror client alike, so none of them can
-// drift from the others on what it verifies a peer against.
-func (c *PeerTLSConfig) clientTLS() (*tls.Config, error) {
-	clientCert, err := tls.LoadX509KeyPair(c.CertPath, c.KeyPath)
-	if err != nil {
-		return nil, fmt.Errorf("load peer client cert: %w", err)
-	}
-	caCertPEM, err := os.ReadFile(c.CACertPath)
-	if err != nil {
-		return nil, fmt.Errorf("read peer CA cert: %w", err)
-	}
-	caPool := x509.NewCertPool()
-	if !caPool.AppendCertsFromPEM(caCertPEM) {
-		return nil, fmt.Errorf("no CA certificate parsed from %s", c.CACertPath)
-	}
-	return &tls.Config{
-		Certificates: []tls.Certificate{clientCert},
-		RootCAs:      caPool,
-		ServerName:   c.ServerName,
-	}, nil
 }
 
 // peerURL builds an outbound request URL from a key this daemon has already
@@ -107,13 +69,17 @@ func peerURL(scheme, host string, port int, prefix, key string) string {
 
 // NewPeerResolver creates a PeerResolver that discovers peers via the
 // given headless service's EndpointSlices. When tlsCfg is non-nil, peer
-// communication uses HTTPS with mTLS.
-func NewPeerResolver(logger lager.Logger, clientset kubernetes.Interface, namespace, service string, port int, myPodIP string, tlsCfg *PeerTLSConfig) *PeerResolver {
+// communication uses HTTPS with mTLS: the daemon presents its own server
+// certificate as the client one, and verifies every peer against
+// tlsCfg.ServerName (peerTLSServerName). The probe and fetch clients here and
+// the mirror client build their TLS from the same artifactwire.TLS, so none of
+// them can drift from the others on what it verifies a peer against.
+func NewPeerResolver(logger lager.Logger, clientset kubernetes.Interface, namespace, service string, port int, myPodIP string, tlsCfg *artifactwire.TLS) *PeerResolver {
 	scheme := "http"
 	var probeTransport, fetchTransport http.RoundTripper
 
 	if tlsCfg != nil && tlsCfg.CertPath != "" {
-		tlsConfig, err := tlsCfg.clientTLS()
+		tlsConfig, err := tlsCfg.ClientConfig()
 		if err != nil {
 			logger.Error("failed-to-configure-peer-mtls", err)
 		} else {
@@ -257,7 +223,7 @@ func (p *PeerResolver) Probe(ctx context.Context, key string) (string, bool) {
 
 	for _, ip := range ips {
 		go func(ip string) {
-			url := peerURL(p.scheme, ip, p.port, "/artifacts/steps/", key)
+			url := peerURL(p.scheme, ip, p.port, artifactwire.ArtifactsPrefix+artifactwire.StepsPrefix, key)
 			req, err := http.NewRequestWithContext(ctx, http.MethodHead, url, nil)
 			if err != nil {
 				results <- probeResult{ip: ip, found: false}
@@ -315,7 +281,7 @@ func (p *PeerResolver) Fetch(ctx context.Context, peerIP, key, destPath string) 
 func (p *PeerResolver) FetchInto(ctx context.Context, peerIP, key string, parent *os.Root, base string) error {
 	logger := p.logger.Session("peer-fetch", lager.Data{"key": key, "peer": peerIP, "dest": base})
 
-	url := peerURL(p.scheme, peerIP, p.port, "/artifacts/steps/", key)
+	url := peerURL(p.scheme, peerIP, p.port, artifactwire.ArtifactsPrefix+artifactwire.StepsPrefix, key)
 
 	var lastErr error
 	for attempt := 1; attempt <= 3; attempt++ {
