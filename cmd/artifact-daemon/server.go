@@ -332,7 +332,7 @@ func WithTLS() HandlerOption {
 // daemon-side refusal with no daemon-side trace of it at all. Every new
 // refusal this series added was silent in exactly that way.
 //
-// reason must come from the bounded set in containment.go; it is a metric
+// reason must come from the bounded set in metrics.go; it is a metric
 // label. The client still sees err's text where the site used to pass it, so
 // the reply is unchanged.
 func (s *Server) refuse(w http.ResponseWriter, r *http.Request, status int, reason string, err error) {
