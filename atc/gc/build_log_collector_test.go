@@ -856,6 +856,8 @@ func expectRunEventPresence(builds []db.Build, expected []bool) {
 }
 
 func buildEventCount(pipelineID int, buildID int) int {
+	GinkgoHelper()
+
 	var count int
 	err := dbConn.QueryRow(
 		fmt.Sprintf("SELECT count(*) FROM pipeline_build_events_%d WHERE build_id = $1", pipelineID),
