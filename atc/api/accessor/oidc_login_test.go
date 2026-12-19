@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -84,9 +85,7 @@ func newOIDCProvider() *oidcProvider {
 			"aud": "provider-client",
 			"exp": time.Now().Add(time.Hour).Unix(),
 		}
-		for name, value := range p.idToken {
-			claims[name] = value
-		}
+		maps.Copy(claims, p.idToken)
 		signer, err := jose.NewSigner(
 			jose.SigningKey{Algorithm: jose.RS256, Key: key},
 			(&jose.SignerOptions{}).WithHeader("kid", "k1"),
