@@ -1260,11 +1260,6 @@ iSeeABottomMargin =
     Query.has [ style "margin-bottom" "5px" ]
 
 
-iSeeLightGrayBottomBorder =
-    Query.first
-        >> Query.has [ style "border-bottom" "8px solid #4D4D4D" ]
-
-
 iSeeTheyHavePaddingAllAround =
     Query.each (Query.has [ style "padding" "8px" ])
 
@@ -1307,10 +1302,6 @@ iAmLookingAtTheFirstAcrossSubHeader =
 
 iSeeItAppearsBehindTopLevelHeaders =
     Query.has [ style "z-index" "9" ]
-
-
-iAmLookingAtTheSecondAcrossSubHeader =
-    iAmLookingAtTheAcrossSubHeaders >> Query.index 1
 
 
 theFirstAcrossSubHeaderIsExpanded =
@@ -1395,26 +1386,6 @@ iSeeALighterGreyBackground =
     Query.has [ style "background-color" Colors.paginationHover ]
 
 
-iSeeItIsSelected =
-    iSeeALighterGreyBackground
-
-
-iSeeTheSuccessColor =
-    Query.has [ style "background-color" Colors.success ]
-
-
-iSeeTheFailureColor =
-    Query.has [ style "background-color" Colors.failure ]
-
-
-iSeeTheStartedColor =
-    Query.has [ style "background-color" Colors.started ]
-
-
-iSeeTheErrorColor =
-    Query.has [ style "background-color" Colors.error ]
-
-
 iSeeItIsTransparent =
     Query.has [ style "opacity" "0.5" ]
 
@@ -1486,10 +1457,6 @@ theSecondAttemptInitialized =
 
 theFirstTaskInitialized =
     taskInitialized "task1Id"
-
-
-theSecondTaskInitialized =
-    taskInitialized "task2Id"
 
 
 theFirstTaskSucceeded =
