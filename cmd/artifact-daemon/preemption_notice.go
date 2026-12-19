@@ -148,7 +148,7 @@ func (g *GCEMetadata) read(ctx context.Context, key, etag string) (string, strin
 	}
 	// Another cloud's metadata address answers on the same link-local IP.
 	if response.Header.Get(gceMetadataFlavorHeader) != gceMetadataFlavor {
-		return "", "", fmt.Errorf("the server did not answer as Google's metadata server")
+		return "", "", errors.New("the server did not answer as Google's metadata server")
 	}
 	body, err := io.ReadAll(io.LimitReader(response.Body, 1024))
 	if err != nil {
