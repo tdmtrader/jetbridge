@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/concourse/concourse/artifactcap"
+	"github.com/concourse/concourse/artifactwire"
 	"github.com/concourse/concourse/cmd/artifact-daemon/outputplane"
 	"github.com/concourse/concourse/hangar"
 
@@ -338,9 +339,9 @@ func run(logger lager.Logger, config Config) int {
 	if k8sClient != nil {
 		podIP := os.Getenv("POD_IP")
 
-		var peerTLS *PeerTLSConfig
+		var peerTLS *artifactwire.TLS
 		if tlsEnabled {
-			peerTLS = &PeerTLSConfig{
+			peerTLS = &artifactwire.TLS{
 				CertPath:   config.TLSCert, // daemon uses its own server cert as client cert for peers
 				KeyPath:    config.TLSKey,
 				CACertPath: config.TLSCACert,
@@ -587,13 +588,13 @@ func buildK8sClient(kubeconfig string) (kubernetes.Interface, error) {
 
 // buildMirrorHTTPClient constructs the http.Client used by the Mirror
 // manager for PUT /stream-in to peers. When peerTLS is configured, the
-// client uses mTLS, built by the same PeerTLSConfig.clientTLS as the peer
-// probe and fetch clients, so it verifies peers against the same name.
-func buildMirrorHTTPClient(logger lager.Logger, peerTLS *PeerTLSConfig, timeout time.Duration) *http.Client {
+// client uses mTLS, built from the same artifactwire.TLS as the peer probe and
+// fetch clients, so it verifies peers against the same name.
+func buildMirrorHTTPClient(logger lager.Logger, peerTLS *artifactwire.TLS, timeout time.Duration) *http.Client {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 
 	if peerTLS != nil && peerTLS.CertPath != "" {
-		tlsConfig, err := peerTLS.clientTLS()
+		tlsConfig, err := peerTLS.ClientConfig()
 		if err != nil {
 			logger.Error("mirror-configure-mtls-failed", err)
 		} else {
