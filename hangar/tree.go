@@ -548,14 +548,14 @@ func (c Canonicalizer) limits() (int64, int64, error) {
 		maxEntries = DefaultMaxTreeEntries
 	}
 	if maxEntries < 0 {
-		return 0, 0, fmt.Errorf("hangar: maximum entries must be positive")
+		return 0, 0, errors.New("hangar: maximum entries must be positive")
 	}
 	maxContent := c.MaxContentBytes
 	if maxContent == 0 {
 		maxContent = DefaultMaxTreeContentBytes
 	}
 	if maxContent < 0 {
-		return 0, 0, fmt.Errorf("hangar: maximum content bytes must be positive")
+		return 0, 0, errors.New("hangar: maximum content bytes must be positive")
 	}
 	return maxEntries, maxContent, nil
 }
