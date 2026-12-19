@@ -35,7 +35,7 @@ func (client *OutputControlClient) StatExactObject(ctx context.Context, ref hang
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
-		return object, &OutputControlRefusal{Operation: "read-stat", Status: response.StatusCode}
+		return object, &OutputControlRefusal{Operation: "read-stat", status: response.StatusCode}
 	}
 	const maximum = 64 << 10
 	data, err := io.ReadAll(io.LimitReader(response.Body, maximum+1))
@@ -65,7 +65,7 @@ func (client *OutputControlClient) OpenManagedOutput(ctx context.Context, input 
 	}
 	if response.StatusCode != http.StatusOK {
 		response.Body.Close()
-		return nil, attributes, &OutputControlRefusal{Operation: "read-archive", Status: response.StatusCode}
+		return nil, attributes, &OutputControlRefusal{Operation: "read-archive", status: response.StatusCode}
 	}
 	data := response.Header.Get(output.ReadAttributesHeader)
 	var wire output.TreeAttributes
@@ -111,7 +111,7 @@ func (client *OutputControlClient) MaterializeManagedOutput(ctx context.Context,
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusNoContent {
-		return &OutputControlRefusal{Operation: "read-materialize", Status: response.StatusCode}
+		return &OutputControlRefusal{Operation: "read-materialize", status: response.StatusCode}
 	}
 	data, err := io.ReadAll(io.LimitReader(response.Body, 1))
 	if err != nil || len(data) != 0 {
