@@ -13,6 +13,8 @@ const (
 )
 
 func relationExists(database *sql.DB, name string) bool {
+	GinkgoHelper()
+
 	var exists bool
 	Expect(database.QueryRow(`SELECT to_regclass($1) IS NOT NULL`, "public."+name).Scan(&exists)).To(Succeed())
 	return exists
