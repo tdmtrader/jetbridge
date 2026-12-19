@@ -2,17 +2,14 @@ module PipelineTests exposing (all)
 
 import Application.Application as Application
 import Assets
-import Char
 import ColorValues
 import Colors
 import Common exposing (defineHoverBehaviour, queryView)
-import Concourse
 import Concourse.BuildStatus as BuildStatus
 import DashboardTests exposing (iconSelector)
 import Data
 import Expect exposing (..)
 import Html.Attributes as Attr
-import Json.Encode
 import Keyboard
 import Message.Callback as Callback
 import Message.Effects as Effects
@@ -23,8 +20,7 @@ import Message.Subscription as Subscription
         , Interval(..)
         )
 import Message.TopLevelMessage as Msgs
-import Pipeline.Pipeline as Pipeline exposing (update)
-import Routes
+import Pipeline.Pipeline exposing (update)
 import Set
 import Test exposing (..)
 import Test.Html.Event as Event
@@ -33,7 +29,6 @@ import Test.Html.Selector as Selector
     exposing
         ( attribute
         , class
-        , containing
         , id
         , style
         , tag
@@ -865,11 +860,6 @@ all =
         ]
 
 
-pinBadgeSelector : List Selector.Selector
-pinBadgeSelector =
-    [ id "pin-badge" ]
-
-
 pipelineBreadcrumbSelector : List Selector.Selector
 pipelineBreadcrumbSelector =
     [ style "background-image" <|
@@ -877,51 +867,6 @@ pipelineBreadcrumbSelector =
             Just (Assets.BreadcrumbIcon Assets.PipelineComponent)
     , style "background-repeat" "no-repeat"
     ]
-
-
-jobBreadcrumbSelector : List Selector.Selector
-jobBreadcrumbSelector =
-    [ style "background-image" <|
-        Assets.backgroundImage <|
-            Just (Assets.BreadcrumbIcon Assets.JobComponent)
-    , style "background-repeat" "no-repeat"
-    ]
-
-
-resourceBreadcrumbSelector : List Selector.Selector
-resourceBreadcrumbSelector =
-    [ style "background-image" <|
-        Assets.backgroundImage <|
-            Just (Assets.BreadcrumbIcon Assets.ResourceComponent)
-    , style "background-repeat" "no-repeat"
-    ]
-
-
-csrfToken : String
-csrfToken =
-    "csrf_token"
-
-
-givenPinnedResource : Application.Model -> Application.Model
-givenPinnedResource =
-    Application.handleCallback
-        (Callback.ResourcesFetched <|
-            Ok
-                [ Data.resource (Just "v1") ]
-        )
-        >> Tuple.first
-
-
-givenMultiplePinnedResources : Application.Model -> Application.Model
-givenMultiplePinnedResources =
-    Application.handleCallback
-        (Callback.ResourcesFetched <|
-            Ok
-                [ Data.resource (Just "v1")
-                , Data.resource (Just "v2")
-                ]
-        )
-        >> Tuple.first
 
 
 testTopBarPositioning : String -> String -> Test
