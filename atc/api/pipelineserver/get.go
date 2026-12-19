@@ -3,6 +3,7 @@ package pipelineserver
 import (
 	"encoding/json"
 	"net/http"
+	"slices"
 
 	"github.com/concourse/concourse/atc"
 	"github.com/concourse/concourse/atc/api/accessor"
@@ -39,10 +40,7 @@ func canCreatePipelineRun(acc accessor.Access, teamName string, requiredRole str
 	if acc.IsAdmin() {
 		return true
 	}
-	for _, role := range acc.TeamRoles()[teamName] {
-		if accessor.RoleHasRequiredRole(role, requiredRole) {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(acc.TeamRoles()[teamName], func(role string) bool {
+		return accessor.RoleHasRequiredRole(role, requiredRole)
+	})
 }
