@@ -3,7 +3,7 @@ module SideBar.TeamTests exposing (all)
 import Data
 import Dict
 import Expect
-import HoverState exposing (TooltipPosition(..))
+import HoverState
 import Message.Message exposing (DomID(..), PipelinesSection(..))
 import Set
 import SideBar.Styles as Styles
