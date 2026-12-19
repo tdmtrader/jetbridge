@@ -18,16 +18,16 @@ import Data
 import Expect
 import Html.Attributes as Attr
 import Keyboard
-import Message.Callback as Callback exposing (Callback(..))
+import Message.Callback as Callback
 import Message.Effects as Effects
-import Message.Message as Message exposing (DomID(..), Message(..))
+import Message.Message exposing (DomID(..), Message(..))
 import Message.Subscription exposing (Delivery(..))
 import Message.TopLevelMessage as Msgs
 import Set
 import Test exposing (..)
 import Test.Html.Event as Event
 import Test.Html.Query as Query
-import Test.Html.Selector as Selector
+import Test.Html.Selector
     exposing
         ( attribute
         , class
