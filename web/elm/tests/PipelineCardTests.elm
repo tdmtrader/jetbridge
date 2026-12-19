@@ -23,7 +23,6 @@ import DashboardTests
         , blue
         , brown
         , circularJobs
-        , darkGrey
         , fadedGreen
         , givenDataAndUser
         , green
@@ -31,7 +30,6 @@ import DashboardTests
         , job
         , jobWithNameTransitionedAt
         , lightGrey
-        , middleGrey
         , orange
         , otherJob
         , red
@@ -39,12 +37,9 @@ import DashboardTests
         , userWithRoles
         , whenOnDashboard
         , whenOnDashboardViewingAllPipelines
-        , white
         )
 import Data
-import Dict
 import Expect exposing (Expectation)
-import Html
 import Html.Attributes as Attr
 import Message.Callback as Callback
 import Message.Effects as Effects
