@@ -28,11 +28,10 @@ module DashboardTests exposing
 
 import Application.Application as Application
 import Assets
-import ColorValues exposing (pinned80, pinned90)
+import ColorValues
 import Common exposing (givenDataUnauthenticated)
 import Concourse
 import Concourse.BuildStatus exposing (BuildStatus(..))
-import Concourse.PipelineStatus exposing (PipelineStatus(..))
 import Dashboard.Group.Models exposing (Card(..))
 import Data
 import Dict
