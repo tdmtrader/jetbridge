@@ -299,7 +299,11 @@ var _ = Describe("run build identity structural guard", func() {
 		resourceSource, err := os.ReadFile("resource.go")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(string(resourceSource)).To(ContainSubstring("createStartedBuild("), "check paths must remain outside job admission")
-		Expect(string(resourceSource)).NotTo(ContainSubstring("createJobBuild("), "check paths must remain ordinary")
+		for _, name := range typeSourceFiles("resource") {
+			source, err := os.ReadFile(name)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(string(source)).NotTo(ContainSubstring("createJobBuild("), "check paths must remain ordinary ("+name+")")
+		}
 	})
 })
 
