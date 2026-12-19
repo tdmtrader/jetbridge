@@ -18,6 +18,7 @@ package jetbridge
 // somebody stubbed.
 
 import (
+	"bufio"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -27,12 +28,14 @@ import (
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"fmt"
+	"io"
 	"math/big"
 	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -160,16 +163,6 @@ func startOutputDaemonForNode(secure bool, nodeUID string) (*outputDaemonHarness
 		return nil, err
 	}
 
-	port, err := freeLocalPort()
-	if err != nil {
-		return nil, err
-	}
-	scheme := "http"
-	if secure {
-		scheme = "https"
-	}
-	endpoint := fmt.Sprintf("%s://127.0.0.1:%d", scheme, port)
-
 	daemon := exec.Command(binary,
 		// The endpoint is deliberately one nothing answers on. No control
 		// route needs the bucket, and a route that reached for it would fail
@@ -190,7 +183,10 @@ func startOutputDaemonForNode(secure bool, nodeUID string) (*outputDaemonHarness
 		// waits for a Pod's termination to be declared here.
 		"--pod-terminations-dir", filepath.Join(dir, "terminations"),
 		"--listen-address", "127.0.0.1",
-		"--port", fmt.Sprint(port),
+		// The kernel picks the port as the daemon binds it, and the daemon says
+		// which. A port picked here and closed for the daemon to bind later is
+		// one any other process on the host can take in between.
+		"--port", "0",
 	)
 	transport := &http.Client{Timeout: 10 * time.Second}
 	var pki *harnessControlPKI
@@ -205,10 +201,15 @@ func startOutputDaemonForNode(secure bool, nodeUID string) (*outputDaemonHarness
 			"--tls-ca-cert", pki.caCert)
 		transport = pki.client
 	}
-	daemon.Stdout, daemon.Stderr = os.Stderr, os.Stderr
-	if err := daemon.Start(); err != nil {
+	scheme := "http"
+	if secure {
+		scheme = "https"
+	}
+	address, err := startHarnessDaemon(daemon)
+	if err != nil {
 		return nil, err
 	}
+	endpoint := scheme + "://" + address
 
 	if err := waitForReady(transport, endpoint); err != nil {
 		_ = daemon.Process.Kill()
@@ -381,16 +382,48 @@ func waitForReady(client *http.Client, endpoint string) error {
 	return fmt.Errorf("the output plane never became ready: %w", last)
 }
 
-// freeLocalPort picks a port the daemon can bind. --listen 127.0.0.1:0 would
-// have the daemon choose one, but then the endpoint would have to be scraped
-// out of its stdout, and a fixture that parses a log line is a fixture that
-// breaks when the banner changes.
-func freeLocalPort() (int, error) {
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return 0, err
-	}
-	defer listener.Close()
+// harnessDaemonBanner is the line the daemon prints once it holds its
+// listener, followed by the address it bound.
+const harnessDaemonBanner = "artifact-daemon listening on "
 
-	return listener.Addr().(*net.TCPAddr).Port, nil
+// startHarnessDaemon starts daemon and returns the address it bound, read from
+// the line it prints for that purpose. Everything the daemon writes still goes
+// to this process's stderr. A daemon that exits, or says nothing for thirty
+// seconds, is an error and is not left running.
+func startHarnessDaemon(daemon *exec.Cmd) (string, error) {
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		return "", err
+	}
+	daemon.Stdout, daemon.Stderr = writer, os.Stderr
+	err = daemon.Start()
+	_ = writer.Close()
+	if err != nil {
+		_ = reader.Close()
+
+		return "", err
+	}
+	silent := time.AfterFunc(30*time.Second, func() { _ = daemon.Process.Kill() })
+	defer silent.Stop()
+
+	lines := bufio.NewReader(reader)
+	for {
+		line, err := lines.ReadString('\n')
+		_, _ = os.Stderr.WriteString(line)
+		if address, ok := strings.CutPrefix(strings.TrimSpace(line), harnessDaemonBanner); ok {
+			go func() {
+				_, _ = io.Copy(os.Stderr, lines)
+				_ = reader.Close()
+			}()
+
+			return address, nil
+		}
+		if err != nil {
+			_ = reader.Close()
+			_ = daemon.Process.Kill()
+			_, _ = daemon.Process.Wait()
+
+			return "", fmt.Errorf("the harness daemon ended before it bound a listener: %w", err)
+		}
+	}
 }
