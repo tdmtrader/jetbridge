@@ -1010,7 +1010,7 @@ func validateHeader(hdr *tar.Header) error {
 
 func validateArchivePath(name string) error {
 	if name == "" {
-		return fmt.Errorf("hangar: archive path is empty")
+		return errors.New("hangar: archive path is empty")
 	}
 	if int64(len(name)) > maxTreePathBytes {
 		return fmt.Errorf("hangar: archive path exceeds %d bytes", maxTreePathBytes)
