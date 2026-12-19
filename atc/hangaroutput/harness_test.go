@@ -30,6 +30,7 @@ package hangaroutput_test
 // which is a different and much easier problem.
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/ecdsa"
@@ -40,14 +41,17 @@ import (
 	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"math/big"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -309,8 +313,6 @@ func startDaemon(t *testing.T, endpoint, bucket string) *daemonProcess {
 		t.Fatalf("Hangar key: %v", err)
 	}
 
-	port := freePort(t)
-	base := fmt.Sprintf("https://127.0.0.1:%d", port)
 	// The output plane is TLS-only: one small PKI, a server certificate for
 	// 127.0.0.1 and a control-plane client certificate.
 	controlClient, nodeClient := writeHarnessPKI(t, dir)
@@ -331,7 +333,10 @@ func startDaemon(t *testing.T, endpoint, bucket string) *daemonProcess {
 		"--storage-path", filepath.Join(dir, "storage"),
 		"--output-scratch-dir", filepath.Join(dir, "scratch"),
 		"--listen-address", "127.0.0.1",
-		"--port", fmt.Sprint(port),
+		// The kernel picks the port as the daemon binds it, and the daemon says
+		// which. A port picked here and closed for the daemon to bind later is
+		// one any other process on the host can take in between.
+		"--port", "0",
 		"--tls-cert", filepath.Join(dir, "server.crt"),
 		"--tls-key", filepath.Join(dir, "server.key"),
 		"--tls-ca-cert", filepath.Join(dir, "ca.crt"),
@@ -343,7 +348,6 @@ func startDaemon(t *testing.T, endpoint, bucket string) *daemonProcess {
 	}
 
 	process := &daemonProcess{
-		Endpoint:     base,
 		StepsDir:     filepath.Join(dir, "storage", "steps"),
 		StorageDir:   filepath.Join(dir, "storage"),
 		Terminations: filepath.Join(dir, "terminations"),
@@ -352,22 +356,43 @@ func startDaemon(t *testing.T, endpoint, bucket string) *daemonProcess {
 		args:         args,
 	}
 	process.controlHTTP, process.signer = controlClient, signer
-	process.Client = jetbridge.NewOutputControlClient(base, controlClient, signer)
-	process.start(t, binary)
+	process.start(t, binary, []string{"0"})
 
 	return process
 }
 
-func (process *daemonProcess) start(t *testing.T, binary string) {
+// start runs the daemon on the first of ports it can bind, and points
+// Endpoint and Client at the address it bound.
+func (process *daemonProcess) start(t *testing.T, binary string, ports []string) {
 	t.Helper()
 
-	daemon := exec.Command(binary, process.args...)
-	daemon.Stdout, daemon.Stderr = os.Stderr, os.Stderr
-	if err := daemon.Start(); err != nil {
+	var address string
+	var err error
+	for _, port := range ports {
+		for i := range process.args {
+			if process.args[i] == "--port" {
+				process.args[i+1] = port
+			}
+		}
+		daemon := exec.Command(binary, process.args...)
+		address, err = startHarnessDaemon(daemon)
+		if err == nil {
+			process.cmd = daemon
+
+			break
+		}
+		// Only a port another process took moves the daemon to the next one:
+		// a daemon that failed for any other reason fails the start.
+		if !errors.Is(err, errHarnessPortTaken) {
+			break
+		}
+	}
+	if err != nil {
 		t.Fatalf("starting the daemon: %v", err)
 	}
-	process.cmd = daemon
 	t.Cleanup(process.Stop)
+	process.Endpoint = "https://" + address
+	process.Client = jetbridge.NewOutputControlClient(process.Endpoint, process.controlHTTP, process.signer)
 
 	deadline := time.Now().Add(30 * time.Second)
 	for time.Now().Before(deadline) {
@@ -398,16 +423,22 @@ func (process *daemonProcess) Kill() { process.Stop() }
 
 // Restart stops the process and starts a new one over the SAME control
 // directory, which is what makes it a restart rather than a second daemon: the
-// ledger it reloads is the one it wrote.
+// ledger it reloads is the one it wrote. It binds the port it had; if another
+// process took that port in the meantime, it binds one the kernel picks, and
+// Endpoint and Client follow it.
 func (process *daemonProcess) Restart(t *testing.T) {
 	t.Helper()
 
+	had, err := url.Parse(process.Endpoint)
+	if err != nil {
+		t.Fatalf("the daemon's endpoint: %v", err)
+	}
 	process.Stop()
 	binary, err := buildDaemon()
 	if err != nil {
 		t.Fatalf("%v", err)
 	}
-	process.start(t, binary)
+	process.start(t, binary, []string{had.Port(), "0"})
 }
 
 func (process *daemonProcess) Stop() {
@@ -419,16 +450,66 @@ func (process *daemonProcess) Stop() {
 	process.cmd = nil
 }
 
-func freePort(t *testing.T) int {
-	t.Helper()
+// harnessDaemonBindFailure is what the daemon logs when it cannot bind its
+// port; with "address already in use" in the same line, another process holds
+// the port.
+const harnessDaemonBindFailure = "failed-to-bind-listener"
 
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
+// errHarnessPortTaken is a daemon that exited because another process held
+// the port it was told to bind.
+var errHarnessPortTaken = errors.New("the harness daemon's port is held by another process")
+
+// harnessDaemonBanner is the line the daemon prints once it holds its
+// listener, followed by the address it bound.
+const harnessDaemonBanner = "artifact-daemon listening on "
+
+// startHarnessDaemon starts daemon and returns the address it bound, read from
+// the line it prints for that purpose. Everything the daemon writes still goes
+// to this process's stderr. A daemon that exits, or says nothing for thirty
+// seconds, is an error and is not left running.
+func startHarnessDaemon(daemon *exec.Cmd) (string, error) {
+	reader, writer, err := os.Pipe()
 	if err != nil {
-		t.Fatalf("port: %v", err)
+		return "", err
 	}
-	defer listener.Close()
+	daemon.Stdout, daemon.Stderr = writer, os.Stderr
+	err = daemon.Start()
+	_ = writer.Close()
+	if err != nil {
+		_ = reader.Close()
 
-	return listener.Addr().(*net.TCPAddr).Port
+		return "", err
+	}
+	silent := time.AfterFunc(30*time.Second, func() { _ = daemon.Process.Kill() })
+	defer silent.Stop()
+
+	lines := bufio.NewReader(reader)
+	portTaken := false
+	for {
+		line, err := lines.ReadString('\n')
+		_, _ = os.Stderr.WriteString(line)
+		if strings.Contains(line, harnessDaemonBindFailure) && strings.Contains(line, "address already in use") {
+			portTaken = true
+		}
+		if address, ok := strings.CutPrefix(strings.TrimSpace(line), harnessDaemonBanner); ok {
+			go func() {
+				_, _ = io.Copy(os.Stderr, lines)
+				_ = reader.Close()
+			}()
+
+			return address, nil
+		}
+		if err != nil {
+			_ = reader.Close()
+			_ = daemon.Process.Kill()
+			_, _ = daemon.Process.Wait()
+
+			if portTaken {
+				return "", errHarnessPortTaken
+			}
+			return "", fmt.Errorf("the daemon ended before it bound a listener: %w", err)
+		}
+	}
 }
 
 // holdSource plays the capture control init container.
