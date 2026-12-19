@@ -50,8 +50,6 @@ func (c confirmModel) Init() tea.Cmd {
 }
 
 func (c confirmModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
-	var cmd tea.Cmd
-
 	switch msg := msg.(type) {
 	case tea.KeyMsg:
 		switch msg.Type {
@@ -75,6 +73,7 @@ func (c confirmModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 	}
 
+	var cmd tea.Cmd
 	c.input, cmd = c.input.Update(msg)
 	return c, cmd
 }
