@@ -176,17 +176,17 @@ func acquireMaterializationLock(ctx context.Context, parent *os.File, volume str
 		}
 	}
 	if fd < 0 {
-		return nil, fmt.Errorf("open lock: exhausted creation races")
+		return nil, errors.New("open lock: exhausted creation races")
 	}
 	lock := os.NewFile(uintptr(fd), name)
 	var stat unix.Stat_t
 	if err := unix.Fstat(fd, &stat); err != nil || stat.Mode&unix.S_IFMT != unix.S_IFREG || int(stat.Uid) != os.Geteuid() {
 		lock.Close()
-		return nil, errors.Join(err, fmt.Errorf("materialization lock has invalid identity"))
+		return nil, errors.Join(err, errors.New("materialization lock has invalid identity"))
 	}
 	if same, err := sameOpenEntryAt(parent, name, lock); err != nil || !same {
 		lock.Close()
-		return nil, errors.Join(fmt.Errorf("recheck opened lock: %w", err), fmt.Errorf("materialization lock changed while opening"))
+		return nil, errors.Join(fmt.Errorf("recheck opened lock: %w", err), errors.New("materialization lock changed while opening"))
 	}
 	ticker := time.NewTicker(10 * time.Millisecond)
 	defer ticker.Stop()
@@ -195,7 +195,7 @@ func acquireMaterializationLock(ctx context.Context, parent *os.File, volume str
 			if same, recheckErr := sameOpenEntryAt(parent, name, lock); recheckErr != nil || !same {
 				_ = unix.Flock(fd, unix.LOCK_UN)
 				lock.Close()
-				return nil, errors.Join(fmt.Errorf("recheck acquired lock: %w", recheckErr), fmt.Errorf("materialization lock changed while acquiring"))
+				return nil, errors.Join(fmt.Errorf("recheck acquired lock: %w", recheckErr), errors.New("materialization lock changed while acquiring"))
 			}
 			return lock, nil
 		} else if !errors.Is(err, unix.EWOULDBLOCK) && !errors.Is(err, unix.EAGAIN) {
