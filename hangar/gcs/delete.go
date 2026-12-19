@@ -46,16 +46,3 @@ func (client deleteClient) DeleteExact(ctx context.Context, bucket, key string, 
 	}
 	return translate(client.client.Bucket(bucket).Object(key).If(storage.Conditions{GenerationMatch: generation}).Delete(ctx))
 }
-
-// CheckBucket reports whether a bucket exists and is reachable through the
-// client's credentials. It opens its own short-lived client so no caller holds
-// a raw SDK handle.
-func CheckBucket(ctx context.Context, endpoint, bucket string) error {
-	client, err := gcsclient.New(ctx, endpoint)
-	if err != nil {
-		return fmt.Errorf("%w: opening the GCS client: %v", objectstore.ErrInfrastructure, err)
-	}
-	defer client.Close()
-	_, err = client.Bucket(bucket).Attrs(ctx)
-	return translate(err)
-}
