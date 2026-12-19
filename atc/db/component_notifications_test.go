@@ -501,9 +501,13 @@ var _ = Describe("Pipeline run completion notifications", func() {
 		// both channels, so a text scan stayed green when the helper itself
 		// announced only one of them.
 		announced, attempted := 0, 0
+		// pipeline_run_*.go is the pipeline run's code, not the pipeline's: it
+		// declares the helper and announces through AfterRunCompleted, so it
+		// stays outside the per-file count, as it was before the scan took
+		// every build_*, job_* and pipeline_* file.
 		names := typeSourceFiles("build")
 		names = append(names, typeSourceFiles("job")...)
-		names = append(names, "pipeline.go")
+		names = append(names, typeSourceFiles("pipeline", "pipeline_run_")...)
 		for _, name := range names {
 			file := parseCompletionSource(name)
 			announces := callsToFunc(file, "announceRunCompletion")

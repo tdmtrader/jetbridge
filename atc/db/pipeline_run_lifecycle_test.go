@@ -691,9 +691,9 @@ var _ = Describe("Pipeline run lifecycle structural guard", func() {
 
 		Expect(string(lockSource)).To(ContainSubstring("ErrPipelineRunTerminal{"), "canonical admission must own the terminal refusal")
 		Expect(string(lockSource)).NotTo(ContainSubstring("ReopenTerminal"), "no caller may opt out of the terminal refusal")
-		reopenScan := []string{"pipeline_run_lock.go", "pipeline_run_lifecycle.go", "pipeline.go"}
-		reopenScan = append(reopenScan, typeSourceFiles("build")...)
+		reopenScan := typeSourceFiles("build")
 		reopenScan = append(reopenScan, typeSourceFiles("job")...)
+		reopenScan = append(reopenScan, typeSourceFiles("pipeline")...)
 		for _, name := range reopenScan {
 			source, err := os.ReadFile(name)
 			Expect(err).NotTo(HaveOccurred())
