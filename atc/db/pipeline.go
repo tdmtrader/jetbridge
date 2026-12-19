@@ -144,7 +144,7 @@ type pipeline struct {
 	lastUpdated          time.Time
 	pipelineRunID        int
 	runNumber            int
-	templatePipelineID   int
+	templateID           int
 	templatePipelineName string
 
 	conn        DbConn
@@ -222,9 +222,9 @@ func (p *pipeline) PipelineRef() atc.PipelineRef {
 }
 func (p *pipeline) PipelineRunID() (int, bool) { return p.pipelineRunID, p.pipelineRunID != 0 }
 func (p *pipeline) RunNumber() (int, bool)     { return p.runNumber, p.pipelineRunID != 0 }
-func (p *pipeline) TemplatePipelineID() int    { return p.templatePipelineID }
+func (p *pipeline) TemplatePipelineID() int    { return p.templateID }
 func (p *pipeline) TemplatePipelineRef() (atc.PipelineRef, bool) {
-	if p.templatePipelineID == 0 {
+	if p.templateID == 0 {
 		return atc.PipelineRef{}, false
 	}
 	return atc.PipelineRef{Name: p.templatePipelineName}, true
