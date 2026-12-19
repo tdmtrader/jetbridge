@@ -12,6 +12,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -912,12 +913,9 @@ func extractTar(
 }
 
 func isPlanned(planned []materialization, name string) bool {
-	for _, entry := range planned {
-		if entry.name == name {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(planned, func(entry materialization) bool {
+		return entry.name == name
+	})
 }
 
 type materialization struct {
