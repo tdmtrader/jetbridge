@@ -495,12 +495,9 @@ func (validator *StepValidator) currentLocalVarScope() scope {
 }
 
 func (validator *StepValidator) localVarIsDeclared(name string) bool {
-	for _, scope := range validator.localVarScopes {
-		if scope[name] {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(validator.localVarScopes, func(scope scope) bool {
+		return scope[name]
+	})
 }
 
 func (validator *StepValidator) declareLocalVar(name string) {
