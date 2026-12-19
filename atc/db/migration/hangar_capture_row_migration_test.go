@@ -24,6 +24,8 @@ func relationExists(database *sql.DB, name string) bool {
 // re-deriving the whole Run graph behind it: replica mode skips foreign keys
 // and triggers for this session only.
 func seedBypassingConstraints(database *sql.DB, statement string, args ...any) {
+	GinkgoHelper()
+
 	database.SetMaxOpenConns(1)
 	_, err := database.Exec(`SET session_replication_role = replica`)
 	Expect(err).NotTo(HaveOccurred())
