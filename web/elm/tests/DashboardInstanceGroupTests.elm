@@ -229,9 +229,6 @@ all =
                 findCardWrapper =
                     Query.find [ class "card-wrapper" ]
 
-                findCard =
-                    Query.find [ class "card" ]
-
                 findCards =
                     Query.findAll [ class "card" ]
 
