@@ -20,8 +20,8 @@ import (
 // randomKeySize is the length of every symmetric key in the inventory.
 const randomKeySize = 32
 
-// MinimumTokenLength is the shortest store token the disk store accepts.
-const MinimumTokenLength = 32
+// minimumTokenLength is the shortest store token the disk store accepts.
+const minimumTokenLength = 32
 
 // certificateLifetime is how long a generated certificate is valid. The
 // bootstrap never renews (spec: rotation and renewal are out of scope), so it
@@ -72,8 +72,8 @@ func validateStoreTokens(data map[string][]byte) error {
 	seen := map[string]bool{}
 	for _, name := range storeTokenNames {
 		token := string(data[name])
-		if len(token) < MinimumTokenLength {
-			return fmt.Errorf("token %q is %d characters, want at least %d", name, len(token), MinimumTokenLength)
+		if len(token) < minimumTokenLength {
+			return fmt.Errorf("token %q is %d characters, want at least %d", name, len(token), minimumTokenLength)
 		}
 		if seen[token] {
 			return fmt.Errorf("token %q repeats another principal's token", name)
