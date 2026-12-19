@@ -215,7 +215,8 @@ func implementSession(ctx context.Context, opts WorkerOptions, snapshot *Snapsho
 // editItem keeps the edit-only vocabulary closed: narration and the
 // workspace server's tools, whose handlers confine every edit before it
 // happens. Anything else, including a file change the provider reports
-// making itself or any command execution, stops the provider.
+// making itself or any command execution, fails the run: the provider's
+// process group is killed and nothing is published.
 func editItem(e session.Event) error {
 	switch e.Item {
 	case session.ItemReasoning, session.ItemMessage, session.ItemTodo:

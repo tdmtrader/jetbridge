@@ -172,11 +172,13 @@ func TestSessionRunsOneCodexTurn(t *testing.T) {
 	empty(t, r.runtime)
 }
 
-// A refused item stops Codex at once: no further model turn is served and
-// its tool server does not outlive the refusal.
-func TestSessionStopsCodexOnARefusedItem(t *testing.T) {
+// A refused item fails the run and kills Codex's process group: the run
+// returns the refusal and the tool server does not outlive it. The verdict
+// follows the item, so Codex may already have run the call and asked the
+// model again; publishing nothing is the workloads' to prove.
+func TestSessionFailsAndKillsCodexOnARefusedItem(t *testing.T) {
 	listed := codextest.ToolCall("fixture", "list", map[string]any{})
-	r := newRun(t, codextest.Steps(listed, codextest.Say("unreachable"))...)
+	r := newRun(t, codextest.Steps(listed, codextest.Say("one file"))...)
 	s := r.open(t)
 	refusal := errors.New("refused by policy")
 	err := s.Run(context.Background(), r.policy(t, s), "List.", func(e session.Event) error {
@@ -187,9 +189,6 @@ func TestSessionStopsCodexOnARefusedItem(t *testing.T) {
 	})
 	if !errors.Is(err, refusal) {
 		t.Fatalf("got %v", err)
-	}
-	if n := len(r.model.Requests()); n != 1 {
-		t.Fatalf("Codex went on to model request %d after the refusal", n)
 	}
 	r.toolServerExits(t)
 }
