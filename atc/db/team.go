@@ -695,27 +695,27 @@ func scanPipeline(p *pipeline, scan scannable) error {
 	p.runRetention = nil
 	p.runNumber = 0
 	var (
-		groups               sql.NullString
-		varSources           sql.NullString
-		display              sql.NullString
-		nonce                sql.NullString
-		nonceStr             *string
-		lastUpdated          sql.NullTime
-		parentJobID          sql.NullInt64
-		parentBuildID        sql.NullInt64
-		instanceVars         sql.NullString
-		pausedBy             sql.NullString
-		pausedAt             sql.NullTime
-		params               sql.NullString
-		keepLast             sql.NullInt64
-		ttlDays              sql.NullInt64
-		cacheScope           sql.NullString
-		pipelineRunID        sql.NullInt64
-		templateID           sql.NullInt64
-		runNumber            sql.NullInt64
-		templatePipelineName sql.NullString
+		groups        sql.NullString
+		varSources    sql.NullString
+		display       sql.NullString
+		nonce         sql.NullString
+		nonceStr      *string
+		lastUpdated   sql.NullTime
+		parentJobID   sql.NullInt64
+		parentBuildID sql.NullInt64
+		instanceVars  sql.NullString
+		pausedBy      sql.NullString
+		pausedAt      sql.NullTime
+		params        sql.NullString
+		keepLast      sql.NullInt64
+		ttlDays       sql.NullInt64
+		cacheScope    sql.NullString
+		pipelineRunID sql.NullInt64
+		templateID    sql.NullInt64
+		runNumber     sql.NullInt64
+		templateName  sql.NullString
 	)
-	err := scan.Scan(&p.id, &p.name, &groups, &varSources, &display, &nonce, &p.configVersion, &p.teamID, &p.teamName, &p.paused, &p.public, &p.archived, &lastUpdated, &parentJobID, &parentBuildID, &instanceVars, &pausedBy, &pausedAt, &p.template, &params, &keepLast, &ttlDays, &cacheScope, &p.lastRunNumber, &pipelineRunID, &templateID, &runNumber, &templatePipelineName)
+	err := scan.Scan(&p.id, &p.name, &groups, &varSources, &display, &nonce, &p.configVersion, &p.teamID, &p.teamName, &p.paused, &p.public, &p.archived, &lastUpdated, &parentJobID, &parentBuildID, &instanceVars, &pausedBy, &pausedAt, &p.template, &params, &keepLast, &ttlDays, &cacheScope, &p.lastRunNumber, &pipelineRunID, &templateID, &runNumber, &templateName)
 	if err != nil {
 		return err
 	}
@@ -726,7 +726,7 @@ func scanPipeline(p *pipeline, scan scannable) error {
 	p.pipelineRunID = int(pipelineRunID.Int64)
 	p.templateID = int(templateID.Int64)
 	p.runNumber = int(runNumber.Int64)
-	p.templateName = templatePipelineName.String
+	p.templateName = templateName.String
 	p.cacheScope = cacheScope.String
 	if params.Valid {
 		if err := json.Unmarshal([]byte(params.String), &p.params); err != nil {
