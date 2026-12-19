@@ -7,6 +7,7 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -135,10 +136,7 @@ func canCancelRun(r *http.Request, team string) bool {
 		return true
 	}
 	required := accessor.RequiredRole(r.Context(), atc.CancelPipelineRun)
-	for _, role := range access.TeamRoles()[team] {
-		if accessor.RoleHasRequiredRole(role, required) {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(access.TeamRoles()[team], func(role string) bool {
+		return accessor.RoleHasRequiredRole(role, required)
+	})
 }
