@@ -4,10 +4,10 @@ import Browser.Dom
 import Common
 import Data
 import Expect
-import HoverState exposing (TooltipPosition(..))
+import HoverState
 import Message.Callback as Callback
 import Message.Effects as Effects
-import Message.Message exposing (DomID(..), Message(..), PipelinesSection(..))
+import Message.Message exposing (DomID(..), PipelinesSection(..))
 import Test exposing (Test, describe, test)
 import Tooltip
 
