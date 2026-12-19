@@ -2,6 +2,10 @@
 
 Kubernetes-native fork of [Concourse CI](https://github.com/concourse/concourse) replacing Garden/containerd with direct K8s pod execution.
 
+**The active line is the `core` branch.** `main` is retired and no longer
+updated, though it is still the repository's default branch, so a fresh clone
+checks it out: run `git checkout core` (or clone with `-b core`).
+
 **What's different from upstream Concourse:**
 
 - **JetBridge Runtime** — every pipeline step runs as a Kubernetes pod; no Garden, no containerd, no TSA, no BaggageClaim
