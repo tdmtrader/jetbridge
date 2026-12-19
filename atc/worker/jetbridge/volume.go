@@ -59,10 +59,40 @@ func (e *ExecExitError) Error() string {
 	return fmt.Sprintf("process exited with code %d", e.ExitCode)
 }
 
+// volumeRow is a volume's database row, when it has one, and the cache
+// initialisations both volume kinds forward to it. A volume without a row (a
+// stub, a deferred volume, a daemon volume made from an IP) initialises
+// nothing. Volume wraps each in an operation-duration metric and
+// DaemonSetVolume does not, as before.
+type volumeRow struct {
+	dbVolume db.CreatedVolume
+}
+
+func (r volumeRow) InitializeResourceCache(_ context.Context, cache db.ResourceCache) (*db.UsedWorkerResourceCache, error) {
+	if r.dbVolume == nil {
+		return nil, nil
+	}
+	return r.dbVolume.InitializeResourceCache(cache)
+}
+
+func (r volumeRow) InitializeStreamedResourceCache(_ context.Context, cache db.ResourceCache, sourceWorkerResourceCacheID int) (*db.UsedWorkerResourceCache, error) {
+	if r.dbVolume == nil {
+		return nil, nil
+	}
+	return r.dbVolume.InitializeStreamedResourceCache(cache, sourceWorkerResourceCacheID)
+}
+
+func (r volumeRow) InitializeTaskCache(_ context.Context, identity atc.TaskCacheIdentity, stepName string, path string, _ bool) error {
+	if r.dbVolume == nil {
+		return nil
+	}
+	return r.dbVolume.InitializeTaskCache(identity, stepName, path)
+}
+
 // Volume implements runtime.Volume backed by a path inside a Kubernetes Pod.
 // Data is streamed in/out by exec-ing tar inside the Pod container.
 type Volume struct {
-	dbVolume      db.CreatedVolume
+	volumeRow
 	handle        string
 	workerName    string
 	executor      PodExecutor
@@ -79,7 +109,7 @@ func NewVolume(
 	podName, namespace, containerName, mountPath string,
 ) *Volume {
 	return &Volume{
-		dbVolume:      dbVolume,
+		volumeRow:     volumeRow{dbVolume: dbVolume},
 		executor:      executor,
 		podName:       podName,
 		namespace:     namespace,
@@ -391,28 +421,19 @@ func (v *Volume) resolvedPath(path string) string {
 func (v *Volume) InitializeResourceCache(ctx context.Context, cache db.ResourceCache) (*db.UsedWorkerResourceCache, error) {
 	start := time.Now()
 	defer func() { metric.RecordVolumeOperationDuration(ctx, time.Since(start), "initialize") }()
-	if v.dbVolume == nil {
-		return nil, nil
-	}
-	return v.dbVolume.InitializeResourceCache(cache)
+	return v.volumeRow.InitializeResourceCache(ctx, cache)
 }
 
 func (v *Volume) InitializeStreamedResourceCache(ctx context.Context, cache db.ResourceCache, sourceWorkerResourceCacheID int) (*db.UsedWorkerResourceCache, error) {
 	start := time.Now()
 	defer func() { metric.RecordVolumeOperationDuration(ctx, time.Since(start), "initialize") }()
-	if v.dbVolume == nil {
-		return nil, nil
-	}
-	return v.dbVolume.InitializeStreamedResourceCache(cache, sourceWorkerResourceCacheID)
+	return v.volumeRow.InitializeStreamedResourceCache(ctx, cache, sourceWorkerResourceCacheID)
 }
 
 func (v *Volume) InitializeTaskCache(ctx context.Context, identity atc.TaskCacheIdentity, stepName string, path string, privileged bool) error {
 	start := time.Now()
 	defer func() { metric.RecordVolumeOperationDuration(ctx, time.Since(start), "initialize") }()
-	if v.dbVolume == nil {
-		return nil
-	}
-	return v.dbVolume.InitializeTaskCache(identity, stepName, path)
+	return v.volumeRow.InitializeTaskCache(ctx, identity, stepName, path, privileged)
 }
 
 // streamInCommand is the argv StreamIn execs to unpack a tar stream at
