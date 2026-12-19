@@ -9,7 +9,7 @@ import Data
 import Message.Callback exposing (Callback(..))
 import Message.Effects exposing (Effect(..))
 import Message.Message as Message exposing (DropTarget(..))
-import Message.Subscription as Subscription exposing (Delivery(..))
+import Message.Subscription exposing (Delivery(..))
 import Message.TopLevelMessage as TopLevelMessage
 import Test exposing (Test, describe, test)
 import Test.Html.Query as Query
