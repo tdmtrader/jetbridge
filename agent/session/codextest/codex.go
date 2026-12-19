@@ -44,9 +44,9 @@ const CacheVariable = "JB_CODEX_CACHE"
 // tests run inside that image. It must report the pinned version.
 const executableVariable = "JB_CODEX_EXECUTABLE"
 
-// ReleaseURL is where the worker image and this harness fetch the pinned
+// releaseURL is where the worker image and this harness fetch the pinned
 // release (deploy/Dockerfile.review-worker).
-const ReleaseURL = "https://github.com/openai/codex/releases/download/rust-v"
+const releaseURL = "https://github.com/openai/codex/releases/download/rust-v"
 
 var provisioned struct {
 	once sync.Once
@@ -123,7 +123,7 @@ func provision() (string, error) {
 	defer unlock()
 	tarball := filepath.Join(dir, asset)
 	if sum, err := digest(tarball); err != nil || sum != want {
-		if err := download(ReleaseURL+session.CodexVersion()+"/"+asset, tarball); err != nil {
+		if err := download(releaseURL+session.CodexVersion()+"/"+asset, tarball); err != nil {
 			return "", err
 		}
 	}
