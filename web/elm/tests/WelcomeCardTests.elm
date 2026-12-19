@@ -1,17 +1,15 @@
 module WelcomeCardTests exposing (all, hasWelcomeCard)
 
 import Application.Application as Application
-import Assets
 import ColorValues
-import Common exposing (defineHoverBehaviour, givenDataUnauthenticated)
+import Common exposing (givenDataUnauthenticated)
 import Concourse
-import DashboardTests exposing (apiData, darkGrey, givenDataAndUser, iconSelector, userWithRoles, whenOnDashboard)
+import DashboardTests exposing (apiData, givenDataAndUser, userWithRoles, whenOnDashboard)
 import Data
 import Expect
 import Html.Attributes as Attr
 import Message.Callback as Callback
 import Message.Effects as Effects
-import Message.Message as Msgs
 import Message.TopLevelMessage as ApplicationMsgs
 import Test exposing (Test, describe, test)
 import Test.Html.Query as Query
