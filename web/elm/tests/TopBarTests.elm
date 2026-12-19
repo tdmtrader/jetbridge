@@ -2,18 +2,14 @@ module TopBarTests exposing (all)
 
 import Application.Application as Application
 import Assets
-import Char
 import ColorValues
 import Common exposing (defineHoverBehaviour, hoverOver, queryView)
 import Concourse exposing (JsonValue(..))
-import Dashboard.SearchBar as SearchBar
 import DashboardTests exposing (iconSelector)
 import Data
 import Dict
 import Expect exposing (..)
 import Html.Attributes as Attr
-import Http
-import Keyboard
 import Login.Login as Login
 import Message.Callback as Callback exposing (Callback(..))
 import Message.Effects as Effects
@@ -35,9 +31,6 @@ import Test.Html.Selector as Selector
         , tag
         , text
         )
-import Time
-import Url
-import Views.Styles
 
 
 rspecStyleDescribe : String -> subject -> List (subject -> Test) -> Test
@@ -63,19 +56,9 @@ update msg =
     (\a -> ( a, [] )) >> Login.update msg
 
 
-lineHeight : String
-lineHeight =
-    "54px"
-
-
 borderGrey : String
 borderGrey =
     "#3d3c3c"
-
-
-backgroundGrey : String
-backgroundGrey =
-    "#1e1d1d"
 
 
 pausedBlue : String
@@ -86,26 +69,6 @@ pausedBlue =
 topBarHeight : String
 topBarHeight =
     "54px"
-
-
-searchBarBorder : String -> String
-searchBarBorder color =
-    "1px solid " ++ color
-
-
-searchBarHeight : String
-searchBarHeight =
-    "30px"
-
-
-searchBarWidth : String
-searchBarWidth =
-    "251px"
-
-
-searchBarPadding : String
-searchBarPadding =
-    "0 42px"
 
 
 instanceVars : Concourse.InstanceVars
@@ -1180,11 +1143,6 @@ all =
                             [ style "background-color" pausedBlue ]
             ]
         ]
-
-
-eachHasStyle : String -> String -> Query.Multiple msg -> Expectation
-eachHasStyle property value =
-    Query.each <| Query.has [ style property value ]
 
 
 sampleUser : Concourse.User
