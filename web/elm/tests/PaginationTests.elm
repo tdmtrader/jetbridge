@@ -1,13 +1,10 @@
 module PaginationTests exposing (all, responseWithHeaders)
 
-import Ansi.Log
 import Api.Pagination
-import Array
-import Concourse.Pagination exposing (Direction(..), Pagination)
+import Concourse.Pagination exposing (Direction(..))
 import Dict exposing (Dict)
-import Expect exposing (..)
+import Expect
 import Http
-import String
 import Test exposing (..)
 
 
