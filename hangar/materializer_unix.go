@@ -1507,11 +1507,11 @@ func readlinkAt(parent int, name string) (string, error) {
 
 func validateContainedSymlink(name, target string) error {
 	if target == "" || strings.ContainsRune(target, 0) || path.IsAbs(target) {
-		return fmt.Errorf("hangar: unsafe symlink")
+		return errors.New("hangar: unsafe symlink")
 	}
 	resolved := path.Clean(path.Join(path.Dir(name), target))
 	if resolved == ".." || strings.HasPrefix(resolved, "../") || path.IsAbs(resolved) {
-		return fmt.Errorf("hangar: symlink escapes tree")
+		return errors.New("hangar: symlink escapes tree")
 	}
 	return nil
 }
