@@ -27,7 +27,7 @@ func scanBuild(b *build, row scannable, encryptionStrategy encryption.Strategy) 
 		nonce, spanContext, createdBy                                                     sql.NullString
 		aborted, completed                                                                bool
 		status                                                                            string
-		pipelineInstanceVars, comment, templatePipelineName, runJobName, runJobKey        sql.NullString
+		pipelineInstanceVars, comment, templateName, runJobName, runJobKey                sql.NullString
 		templateCacheScope                                                                sql.NullString
 		templateID, buildPipelineRunID, payloadPipelineRunID                              sql.NullInt64
 		interruption                                                                      sql.NullString
@@ -58,7 +58,7 @@ func scanBuild(b *build, row scannable, encryptionStrategy encryption.Strategy) 
 		&pipelineName,
 		&pipelineInstanceVars,
 		&templateID,
-		&templatePipelineName,
+		&templateName,
 		&templateCacheScope,
 		&buildPipelineRunID,
 		&payloadPipelineRunID,
@@ -100,7 +100,7 @@ func scanBuild(b *build, row scannable, encryptionStrategy encryption.Strategy) 
 	b.pipelineName = pipelineName.String
 	b.pipelineRunID = 0
 	b.templateID = int(templateID.Int64)
-	b.templateName = templatePipelineName.String
+	b.templateName = templateName.String
 	b.templateCacheScope = templateCacheScope.String
 	if buildPipelineRunID.Valid {
 		b.pipelineRunID = int(buildPipelineRunID.Int64)
