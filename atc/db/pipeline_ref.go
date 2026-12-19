@@ -28,7 +28,7 @@ type pipelineRef struct {
 	pipelineName         string
 	pipelineInstanceVars atc.InstanceVars
 	pipelineRunID        int
-	templatePipelineID   int
+	templateID           int
 	templatePipelineName string
 
 	conn        DbConn
@@ -70,9 +70,9 @@ func (r pipelineRef) PipelineRef() atc.PipelineRef {
 // join pipeline_runs, so they report a zero template pipeline; resolve the template
 // through Pipeline() instead, as job.TaskCacheIdentity does.
 func (r pipelineRef) PipelineRunID() (int, bool) { return r.pipelineRunID, r.pipelineRunID != 0 }
-func (r pipelineRef) TemplatePipelineID() int    { return r.templatePipelineID }
+func (r pipelineRef) TemplatePipelineID() int    { return r.templateID }
 func (r pipelineRef) TemplatePipelineRef() (atc.PipelineRef, bool) {
-	if r.templatePipelineID == 0 {
+	if r.templateID == 0 {
 		return atc.PipelineRef{}, false
 	}
 	return atc.PipelineRef{Name: r.templatePipelineName}, true
