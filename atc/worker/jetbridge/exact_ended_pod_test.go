@@ -302,4 +302,21 @@ var _ = Describe("A step run again over an exact execution that has no live paus
 		Expect(podActions("create")).To(Equal(1))
 		Expect(leftPod().UID).NotTo(Equal(leftUID), "the dead pause pod was not replaced")
 	})
+
+	// An execution that never started is asked about the hold before its pod
+	// is replaced: a held source is given no new pod, and the refusal is the
+	// hold's own, not an unresolved outcome.
+	It("refuses to replace the pod of an execution that never started while a capture holds its source", func() {
+		admit()
+		leave(corev1.PodStatus{Phase: corev1.PodFailed, Reason: "Evicted"}, false)
+		container.config.OutputPlaneEnabled = true
+		container.captureClass = &heldClassifier{class: captureClassHeld}
+
+		_, err := runtime.AttachOrRun(ctx, container, taskCommand, quietIO())
+		Expect(err).To(MatchError(ContainSubstring("durable output capture holds the source")))
+		Expect(err).NotTo(MatchError(runtime.ErrExactOutcomeUnresolved))
+		Expect(podActions("create")).To(BeZero())
+		Expect(podActions("delete")).To(BeZero())
+		Expect(leftPod().UID).To(Equal(leftUID))
+	})
 })
