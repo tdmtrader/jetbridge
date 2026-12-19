@@ -53,8 +53,8 @@ import (
 // defaultBatchSize bounds each of a pass's queries.
 const defaultBatchSize = 100
 
-// DefaultConcurrency is how many pending captures one pass advances at once.
-const DefaultConcurrency = 8
+// defaultConcurrency is how many pending captures one pass advances at once.
+const defaultConcurrency = 8
 
 // DefaultPublishingMargin is how long past its capture deadline a publishing
 // row is recovered before it fails.
@@ -105,7 +105,7 @@ type Coordinator struct {
 	BatchSize int
 
 	// Concurrency bounds the pending captures one pass advances at once.
-	// Zero means DefaultConcurrency.
+	// Zero means defaultConcurrency.
 	Concurrency int
 
 	// PublishingMargin and NodeGoneMargin bound recovery; zero means the
@@ -119,7 +119,7 @@ type Coordinator struct {
 
 func (coordinator *Coordinator) concurrency() int {
 	if coordinator.Concurrency <= 0 {
-		return DefaultConcurrency
+		return defaultConcurrency
 	}
 
 	return coordinator.Concurrency
