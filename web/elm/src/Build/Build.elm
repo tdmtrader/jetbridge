@@ -60,7 +60,6 @@ import String
 import Time
 import Tooltip
 import UpdateMsg exposing (UpdateMsg)
-import UserState
 import Views.CommentBar as CommentBar exposing (State(..))
 import Views.Icon as Icon
 import Views.LoadingIndicator as LoadingIndicator
@@ -818,16 +817,6 @@ body session ({ prep, output, authorized, showHelp } as params) =
 
         else
             [ NotAuthorized.view ]
-
-
-reviewerName : Session -> String
-reviewerName session =
-    case session.userState of
-        UserState.UserStateLoggedIn user ->
-            user.userName
-
-        _ ->
-            "anonymous"
 
 
 tombstone :
