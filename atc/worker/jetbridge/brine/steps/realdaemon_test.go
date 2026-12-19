@@ -475,6 +475,10 @@ func TestADaemonThatDiscoversPeersIsRecognised(t *testing.T) {
 		{[]string{"--peer-discovery"}, true},
 		{[]string{"-peer-discovery=true"}, true},
 		{[]string{"--peer-discovery=false"}, false},
+		// A stdlib bool flag takes no separate value: this is ON, and
+		// "false" is the first argument that is not a flag.
+		{[]string{"--peer-discovery", "false"}, true},
+		{[]string{"--node-name", ""}, false},
 	} {
 		if got := discoversPeers(c.args); got != c.want {
 			t.Errorf("discoversPeers(%q) = %v, want %v", c.args, got, c.want)
