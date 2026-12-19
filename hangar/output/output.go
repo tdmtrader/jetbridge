@@ -188,17 +188,17 @@ func (id ClaimID) Validate() error {
 // likes; the only rules are that the value is bounded and non-empty.
 type OpaqueID string
 
-// MaxOpaqueIDBytes bounds an opaque identifier so a consumer cannot use one as
+// maxOpaqueIDBytes bounds an opaque identifier so a consumer cannot use one as
 // a side channel for a payload.
-const MaxOpaqueIDBytes = 256
+const maxOpaqueIDBytes = 256
 
 func (id OpaqueID) Validate() error {
 	if id == "" {
 		return fmt.Errorf("%w: opaque identifier is empty", ErrInvalidIdentity)
 	}
-	if len(id) > MaxOpaqueIDBytes {
+	if len(id) > maxOpaqueIDBytes {
 		return fmt.Errorf("%w: opaque identifier is %d bytes, the bound is %d",
-			ErrLimitExceeded, len(id), MaxOpaqueIDBytes)
+			ErrLimitExceeded, len(id), maxOpaqueIDBytes)
 	}
 
 	return nil
