@@ -1,7 +1,7 @@
 package vault
 
 import (
-	"fmt"
+	"errors"
 
 	"github.com/concourse/concourse/atc/creds"
 	"github.com/jessevdk/go-flags"
@@ -32,7 +32,7 @@ func (factory *vaultManagerFactory) AddConfig(group *flags.Group) creds.Manager 
 
 func (factory *vaultManagerFactory) NewInstance(config any) (creds.Manager, error) {
 	if c, ok := config.(map[string]any); !ok {
-		return nil, fmt.Errorf("invalid vault config format")
+		return nil, errors.New("invalid vault config format")
 	} else {
 		manager := &VaultManager{}
 
