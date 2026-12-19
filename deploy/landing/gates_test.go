@@ -2,6 +2,7 @@ package landing_test
 
 import (
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -88,9 +89,7 @@ const writableRepoPrelude = "# A gate receives repo as a Run input, which Hangar
 // withoutRunArgs is a task config with its run.args left out.
 func withoutRunArgs(config map[string]any) map[string]any {
 	out := map[string]any{}
-	for key, value := range config {
-		out[key] = value
-	}
+	maps.Copy(out, config)
 	run := map[string]any{}
 	for key, value := range config["run"].(map[string]any) {
 		if key != "args" {
