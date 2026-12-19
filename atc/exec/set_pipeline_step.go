@@ -201,7 +201,7 @@ func (step *SetPipelineStep) run(ctx context.Context, state RunState, delegate S
 	}
 
 	if !found {
-		return false, fmt.Errorf("set_pipeline step not attached to a buildID")
+		return false, errors.New("set_pipeline step not attached to a buildID")
 	}
 
 	pipeline, _, err = parentBuild.SavePipeline(pipelineRef, team.ID(), atcConfig, fromVersion, false)
