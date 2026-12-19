@@ -1,49 +1,65 @@
-# Issue tracker: the anvil hearth
+# Issue tracker: Linear
 
-This repo does not track work in GitHub Issues or in `.scratch/`. Work lives in
-the anvil **hearth** at `../jetbridge-hearth` (the anvil MCP launcher named
-in the local, gitignored `.mcp.json` resolves it: `ANVIL_HEARTH`, default
-`~/concourse/jetbridge-hearth`) and is driven through the `anvil` MCP tools (`checkin`, `begin`,
-`complete`, `catalog`, `describe`). The lifecycle rules are the hearth's own
-`playbooks/conventions.md`, not this file.
+Work is tracked in Linear, in the **Jetbridge** project of the KoiAndClover
+team (issue keys `KOI-`), not in GitHub Issues or `.scratch/`. Use the Linear
+MCP tools (`list_issues`, `get_issue`, `save_issue`, `save_comment`,
+`list_documents`, `save_document`). The anvil hearth at `../jetbridge-hearth`
+is retired: it is a read-only archive of work up to November 2026. Read it
+when an issue links to it; never write to it.
 
 ## Vocabulary
 
-| Skill says            | Hearth artifact                                                                 |
-| --------------------- | ------------------------------------------------------------------------------- |
-| issue / ticket        | a **track** (concrete slice of a **proposal**); never called a ticket in the repo |
-| epic / feature        | a **proposal** (vision → active → tracks)                                       |
-| idea, not yet scoped  | a **spark**                                                                     |
-| backlog item          | a **backlog_item** (governed, parent-less)                                      |
-| decision record       | a hearth **decision** (only if hard to reverse, surprising, a real trade-off); repo-level ADRs live in `docs/adr/` |
+| Skill says            | Linear                                                                         |
+| --------------------- | ------------------------------------------------------------------------------ |
+| issue / ticket        | an **issue** in the Jetbridge project                                          |
+| epic / feature        | a **milestone** of the Jetbridge project, or a parent issue with sub-issues    |
+| idea, not yet scoped  | an issue in **Backlog** with no milestone                                      |
+| decision record       | a comment on the issue (only if hard to reverse, surprising, a real trade-off); standing decisions are ADRs in `docs/adr/` |
 
-`track`, `ticket`, `workflow`, `playbook` are hearth words and must not leak
-into repo code or glossaries (see `CONTEXT-MAP.md`).
+`issue`, `ticket`, `milestone` and `workflow` are tracker words and must not
+leak into repo code or glossaries (see `CONTEXT-MAP.md`).
+
+## Phases
+
+An issue moves through these phases, each a label in the team's **Phase**
+label group, so an issue carries one at a time. Linear does not enforce the
+order, so keep to it yourself and change the label as you go:
+
+1. **Spec** — what and why, the done-when line, and what is out of scope.
+2. **Plan** — the steps and the tests that prove them.
+3. **Implementing** — the change itself (`tdd`, `diagnosing-bugs`).
+4. **Review** — `code-review` against the smell baseline; the landing queue's
+   review gate is separate and still applies.
+5. **Reflect** — what to keep doing and what to change (`retro`).
+
+The status (Backlog, Todo, In Progress, In Review, Done, Canceled) says
+whether the issue is being worked on; the label says which phase it is in.
+
+Keep the spec, plan and handoff as Linear documents attached to the issue,
+not files in the repo: `## Spec`, `## Plan` and the latest `## Handoff`.
+Record which agent and model did a phase in a comment when it starts.
 
 ## What the engineering skills may and may not do
 
-The hearth playbooks already thread these primitives into the lifecycle and
-call them by name: `grilling`, `domain-modeling`, `codebase-design`, `tdd`,
-`diagnosing-bugs`, `code-review` (smell baseline), `retro`, `handoff`. Use them
-from inside the phase that calls them.
+The skills `grilling`, `domain-modeling`, `codebase-design`, `tdd`,
+`diagnosing-bugs`, `code-review`, `retro` and `handoff` are used from inside
+the phase that calls them.
 
 Never invoke `to-tickets`, `to-spec`, `implement`, `implement-spec`, `triage`
-or `wayfinder`: each assumes it owns the issue queue, and the hearth already is
-that queue with its own spec, plan, review and reflection phases.
+or `wayfinder` without being asked: each assumes it owns the issue queue, and
+Linear is that queue.
 
 ## When a skill says "publish to the issue tracker"
 
 Do not create a GitHub issue or a `.scratch/` file. Either:
 
-- record it as a finding, decision or reflection line in the **current track**
-  (`checkin` first; the actor identity rules in conventions §1 apply), or
-- if it is out of scope, create a **spark** and stop.
+- add it to the **current issue** as a comment or in its documents, or
+- if it is out of scope, create a Backlog issue in the Jetbridge project and stop.
 
 ## When a skill says "fetch the relevant ticket"
 
-`describe` the track by id (`catalog` lists active ones), then read its
-`spec.md`, `plan.md` and latest `handoff.md` under
-`../jetbridge-hearth/tracks/<id>/`.
+`get_issue` by key (for example `KOI-12`), then `list_comments` and the
+issue's documents for its spec, plan and latest handoff.
 
 ## PRs as a request surface
 
