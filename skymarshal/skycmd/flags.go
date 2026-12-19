@@ -247,11 +247,6 @@ func (con *Connector) newTeamConfig() (TeamConfig, error) {
 		typeof = typeof.Elem()
 	}
 
-	valueof := reflect.ValueOf(con.teamConfig)
-	if valueof.Kind() == reflect.Ptr {
-		valueof = valueof.Elem()
-	}
-
 	instance := reflect.New(typeof).Interface()
 	res, ok := instance.(TeamConfig)
 	if !ok {
