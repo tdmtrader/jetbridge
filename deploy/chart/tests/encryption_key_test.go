@@ -17,12 +17,13 @@ func encryptionKeyEnv(t *testing.T, container corev1.Container) *corev1.EnvVar {
 	t.Helper()
 	var found *corev1.EnvVar
 	for i := range container.Env {
-		if container.Env[i].Name == "CONCOURSE_ENCRYPTION_KEY" {
-			if found != nil {
-				t.Fatalf("%s sets CONCOURSE_ENCRYPTION_KEY twice", container.Name)
-			}
-			found = &container.Env[i]
+		if container.Env[i].Name != "CONCOURSE_ENCRYPTION_KEY" {
+			continue
 		}
+		if found != nil {
+			t.Fatalf("%s sets CONCOURSE_ENCRYPTION_KEY twice", container.Name)
+		}
+		found = &container.Env[i]
 	}
 	return found
 }
