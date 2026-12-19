@@ -1277,7 +1277,7 @@ func sealContentSpool(root *os.Root, writable *os.File, index *captureIndex) (*o
 
 func validateSpoolLayout(index *captureIndex, actualSize int64) error {
 	if index == nil {
-		return fmt.Errorf("hangar: content spool index is required")
+		return errors.New("hangar: content spool index is required")
 	}
 	if actualSize < 0 || index.spoolSize < 0 || index.spoolSize != actualSize {
 		return fmt.Errorf("hangar: content spool size is %d, want %d", actualSize, index.spoolSize)
