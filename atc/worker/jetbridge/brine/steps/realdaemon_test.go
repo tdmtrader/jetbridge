@@ -457,3 +457,27 @@ func TestAStoppedDaemonRemovesARootHoldingSealedInputs(t *testing.T) {
 		t.Fatalf("the root survived disposal: %v", err)
 	}
 }
+
+// A daemon that discovers peers dials them at its own --port, so the launcher
+// must know one before it starts. These are the daemon's own conditions for
+// building the client that discovers them.
+func TestADaemonThatDiscoversPeersIsRecognised(t *testing.T) {
+	for _, c := range []struct {
+		args []string
+		want bool
+	}{
+		{nil, false},
+		{[]string{"--listen-address", "127.0.0.1"}, false},
+		{[]string{"--kubeconfig", "/k"}, true},
+		{[]string{"--node-name", "node-a"}, true},
+		{[]string{"--node-name=node-a"}, true},
+		{[]string{"--node-name="}, false},
+		{[]string{"--peer-discovery"}, true},
+		{[]string{"-peer-discovery=true"}, true},
+		{[]string{"--peer-discovery=false"}, false},
+	} {
+		if got := discoversPeers(c.args); got != c.want {
+			t.Errorf("discoversPeers(%q) = %v, want %v", c.args, got, c.want)
+		}
+	}
+}

@@ -585,12 +585,35 @@ func launchDaemon(command, root, scheme string, ready func(url string) error,
 	return d, nil
 }
 
-// discoversPeers answers whether a daemon's arguments give it a Kubernetes
-// client, which is what wires its peer resolver and mirror.
+// discoversPeers answers whether a daemon's arguments wire its peer resolver
+// and mirror. The daemon builds its Kubernetes client, and with it its peers,
+// when it is given a --node-name or --peer-discovery (daemonClientNeeded in
+// cmd/artifact-daemon); --kubeconfig, which only says where that client
+// connects, is matched too, so a daemon pointed at a cluster is never started
+// on port 0.
 func discoversPeers(args []string) bool {
-	for _, arg := range args {
-		if arg == "--kubeconfig" || strings.HasPrefix(arg, "--kubeconfig=") {
+	for i, arg := range args {
+		name, value, hasValue := strings.Cut(strings.TrimLeft(arg, "-"), "=")
+		if !strings.HasPrefix(arg, "-") {
+			continue
+		}
+		switch name {
+		case "kubeconfig":
 			return true
+		case "node-name":
+			if !hasValue && i+1 < len(args) {
+				value = args[i+1]
+			}
+			if value != "" {
+				return true
+			}
+		case "peer-discovery":
+			if !hasValue {
+				return true
+			}
+			if on, err := strconv.ParseBool(value); err == nil && on {
+				return true
+			}
 		}
 	}
 	return false
