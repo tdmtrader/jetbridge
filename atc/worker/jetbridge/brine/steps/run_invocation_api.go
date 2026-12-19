@@ -90,7 +90,9 @@ func exerciseRunInvocationAPI(in RunInputAdmission, mode string, rec *brine.Reco
 		err = team.UpdateProviderAuth(atc.TeamAuth{"owner": {"users": {"local:someone-else"}}})
 		want = http.StatusForbidden
 	case "custom create role":
-		err = team.UpdateProviderAuth(atc.TeamAuth{"member": {"users": {"local:owner"}}})
+		if err := team.UpdateProviderAuth(atc.TeamAuth{"member": {"users": {"local:owner"}}}); err != nil {
+			return err
+		}
 		auth.mu.Lock()
 		auth.CustomRoles = map[string]string{atc.CreatePipelineRunV2: "owner"}
 		auth.API, err = auth.apiHandler(auth.Verifier)
@@ -108,7 +110,9 @@ func exerciseRunInvocationAPI(in RunInputAdmission, mode string, rec *brine.Reco
 	case "trailing JSON":
 		want = http.StatusBadRequest
 	case "foreign grant":
-		err = team.UpdateProviderAuth(atc.TeamAuth{"owner": {"users": {"local:owner", "local:viewer"}}})
+		if err := team.UpdateProviderAuth(atc.TeamAuth{"owner": {"users": {"local:owner", "local:viewer"}}}); err != nil {
+			return err
+		}
 		token, err = login("viewer")
 		want = http.StatusBadRequest
 	}
