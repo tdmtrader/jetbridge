@@ -6,7 +6,7 @@ import Concourse exposing (JsonValue(..))
 import Dashboard.Group.Models exposing (Card(..))
 import DashboardTests exposing (whenOnDashboard)
 import Data
-import Dict exposing (Dict)
+import Dict
 import Expect exposing (Expectation)
 import Json.Encode as Encode
 import Message.Callback as Callback
@@ -312,13 +312,6 @@ iAmLookingAtTheFirstPipelineCardWrapper =
         >> Query.first
 
 
-iAmLookingAtTheInitialDropArea =
-    Tuple.first
-        >> Common.queryView
-        >> Query.findAll [ class "drop-area" ]
-        >> Query.first
-
-
 iAmLookingAtAllPipelineCardsOfThatTeam =
     Tuple.first
         >> Common.queryView
@@ -519,12 +512,6 @@ dashboardRefreshPipelines =
                     , Data.pipeline "team" 1 |> Data.withName "other-pipeline"
                     ]
             )
-
-
-dashboardFailsToRefreshPipelines =
-    Tuple.first
-        >> Application.handleCallback
-            (Callback.PipelinesFetched <| Data.httpInternalServerError)
 
 
 fiveSecondsPasses =
