@@ -4,7 +4,7 @@ import Assets
 import Concourse
 import Data
 import Expect
-import HoverState exposing (TooltipPosition(..))
+import HoverState
 import Message.Message exposing (DomID(..), PipelinesSection(..))
 import Set
 import SideBar.Pipeline as Pipeline
