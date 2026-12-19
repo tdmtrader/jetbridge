@@ -364,7 +364,7 @@ func publishMaterializationAt(ctx context.Context, parent *os.File, stageName st
 			return false, cleanup(fmt.Errorf("hangar: transfer materialization entry %q: %w", entry, err))
 		}
 		if same, err := ownership.sameAt(destination); err != nil || !same {
-			return false, cleanup(errors.Join(err, fmt.Errorf("hangar: transferred entry changed identity")))
+			return false, cleanup(errors.Join(err, errors.New("hangar: transferred entry changed identity")))
 		}
 		owned = append(owned, ownership)
 	}
@@ -401,7 +401,7 @@ func publishMaterializationAt(ctx context.Context, parent *os.File, stageName st
 		return false, cleanup(fmt.Errorf("hangar: authority changed before receipt publication: %w", err))
 	}
 	if exact, err := validateOwnedMaterializationDestination(destination, owned); err != nil || !exact {
-		return false, cleanup(errors.Join(err, fmt.Errorf("hangar: destination changed before receipt publication")))
+		return false, cleanup(errors.Join(err, errors.New("hangar: destination changed before receipt publication")))
 	}
 	if hooks.beforeReceiptRename != nil {
 		if err := hooks.beforeReceiptRename(); err != nil {
