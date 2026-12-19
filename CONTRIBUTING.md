@@ -83,7 +83,7 @@ practices we've found helpful:
 You'll need a few things installed in order to build, test and run Concourse during
 development:
 
-* [`go`](https://golang.org/dl/) v1.16+
+* [`go`](https://golang.org/dl/) at the version `go.mod` names
 * [`git`](https://git-scm.com/) v2.11+
 * [`yarn`](https://yarnpkg.com/getting-started/install) v4+
 * [`postgresql`](https://www.postgresql.org/download/) server binaries on your
@@ -282,11 +282,11 @@ There are a few different test suites in Concourse:
   pull requests to add to this suite.
 
 Concourse uses [Ginkgo](http://github.com/onsi/ginkgo) as its test framework
-and suite runner of choice for Go code. You'll need to install the `ginkgo` CLI
-to run the Go tests:
+and suite runner of choice for Go code. You'll need the `ginkgo` CLI at the
+version `go.mod` pins to run the Go tests:
 
 ```sh
-$ go get github.com/onsi/ginkgo/ginkgo
+$ go install github.com/onsi/ginkgo/v2/ginkgo
 ```
 
 Unit tests run against real collaborators: a PostgreSQL started by
@@ -373,9 +373,8 @@ a headless Chromium. A handy fact is that in most cases if a test fails,
 a screenshot taken at the moment of the failure will be at
 `web/wats/failure.png`. There is a known
 [issue](https://github.com/concourse/concourse/issues/3890) with running these
-tests in parallel (which is the default setting). The issue stems from an
-upstream dependency, so until it is fixed you can run `yarn test --serial` to
-avoid it.
+tests in parallel, so the suite's `test` script runs them serially
+(`ava --serial`).
 
 ### Running Kubernetes tests
 
