@@ -10,9 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"os"
 	"os/exec"
-	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -32,42 +30,36 @@ import (
 // restart brings a stopped harness daemon back on its ledger and keys: a
 // daemon restart, as the node sees one. It binds the port it had; if another
 // process took that port in the meantime, the daemon exits and is started
-// again on a fresh one, and the harness's endpoint and client follow it.
+// again on a port the kernel picks, and the harness's endpoint and client
+// follow it.
 func (harness *outputDaemonHarness) restart() error {
+	had, err := url.Parse(harness.Endpoint)
+	if err != nil {
+		return err
+	}
 	args := append([]string(nil), harness.cmd.Args[1:]...)
-	for attempt := 0; attempt < 5; attempt++ {
-		if attempt > 0 {
-			port, err := freeLocalPort()
-			if err != nil {
-				return err
+	for _, port := range []string{had.Port(), "0"} {
+		for i := range args {
+			if args[i] == "--port" {
+				args[i+1] = port
 			}
-			for i := range args {
-				if args[i] == "--port" {
-					args[i+1] = strconv.Itoa(port)
-				}
-			}
-			harness.Endpoint = fmt.Sprintf("https://127.0.0.1:%d", port)
-			harness.Client = NewOutputControlClient(harness.Endpoint, harness.PKI.client, harness.Signer)
 		}
 		daemon := exec.Command(harness.cmd.Path, args...)
-		daemon.Stdout, daemon.Stderr = os.Stderr, os.Stderr
-		if err := daemon.Start(); err != nil {
+		address, err := startHarnessDaemon(daemon)
+		if err != nil {
+			// It could not bind the port it had.
+			continue
+		}
+		harness.cmd = daemon
+		harness.Endpoint = "https://" + address
+		harness.Client = NewOutputControlClient(harness.Endpoint, harness.PKI.client, harness.Signer)
+		if err := waitForReady(harness.PKI.client, harness.Endpoint); err != nil {
+			_ = daemon.Process.Kill()
+
 			return err
 		}
-		exited := make(chan struct{})
-		go func() { _, _ = daemon.Process.Wait(); close(exited) }()
-		ready := make(chan error, 1)
-		go func() { ready <- waitForReady(harness.PKI.client, harness.Endpoint) }()
-		select {
-		case err := <-ready:
-			harness.cmd = daemon
-			if err != nil {
-				_ = daemon.Process.Kill()
-			}
-			return err
-		case <-exited:
-			// It could not bind; try a fresh port.
-		}
+
+		return nil
 	}
 
 	return errors.New("the harness daemon could not be restarted on any port")
