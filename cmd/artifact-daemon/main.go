@@ -25,27 +25,30 @@ import (
 	"k8s.io/client-go/tools/clientcmd"
 )
 
-func main() {
-	port := flag.Int("port", 7780, "HTTP server port")
-	listenAddress := flag.String("listen-address", "", "Address to bind the HTTP server to. Empty means every address, which is what the daemon does in a pod: one network namespace, one address, one daemon. Set it to hold a single address instead — for running two daemons on one host, where the kernel will only let two listeners share a port if each holds a different, specific address.")
-	metricsPort := flag.Int("metrics-port", 0, "Port for a plain-HTTP listener that serves /metrics and nothing else, for a Prometheus scraper that cannot complete the mTLS port's handshake. 0 opens no listener. Bound on --listen-address, like --port.")
-	storagePath := flag.String("storage-path", "/var/concourse/artifacts", "Path to artifact storage directory")
-	ttl := flag.Duration("ttl", 2*time.Hour, "TTL for artifact cleanup sweep")
-	shutdownTimeout := flag.Duration("shutdown-timeout", 25*time.Second, "How long SIGTERM may take: in-flight requests (an output-plane publish among them) drain first, then mirror jobs, within this. Keep it under the pod's terminationGracePeriodSeconds.")
-	resolveCapabilityKeyFile := flag.String("resolve-capability-key", "", "Path to the raw 32-byte key that authorizes resolve operations. Required: every resolve carries a capability signed with it.")
-	nodeName := flag.String("node-name", "", "Kubernetes node name (for node labeling)")
-	peerDiscovery := flag.Bool("peer-discovery", false, "Enable EndpointSlice peer discovery without node labeling; this also enables outbound mirroring (--mirror-replicas, default 2); --node-name continues to enable both")
-	namespace := flag.String("namespace", "default", "Kubernetes namespace")
-	kubeconfig := flag.String("kubeconfig", "", "Path to a kubeconfig file. When empty the in-cluster config is used, which is what the daemon does in a pod. Set this to run the daemon against a cluster from outside one — for debugging against a live cluster, and for tests that need two daemons able to discover each other.")
-	serviceName := flag.String("service-name", "artifact-daemon", "Headless service name for EndpointSlice peer discovery")
-	labelKey := flag.String("label-key", "concourse.dev/artifact-cache", "Node label key to set on startup")
-	tlsCert := flag.String("tls-cert", "", "Path to TLS server certificate (enables HTTPS with mTLS)")
-	tlsKey := flag.String("tls-key", "", "Path to TLS server private key")
-	tlsCACert := flag.String("tls-ca-cert", "", "Path to CA certificate for verifying client certificates")
-	mirrorReplicas := flag.Int("mirror-replicas", 2, "Replication factor for outbound mirror: 0=disabled, N=local + (N-1) peers, -1=all peers")
-	mirrorConcurrency := flag.Int("mirror-concurrency", 4, "Max concurrent in-flight mirror jobs")
-	mirrorTimeout := flag.Duration("mirror-timeout", 5*time.Minute, "Per-peer per-job mirror PUT timeout")
-	gcePreemptionNotice := flag.String("gce-preemption-notice", "auto", "Whether to watch the Compute Engine metadata server for notice that this machine is being preempted or terminated for host maintenance: auto watches where a metadata server answers as Google's and serves instance/preempted, and nothing where none does; off never asks. While a notice holds the daemon keeps its node's ready label off and the notice written on its Node, and when it begins it mirrors what is unmirrored; the node is put back when the notice is taken back. A termination taint on the daemon's own Node, and a stop while the Node says it is shutting down, are notice whatever this is set to. Needs --node-name.")
+// Config is every flag the artifact daemon takes. BindFlags fills it from a
+// command line, Validate settles what has to be decided before anything with a
+// side effect, and run starts the daemon from it.
+type Config struct {
+	Port                     int
+	ListenAddress            string
+	MetricsPort              int
+	StoragePath              string
+	TTL                      time.Duration
+	ShutdownTimeout          time.Duration
+	ResolveCapabilityKeyFile string
+	NodeName                 string
+	PeerDiscovery            bool
+	Namespace                string
+	Kubeconfig               string
+	ServiceName              string
+	LabelKey                 string
+	TLSCert                  string
+	TLSKey                   string
+	TLSCACert                string
+	MirrorReplicas           int
+	MirrorConcurrency        int
+	MirrorTimeout            time.Duration
+	GCEPreemptionNotice      string
 
 	// The output plane: exact execution control, and with --output-bucket the
 	// durable-capture extension -- the one tree path, an input publication in
@@ -53,22 +56,67 @@ func main() {
 	// --execution-control is given; its warrants are verified against the
 	// Hangar key, and its control and steps directories are this daemon's
 	// storage root and its steps/ beneath it.
-	executionControl := flag.Bool("execution-control", false, "Mount the output plane on this daemon's listener: exact execution control, and with --output-bucket the capture extension. Requires --hangar-key.")
-	hangarKeyFile := flag.String("hangar-key", "", "Path to the raw 32-byte Hangar key. It signs every warrant the web presents: read, execution control and output capture. Required with, and only with, --execution-control.")
-	var planeConfig outputplane.Config
-	outputplane.BindFlags(flag.CommandLine, &planeConfig)
+	ExecutionControl bool
+	HangarKeyFile    string
 
-	flag.Parse()
+	// Plane is the output plane's own configuration, bound by its package.
+	Plane outputplane.Config
+}
 
-	logger := lager.NewLogger("artifact-daemon")
-	logger.RegisterSink(lager.NewWriterSink(os.Stdout, lager.INFO))
+// BindFlags registers every flag the daemon takes on flags, writing into
+// config. The output plane binds its own.
+func BindFlags(flags *flag.FlagSet, config *Config) {
+	flags.IntVar(&config.Port, "port", 7780, "HTTP server port")
+	flags.StringVar(&config.ListenAddress, "listen-address", "", "Address to bind the HTTP server to. Empty means every address, which is what the daemon does in a pod: one network namespace, one address, one daemon. Set it to hold a single address instead — for running two daemons on one host, where the kernel will only let two listeners share a port if each holds a different, specific address.")
+	flags.IntVar(&config.MetricsPort, "metrics-port", 0, "Port for a plain-HTTP listener that serves /metrics and nothing else, for a Prometheus scraper that cannot complete the mTLS port's handshake. 0 opens no listener. Bound on --listen-address, like --port.")
+	flags.StringVar(&config.StoragePath, "storage-path", "/var/concourse/artifacts", "Path to artifact storage directory")
+	flags.DurationVar(&config.TTL, "ttl", 2*time.Hour, "TTL for artifact cleanup sweep")
+	flags.DurationVar(&config.ShutdownTimeout, "shutdown-timeout", 25*time.Second, "How long SIGTERM may take: in-flight requests (an output-plane publish among them) drain first, then mirror jobs, within this. Keep it under the pod's terminationGracePeriodSeconds.")
+	flags.StringVar(&config.ResolveCapabilityKeyFile, "resolve-capability-key", "", "Path to the raw 32-byte key that authorizes resolve operations. Required: every resolve carries a capability signed with it.")
+	flags.StringVar(&config.NodeName, "node-name", "", "Kubernetes node name (for node labeling)")
+	flags.BoolVar(&config.PeerDiscovery, "peer-discovery", false, "Enable EndpointSlice peer discovery without node labeling; this also enables outbound mirroring (--mirror-replicas, default 2); --node-name continues to enable both")
+	flags.StringVar(&config.Namespace, "namespace", "default", "Kubernetes namespace")
+	flags.StringVar(&config.Kubeconfig, "kubeconfig", "", "Path to a kubeconfig file. When empty the in-cluster config is used, which is what the daemon does in a pod. Set this to run the daemon against a cluster from outside one — for debugging against a live cluster, and for tests that need two daemons able to discover each other.")
+	flags.StringVar(&config.ServiceName, "service-name", "artifact-daemon", "Headless service name for EndpointSlice peer discovery")
+	flags.StringVar(&config.LabelKey, "label-key", "concourse.dev/artifact-cache", "Node label key to set on startup")
+	flags.StringVar(&config.TLSCert, "tls-cert", "", "Path to TLS server certificate (enables HTTPS with mTLS)")
+	flags.StringVar(&config.TLSKey, "tls-key", "", "Path to TLS server private key")
+	flags.StringVar(&config.TLSCACert, "tls-ca-cert", "", "Path to CA certificate for verifying client certificates")
+	flags.IntVar(&config.MirrorReplicas, "mirror-replicas", 2, "Replication factor for outbound mirror: 0=disabled, N=local + (N-1) peers, -1=all peers")
+	flags.IntVar(&config.MirrorConcurrency, "mirror-concurrency", 4, "Max concurrent in-flight mirror jobs")
+	flags.DurationVar(&config.MirrorTimeout, "mirror-timeout", 5*time.Minute, "Per-peer per-job mirror PUT timeout")
+	flags.StringVar(&config.GCEPreemptionNotice, "gce-preemption-notice", "auto", "Whether to watch the Compute Engine metadata server for notice that this machine is being preempted or terminated for host maintenance: auto watches where a metadata server answers as Google's and serves instance/preempted, and nothing where none does; off never asks. While a notice holds the daemon keeps its node's ready label off and the notice written on its Node, and when it begins it mirrors what is unmirrored; the node is put back when the notice is taken back. A termination taint on the daemon's own Node, and a stop while the Node says it is shutting down, are notice whatever this is set to. Needs --node-name.")
+	flags.BoolVar(&config.ExecutionControl, "execution-control", false, "Mount the output plane on this daemon's listener: exact execution control, and with --output-bucket the capture extension. Requires --hangar-key.")
+	flags.StringVar(&config.HangarKeyFile, "hangar-key", "", "Path to the raw 32-byte Hangar key. It signs every warrant the web presents: read, execution control and output capture. Required with, and only with, --execution-control.")
+	outputplane.BindFlags(flags, &config.Plane)
+}
 
-	// Decided before anything with a side effect — the node labels below —
-	// so a refused configuration has nothing to clean up.
-	tlsEnabled, err := daemonTLSMode(*tlsCert, *tlsKey, *tlsCACert)
+// validated is what Validate decides: whether the listener speaks mTLS, and
+// the two keys, read and checked.
+type validated struct {
+	tls                  bool
+	resolveCapabilityKey []byte
+	hangarKey            []byte
+}
+
+// startupRefusal is a configuration Validate refuses, with the action it is
+// logged under.
+type startupRefusal struct {
+	action string
+	err    error
+}
+
+func (refusal *startupRefusal) Error() string { return refusal.err.Error() }
+
+func (refusal *startupRefusal) Unwrap() error { return refusal.err }
+
+// Validate is everything decided before anything with a side effect — the
+// node labels run makes first — so a refused configuration has nothing to
+// clean up. A refusal is always a *startupRefusal.
+func (config Config) Validate() (validated, error) {
+	tlsEnabled, err := daemonTLSMode(config.TLSCert, config.TLSKey, config.TLSCACert)
 	if err != nil {
-		logger.Error("tls-config-invalid", err)
-		os.Exit(1)
+		return validated{}, &startupRefusal{action: "tls-config-invalid", err: err}
 	}
 
 	// Loaded before the node is labelled for the same reason. Build pods are
@@ -76,20 +124,44 @@ func main() {
 	// labelled first and then died on an unreadable key kept attracting pods
 	// through every restart of its crash loop — and exited without removing
 	// the label, since this exit ran no cleanup.
-	resolveCapabilityKey, err := loadResolveCapabilityKey(*resolveCapabilityKeyFile)
+	resolveCapabilityKey, err := loadResolveCapabilityKey(config.ResolveCapabilityKeyFile)
 	if err != nil {
-		logger.Error("failed-to-load-resolve-capability-key", err)
-		os.Exit(1)
+		return validated{}, &startupRefusal{action: "failed-to-load-resolve-capability-key", err: err}
 	}
 	// The Hangar key, for the same reason and at the same moment. One key
 	// signs every warrant the web presents, and the output plane verifies
 	// every one of them against these bytes.
-	hangarKey, err := loadHangarKey(*hangarKeyFile, *executionControl)
+	hangarKey, err := loadHangarKey(config.HangarKeyFile, config.ExecutionControl)
 	if err != nil {
-		logger.Error("failed-to-load-hangar-key", err)
-		os.Exit(1)
+		return validated{}, &startupRefusal{action: "failed-to-load-hangar-key", err: err}
 	}
-	planeConfig.Key = hangarKey
+
+	return validated{tls: tlsEnabled, resolveCapabilityKey: resolveCapabilityKey, hangarKey: hangarKey}, nil
+}
+
+func main() {
+	var config Config
+	BindFlags(flag.CommandLine, &config)
+	flag.Parse()
+
+	logger := lager.NewLogger("artifact-daemon")
+	logger.RegisterSink(lager.NewWriterSink(os.Stdout, lager.INFO))
+
+	os.Exit(run(logger, config))
+}
+
+// run starts the daemon and serves until a signal or a server failure, then
+// takes it down. It returns the process's exit code.
+func run(logger lager.Logger, config Config) int {
+	settled, err := config.Validate()
+	if err != nil {
+		refusal := err.(*startupRefusal)
+		logger.Error(refusal.action, refusal.err)
+		return 1
+	}
+	tlsEnabled := settled.tls
+	resolveCapabilityKey := settled.resolveCapabilityKey
+	config.Plane.Key = settled.hangarKey
 
 	// How the daemon reaches the cluster is an INPUT, resolved once here and
 	// handed to everything that needs it: the node labelers and, below, peer
@@ -103,35 +175,35 @@ func main() {
 	// node.
 	var labeler *NodeLabeler
 	var k8sClient kubernetes.Interface
-	if daemonClientNeeded(*nodeName, *peerDiscovery) {
+	if daemonClientNeeded(config.NodeName, config.PeerDiscovery) {
 		var err error
-		k8sClient, err = buildK8sClient(*kubeconfig)
+		k8sClient, err = buildK8sClient(config.Kubeconfig)
 		if err != nil {
 			logger.Error("failed-to-create-k8s-client", err)
-			os.Exit(1)
+			return 1
 		}
 	}
 	// The collectors are made here, before the server that serves them: the
 	// notice handling below starts first and counts on the same page.
 	daemonMetrics := newMetrics()
 	var notice *PreemptionNotice
-	if *nodeName != "" {
-		labeler = NewNodeLabeler(logger, k8sClient, *nodeName, *labelKey)
+	if config.NodeName != "" {
+		labeler = NewNodeLabeler(logger, k8sClient, config.NodeName, config.LabelKey)
 
 		// The node is labelled here unless something says it is being taken
 		// (preemption_notice.go): then it is held back until that is over.
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		var err error
 		notice, err = StartPreemptionNotice(ctx, PreemptionNoticeConfig{
-			Logger: logger, Client: k8sClient, Node: *nodeName, Labeler: labeler, GCEMode: *gcePreemptionNotice,
+			Logger: logger, Client: k8sClient, Node: config.NodeName, Labeler: labeler, GCEMode: config.GCEPreemptionNotice,
 			Metrics: daemonMetrics,
 		})
 		cancel()
 		if err != nil {
 			logger.Error("failed-to-label-node", err)
-			os.Exit(1)
+			return 1
 		}
-		logger.Info("node-labeling-decided", lager.Data{"node": *nodeName, "label": *labelKey, "held-back": notice.handler.Noticed()})
+		logger.Info("node-labeling-decided", lager.Data{"node": config.NodeName, "label": config.LabelKey, "held-back": notice.handler.Noticed()})
 	} else {
 		logger.Info("skipping-node-labeling", lager.Data{"reason": "no --node-name provided"})
 	}
@@ -141,31 +213,31 @@ func main() {
 	// and a missing hostPath would otherwise turn a first boot into a startup
 	// failure. The chart's hostPath uses DirectoryOrCreate, so the kubelet
 	// normally makes it — this covers the cases where it has not.
-	if err := os.MkdirAll(*storagePath, 0755); err != nil {
-		logger.Error("failed-to-create-storage-path", err, lager.Data{"path": *storagePath})
+	if err := os.MkdirAll(config.StoragePath, 0755); err != nil {
+		logger.Error("failed-to-create-storage-path", err, lager.Data{"path": config.StoragePath})
 		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 10*time.Second)
 		_ = cleanupDaemonServices(cleanupCtx, labeler, nil, func() error { return nil })
 		cleanupCancel()
-		os.Exit(1)
+		return 1
 	}
 
-	server, err := NewServer(logger, *storagePath, *nodeName, resolveCapabilityKey)
+	server, err := NewServer(logger, config.StoragePath, config.NodeName, resolveCapabilityKey)
 	if err != nil {
-		logger.Error("failed-to-open-storage-root", err, lager.Data{"path": *storagePath})
+		logger.Error("failed-to-open-storage-root", err, lager.Data{"path": config.StoragePath})
 		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 10*time.Second)
 		_ = cleanupDaemonServices(cleanupCtx, labeler, nil, func() error { return nil })
 		cleanupCancel()
-		os.Exit(1)
+		return 1
 	}
 	server.UseMetrics(daemonMetrics)
 	closePlane := func() error { return nil }
 
 	// Set up alias persistence so volume-handle mappings survive restarts.
-	aliasStore := NewAliasStore(logger, *storagePath, server.Root())
+	aliasStore := NewAliasStore(logger, config.StoragePath, server.Root())
 	server.Registry().SetAliasStore(aliasStore)
 
 	// Scan hostPath at startup to populate registry with existing artifacts.
-	if err := server.Registry().ScanHostPath(*storagePath); err != nil {
+	if err := server.Registry().ScanHostPath(config.StoragePath); err != nil {
 		logger.Error("failed-to-scan-hostpath", err)
 		// Non-fatal — daemon can still serve explicitly registered artifacts.
 	}
@@ -182,56 +254,56 @@ func main() {
 	var tlsCfg *tls.Config
 	if tlsEnabled {
 		var err error
-		tlsCfg, err = BuildTLSConfig(*tlsCert, *tlsKey, *tlsCACert)
+		tlsCfg, err = BuildTLSConfig(config.TLSCert, config.TLSKey, config.TLSCACert)
 		if err != nil {
 			logger.Error("failed-to-build-tls-config", err)
 			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 10*time.Second)
 			_ = cleanupDaemonServices(cleanupCtx, labeler, nil, closePlane)
 			cleanupCancel()
-			os.Exit(1)
+			return 1
 		}
 	}
 
 	var plane *outputplane.Plane
-	if *executionControl {
-		planeConfig.NodeName = *nodeName
-		planeConfig.ControlDir = *storagePath
-		planeConfig.StepsDir = filepath.Join(*storagePath, "steps")
-		if err := validateOutputScratch(planeConfig.ScratchDir, *storagePath); err != nil {
+	if config.ExecutionControl {
+		config.Plane.NodeName = config.NodeName
+		config.Plane.ControlDir = config.StoragePath
+		config.Plane.StepsDir = filepath.Join(config.StoragePath, "steps")
+		if err := validateOutputScratch(config.Plane.ScratchDir, config.StoragePath); err != nil {
 			logger.Error("output-scratch-invalid", err)
 			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 10*time.Second)
 			_ = cleanupDaemonServices(cleanupCtx, labeler, nil, closePlane)
 			cleanupCancel()
-			os.Exit(1)
+			return 1
 		}
-		if err := os.MkdirAll(planeConfig.StepsDir, 0755); err != nil {
-			logger.Error("failed-to-create-steps-path", err, lager.Data{"path": planeConfig.StepsDir})
+		if err := os.MkdirAll(config.Plane.StepsDir, 0755); err != nil {
+			logger.Error("failed-to-create-steps-path", err, lager.Data{"path": config.Plane.StepsDir})
 			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 10*time.Second)
 			_ = cleanupDaemonServices(cleanupCtx, labeler, nil, closePlane)
 			cleanupCancel()
-			os.Exit(1)
+			return 1
 		}
 		var nodes kubernetes.Interface
-		if *nodeName != "" {
+		if config.NodeName != "" {
 			nodes = k8sClient
 		}
 		var servingCertificate []byte
 		if tlsCfg != nil && len(tlsCfg.Certificates) > 0 && len(tlsCfg.Certificates[0].Certificate) > 0 {
 			servingCertificate = tlsCfg.Certificates[0].Certificate[0]
 		}
-		plane, err = outputplane.Open(context.Background(), planeConfig, nodes, servingCertificate, os.Stdout)
+		plane, err = outputplane.Open(context.Background(), config.Plane, nodes, servingCertificate, os.Stdout)
 		if err != nil {
 			logger.Error("output-plane-config-invalid", err)
 			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 10*time.Second)
 			_ = cleanupDaemonServices(cleanupCtx, labeler, nil, closePlane)
 			cleanupCancel()
-			os.Exit(1)
+			return 1
 		}
 		server.SetOutputPlane(plane.Handler())
 		closePlane = plane.Close
 	}
 
-	sweeper := NewSweeper(logger, *storagePath, *ttl, 5*time.Minute, server.Registry())
+	sweeper := NewSweeper(logger, config.StoragePath, config.TTL, 5*time.Minute, server.Registry())
 	sweeper.SetGuard(server.Guard())
 	sweeper.SetSourceLedger(server.SourceLedger())
 	// The sweep spares the directory of a step whose pod is still on this
@@ -240,8 +312,8 @@ func main() {
 	// A view that is configured is probed once here: a missing pods Role fails
 	// the deploy, as a failed node label does, rather than silently stopping
 	// every step-directory sweep for the life of the daemon.
-	if k8sClient != nil && *nodeName != "" && planeConfig.PodTerminationsNamespace != "" {
-		stepPods := outputplane.NewNodePods(k8sClient, planeConfig.PodTerminationsNamespace, *nodeName)
+	if k8sClient != nil && config.NodeName != "" && config.Plane.PodTerminationsNamespace != "" {
+		stepPods := outputplane.NewNodePods(k8sClient, config.Plane.PodTerminationsNamespace, config.NodeName)
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		err := ProbeStepPods(ctx, stepPods)
 		cancel()
@@ -250,7 +322,7 @@ func main() {
 			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 10*time.Second)
 			_ = cleanupDaemonServices(cleanupCtx, labeler, nil, closePlane)
 			cleanupCancel()
-			os.Exit(1)
+			return 1
 		}
 		sweeper.SetStepPods(stepPods)
 	} else {
@@ -269,35 +341,35 @@ func main() {
 		var peerTLS *PeerTLSConfig
 		if tlsEnabled {
 			peerTLS = &PeerTLSConfig{
-				CertPath:   *tlsCert, // daemon uses its own server cert as client cert for peers
-				KeyPath:    *tlsKey,
-				CACertPath: *tlsCACert,
+				CertPath:   config.TLSCert, // daemon uses its own server cert as client cert for peers
+				KeyPath:    config.TLSKey,
+				CACertPath: config.TLSCACert,
 				// Peers are dialed by pod IP; their certificate names the
 				// headless service, so that is what they are verified against.
-				ServerName: peerTLSServerName(*serviceName, *namespace),
+				ServerName: peerTLSServerName(config.ServiceName, config.Namespace),
 			}
 		}
 
-		peers := NewPeerResolver(logger, k8sClient, *namespace, *serviceName, *port, podIP, peerTLS)
+		peers := NewPeerResolver(logger, k8sClient, config.Namespace, config.ServiceName, config.Port, podIP, peerTLS)
 		server.SetPeerResolver(peers)
-		logger.Info("peer-resolver-configured", lager.Data{"service": *serviceName, "my-ip": podIP})
+		logger.Info("peer-resolver-configured", lager.Data{"service": config.ServiceName, "my-ip": podIP})
 
 		// Wire up the outbound mirror manager. The mirror reuses the
 		// peer resolver for endpoint discovery and shares the daemon's
 		// TLS config (when enabled) for cross-node PUTs.
-		if *mirrorReplicas != 0 {
-			mirrorClient := buildMirrorHTTPClient(logger, peerTLS, *mirrorTimeout)
+		if config.MirrorReplicas != 0 {
+			mirrorClient := buildMirrorHTTPClient(logger, peerTLS, config.MirrorTimeout)
 			scheme := "http"
 			if tlsEnabled {
 				scheme = "https"
 			}
 			mirror = NewMirror(MirrorConfig{
-				StoragePath:    *storagePath,
-				Port:           *port,
+				StoragePath:    config.StoragePath,
+				Port:           config.Port,
 				Scheme:         scheme,
-				Replicas:       *mirrorReplicas,
-				Concurrency:    *mirrorConcurrency,
-				PerPeerTimeout: *mirrorTimeout,
+				Replicas:       config.MirrorReplicas,
+				Concurrency:    config.MirrorConcurrency,
+				PerPeerTimeout: config.MirrorTimeout,
 				Peers:          peers,
 				Client:         mirrorClient,
 				Logger:         logger.Session("mirror"),
@@ -307,9 +379,9 @@ func main() {
 			})
 			server.SetMirrorTrigger(mirror.Trigger)
 			logger.Info("mirror-configured", lager.Data{
-				"replicas":    *mirrorReplicas,
-				"concurrency": *mirrorConcurrency,
-				"timeout":     mirrorTimeout.String(),
+				"replicas":    config.MirrorReplicas,
+				"concurrency": config.MirrorConcurrency,
+				"timeout":     config.MirrorTimeout.String(),
 			})
 		} else {
 			logger.Info("mirror-disabled", lager.Data{"reason": "--mirror-replicas=0"})
@@ -333,7 +405,7 @@ func main() {
 	// An empty --listen-address keeps the address the daemon has always had:
 	// net.JoinHostPort("", "7780") is ":7780", every address on the host.
 	httpServer := &http.Server{
-		Addr:    net.JoinHostPort(*listenAddress, strconv.Itoa(*port)),
+		Addr:    net.JoinHostPort(config.ListenAddress, strconv.Itoa(config.Port)),
 		Handler: server.Handler(handlerOpts...),
 	}
 
@@ -346,9 +418,9 @@ func main() {
 	// is how the daemon went unmonitored before this listener existed.
 	var metricsServer *http.Server
 	var metricsListener net.Listener
-	if *metricsPort != 0 {
+	if config.MetricsPort != 0 {
 		metricsServer = &http.Server{
-			Addr:              net.JoinHostPort(*listenAddress, strconv.Itoa(*metricsPort)),
+			Addr:              net.JoinHostPort(config.ListenAddress, strconv.Itoa(config.MetricsPort)),
 			Handler:           server.MetricsHandler(),
 			ReadHeaderTimeout: 10 * time.Second,
 		}
@@ -358,7 +430,7 @@ func main() {
 			cleanupErr := cleanupDaemonServices(cleanupCtx, labeler, nil, closePlane)
 			cleanupCancel()
 			logger.Error("failed-to-bind-metrics-listener", errors.Join(err, cleanupErr))
-			os.Exit(1)
+			return 1
 		}
 	}
 
@@ -371,7 +443,7 @@ func main() {
 		cleanupErr := cleanupDaemonServices(cleanupCtx, labeler, nil, closePlane)
 		cleanupCancel()
 		logger.Error("failed-to-bind-listener", errors.Join(err, cleanupErr))
-		os.Exit(1)
+		return 1
 	}
 	// The bound address, as a plain line: --port=0 asks the kernel for a port,
 	// and a harness that started the daemon that way learns it from here
@@ -391,7 +463,7 @@ func main() {
 			}, closePlane)
 			cleanupCancel()
 			logger.Error("failed-to-advertise-output-plane", errors.Join(err, cleanupErr))
-			os.Exit(1)
+			return 1
 		}
 	}
 
@@ -406,12 +478,12 @@ func main() {
 	}
 	go func() {
 		logger.Info("starting", lager.Data{
-			"port":           *port,
-			"listen-address": *listenAddress,
-			"storage-path":   *storagePath,
-			"node-name":      *nodeName,
-			"namespace":      *namespace,
-			"ttl":            ttl.String(),
+			"port":           config.Port,
+			"listen-address": config.ListenAddress,
+			"storage-path":   config.StoragePath,
+			"node-name":      config.NodeName,
+			"namespace":      config.Namespace,
+			"ttl":            config.TTL.String(),
 			"tls":            tlsEnabled,
 		})
 		if tlsEnabled {
@@ -440,7 +512,7 @@ func main() {
 	// bounded by what is left of it. The labels come off before the listener
 	// closes: a node that still advertises a protocol it has stopped serving is
 	// where the scheduler sends the next capture.
-	ctx, cancel := context.WithTimeout(context.Background(), *shutdownTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), config.ShutdownTimeout)
 	defer cancel()
 	// A stop that comes with the node's own shutdown is a notice, and the
 	// Node says whether it is one (PreemptionNotice.Stopping).
@@ -477,13 +549,14 @@ func main() {
 
 	if cleanupErr != nil {
 		logger.Error("shutdown-error", cleanupErr)
-		os.Exit(1)
+		return 1
 	}
 	if serverFailure != nil && !errors.Is(serverFailure, http.ErrServerClosed) {
-		os.Exit(1)
+		return 1
 	}
 
 	logger.Info("stopped")
+	return 0
 }
 
 // buildK8sClient creates a Kubernetes client, from an explicit kubeconfig when
