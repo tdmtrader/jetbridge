@@ -2,14 +2,14 @@ module JobTests exposing (all)
 
 import Application.Application as Application
 import Assets
-import Common exposing (defineHoverBehaviour, expectTooltip, hoverOver, queryView)
+import Common exposing (defineHoverBehaviour, expectTooltip, queryView)
 import Concourse exposing (Build, JsonValue(..))
 import Concourse.BuildStatus exposing (BuildStatus(..))
 import Concourse.Pagination exposing (Direction(..), Paginated)
 import DashboardTests exposing (darkGrey, iconSelector, middleGrey)
 import Data
 import Dict
-import Expect exposing (..)
+import Expect
 import Html.Attributes as Attr
 import Http
 import Job.Job as Job exposing (update)
@@ -37,7 +37,6 @@ import Test.Html.Selector as Selector
         )
 import Time
 import Url
-import Views.Styles
 
 
 all : Test
