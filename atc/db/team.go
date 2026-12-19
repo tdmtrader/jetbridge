@@ -726,7 +726,7 @@ func scanPipeline(p *pipeline, scan scannable) error {
 	p.pipelineRunID = int(pipelineRunID.Int64)
 	p.templateID = int(templatePipelineID.Int64)
 	p.runNumber = int(runNumber.Int64)
-	p.templatePipelineName = templatePipelineName.String
+	p.templateName = templatePipelineName.String
 	p.cacheScope = cacheScope.String
 	if params.Valid {
 		if err := json.Unmarshal([]byte(params.String), &p.params); err != nil {
