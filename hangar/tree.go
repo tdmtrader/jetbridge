@@ -1163,7 +1163,7 @@ func extractRegular(
 	}
 	info, statErr := file.Stat()
 	if statErr == nil && !info.Mode().IsRegular() {
-		statErr = fmt.Errorf("created descriptor is not a regular file")
+		statErr = errors.New("created descriptor is not a regular file")
 	}
 	mode := os.FileMode(0644)
 	if hdr.Mode&0111 != 0 {
