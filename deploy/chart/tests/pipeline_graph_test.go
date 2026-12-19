@@ -801,11 +801,12 @@ func TestPinImageScriptAgainstALocalHomeInfra(t *testing.T) {
 	var script string
 	for _, job := range loadPipeline(t, filepath.Join(repoRoot(t), "deploy", "concourse-pipeline.yml")).Jobs {
 		for _, step := range flattenPlan(job.Plan) {
-			if job.Name == "pin-image" && step.Task == "pin-home-infra" {
-				args := step.Config.Run.Args
-				if len(args) == 2 && args[0] == "-exc" {
-					script = args[1]
-				}
+			if job.Name != "pin-image" || step.Task != "pin-home-infra" {
+				continue
+			}
+			args := step.Config.Run.Args
+			if len(args) == 2 && args[0] == "-exc" {
+				script = args[1]
 			}
 		}
 	}
