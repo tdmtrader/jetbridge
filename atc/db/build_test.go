@@ -2440,6 +2440,8 @@ var _ = Describe("Build", func() {
 })
 
 func envelope(ev atc.Event, eventID string) event.Envelope {
+	GinkgoHelper()
+
 	payload, err := json.Marshal(ev)
 	Expect(err).ToNot(HaveOccurred())
 
