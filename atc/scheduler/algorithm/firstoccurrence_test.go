@@ -489,6 +489,8 @@ var _ = Describe("Resolve", func() {
 })
 
 func convertToSHA256(version string) string {
+	GinkgoHelper()
+
 	versionJSON, err := json.Marshal(atc.Version{"ver": version})
 	Expect(err).ToNot(HaveOccurred())
 
