@@ -1,7 +1,7 @@
 module DurationTests exposing (all, start)
 
-import Duration exposing (Duration)
-import Expect exposing (..)
+import Duration
+import Expect
 import Test exposing (..)
 import Time
 
