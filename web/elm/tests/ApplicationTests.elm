@@ -2,7 +2,6 @@ module ApplicationTests exposing (all)
 
 import Application.Application as Application
 import Common
-import Concourse
 import Data
 import Dict
 import Expect
@@ -63,10 +62,6 @@ all =
                     |> Expect.equal [ Effects.LoadExternal "/foo/bar" ]
         , test "received token is passed to all subsequent requests" <|
             \_ ->
-                let
-                    pipelineIdentifier =
-                        { pipelineName = "p", teamName = "t" }
-                in
                 Common.init "/"
                     |> Application.update
                         (Msgs.DeliveryReceived <|
