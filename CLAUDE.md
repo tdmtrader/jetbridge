@@ -17,13 +17,13 @@ Unit and integration tests start their own PostgreSQL: each runner runs `initdb`
 
 | Command | What it runs | Time | Prerequisites |
 |---------|-------------|------|---------------|
-| `make test-unit` | ~112 suites under `ginkgo -r -p` (73 Ginkgo, the rest plain `go test`): root, agent, atc, cmd, fly, go-concourse, hangar, skymarshal, tracing and more; everything but the skipped integration/brine tiers | ~20 min | PostgreSQL binaries on PATH |
+| `make test-unit` | 118 suites under `ginkgo -r -p` (74 Ginkgo, the rest plain `go test`): root, agent, atc, cmd, fly, go-concourse, hangar, skymarshal, tracing and more; everything but the skipped integration/brine tiers | ~20 min | PostgreSQL binaries on PATH |
 | `make test-elm` | Elm frontend (~3100 tests) | ~30 sec | `yarn install` |
 | `make test-brine-guards` | Builds and vets the nested `atc/worker/jetbridge/brine` module, then its guard tests (no cluster) | ~20 sec | None |
 | `make test-quick` | Unit + Elm + brine guards | ~22 min | PostgreSQL binaries on PATH, yarn |
-| `make test-fly-integration` | Fly CLI against mock ATC (601 specs) | ~30 sec | None |
+| `make test-fly-integration` | Fly CLI against mock ATC (611 specs) | ~30 sec | None |
 | `make test-k8s-behavioral` | Full K8s behavioral (2 parallel K3s containers, `K8S_PROCS=4` for more) | ~2-3 hrs | Docker, Helm, kubectl |
-| `make test-all` | All tiers in order | ~2.5+ hrs | All of the above |
+| `make test-all` | Unit, Elm, fly integration, then K8s behavioral (not the brine guards) | ~2.5+ hrs | All of the above |
 
 The K8s behavioral tier creates its clusters from inside the suite via
 `testcontainers-go/modules/k3s`. There is no `kind` binary involved anywhere —
@@ -43,7 +43,7 @@ go run github.com/onsi/ginkgo/v2/ginkgo --focus="test name" ./atc/db/   # single
 
 ### Running atc/db Tests
 
-The `atc/db` suite is the largest (~1308 specs). It clones each spec's database from a migrated template (`testdb_template`) in its runner's own postmaster.
+The `atc/db` suite is the largest (~1536 specs). It clones each spec's database from a migrated template (`testdb_template`) in its runner's own postmaster.
 
 ### Before offering a branch for merge
 
