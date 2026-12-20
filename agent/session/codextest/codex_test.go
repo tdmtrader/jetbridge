@@ -21,7 +21,7 @@ func TestEveryProvisionedPlatformIsPinned(t *testing.T) {
 }
 
 // The provisioned binary is the pinned release, and the launcher runs
-// nothing but the two invocations a session makes.
+// nothing but the three invocations a session makes.
 func TestLauncherRunsOnlyThePinnedRelease(t *testing.T) {
 	launcher := Launcher(t, NewModel(t))
 	out, err := exec.Command(launcher, "--version").Output()

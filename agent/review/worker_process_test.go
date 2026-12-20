@@ -134,14 +134,14 @@ func TestReviewSessionPublishesNothingWhenRefused(t *testing.T) {
 }
 
 // A review session cannot change anything: Codex runs read-only and is
-// offered neither its file-edit tool nor a shell, so a model that calls
-// either anyway gets an unsupported call. Codex reports the refused call as
-// an item outside the inspection vocabulary, which ends the review with
-// nothing published; what is checked is that nothing ran either.
+// offered neither its file-edit tool nor a shell. Codex reports a model's
+// call to either as an item outside the inspection vocabulary, which ends
+// the review with nothing published; what is checked is that nothing ran
+// either.
 func TestReviewSessionCannotEditOrExecute(t *testing.T) {
-	marker := filepath.Join(t.TempDir(), "executed")
+	marker := filepath.Join(t.TempDir(), "escaped")
 	for name, call := range map[string]codextest.Item{
-		"edit":  codextest.Patch("*** Begin Patch\n*** Add File: added.txt\n+x\n*** End Patch"),
+		"edit":  codextest.Patch("*** Begin Patch\n*** Add File: " + marker + "\n+x\n*** End Patch"),
 		"shell": codextest.FunctionCall("exec_command", map[string]any{"cmd": "touch " + marker}),
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -150,8 +150,13 @@ func TestReviewSessionCannotEditOrExecute(t *testing.T) {
 				t.Fatalf("got %v, want a refusal naming the inspection policy", err)
 			}
 			r.unpublished(t)
+			for _, offered := range r.model.Requests()[0].Offered() {
+				if offered == "apply_patch" || offered == "exec_command" || offered == "shell" {
+					t.Errorf("Codex offered %s", offered)
+				}
+			}
 			if _, err := os.Lstat(marker); !os.IsNotExist(err) {
-				t.Error("a shell command ran")
+				t.Error("the call wrote outside the review")
 			}
 			if after, err := LoadBundle(r.bundle.Dir); err != nil || after.Digest != r.bundle.Digest {
 				t.Fatalf("the bundle changed: %v", err)

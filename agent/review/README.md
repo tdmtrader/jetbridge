@@ -263,7 +263,8 @@ the report or a flag cannot be used. Only 1 is a failed review: the landing
 queue's review gate rejects a candidate on it alone, and turns no verdict into
 an errored Run, which the queue retries once and then pauses on.
 
-The private-fixture subscription smoke passes with Codex 0.153.1 and `gpt-6-astra`.
+The private-fixture subscription smoke last passed with Codex 0.153.1 and
+`gpt-6-astra`; it has not been run on the current pin.
 The owner accepted this deployment's account-auth risks on 2026-09-16, resolving
 **AUTH-1** for reviewing JetBridge on controlled private workers. This is an owner
 deployment decision, not provider confirmation: the
