@@ -445,7 +445,11 @@ func TestCodexHasNoToolThatWritesOrExecutes(t *testing.T) {
 	if staged, _ := os.ReadFile(filepath.Join(s.Home, "auth.json")); !bytes.Equal(staged, codextest.Auth()) {
 		t.Error("Codex changed the staged credential")
 	}
-	if slices.Contains(items, session.ItemOther) {
-		t.Errorf("Codex reported an item outside the vocabulary: %v", items)
+	// Codex reports each call it refused as an item outside the vocabulary,
+	// which every worker's policy refuses in turn: under a worker the first
+	// such call ends the run.
+	want := append(slices.Repeat([]session.ItemKind{session.ItemOther}, len(calls)), session.ItemMessage)
+	if !slices.Equal(items, want) {
+		t.Errorf("Codex reported %v, want %v", items, want)
 	}
 }

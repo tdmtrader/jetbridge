@@ -9,7 +9,7 @@
     "profile_digest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
     "model_requested": "gpt-5.5",
     "model_reported": null,
-    "codex_version": "codex-cli 0.153.1",
+    "codex_version": "codex-cli 0.179.0",
     "execution_policy": "inspect-only"
   },
   "assessment": {

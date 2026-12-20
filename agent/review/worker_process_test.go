@@ -135,25 +135,27 @@ func TestReviewSessionPublishesNothingWhenRefused(t *testing.T) {
 
 // A review session cannot change anything: Codex runs read-only and is
 // offered neither its file-edit tool nor a shell, so a model that calls
-// either anyway gets an unsupported call. Codex reports neither as an item,
-// so the review itself stands; what is checked is that nothing ran.
+// either anyway gets an unsupported call. Codex reports the refused call as
+// an item outside the inspection vocabulary, which ends the review with
+// nothing published; what is checked is that nothing ran either.
 func TestReviewSessionCannotEditOrExecute(t *testing.T) {
 	marker := filepath.Join(t.TempDir(), "executed")
-	edit := codextest.Patch("*** Begin Patch\n*** Add File: added.txt\n+x\n*** End Patch")
-	shell := codextest.FunctionCall("exec_command", map[string]any{"cmd": "touch " + marker})
-	r, report, err := runReview(t, codextest.Steps(edit, shell, codextest.Say(assessment(t, true)))...)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, call := range []codextest.Item{edit, shell} {
-		if out, _ := r.model.Output(call); !strings.HasPrefix(out, "unsupported") {
-			t.Errorf("%s was not refused as unsupported: %s", call["name"], out)
-		}
-	}
-	if _, err := os.Lstat(marker); !os.IsNotExist(err) {
-		t.Error("a shell command ran")
-	}
-	if after, err := LoadBundle(r.bundle.Dir); err != nil || after.Digest != r.bundle.Digest || report.Provenance.InputDigest != r.bundle.Digest {
-		t.Fatalf("the bundle changed: %v", err)
+	for name, call := range map[string]codextest.Item{
+		"edit":  codextest.Patch("*** Begin Patch\n*** Add File: added.txt\n+x\n*** End Patch"),
+		"shell": codextest.FunctionCall("exec_command", map[string]any{"cmd": "touch " + marker}),
+	} {
+		t.Run(name, func(t *testing.T) {
+			r, _, err := runReview(t, codextest.Steps(call, codextest.Say(assessment(t, true)))...)
+			if err == nil || !strings.Contains(err.Error(), "outside the inspection policy") {
+				t.Fatalf("got %v, want a refusal naming the inspection policy", err)
+			}
+			r.unpublished(t)
+			if _, err := os.Lstat(marker); !os.IsNotExist(err) {
+				t.Error("a shell command ran")
+			}
+			if after, err := LoadBundle(r.bundle.Dir); err != nil || after.Digest != r.bundle.Digest {
+				t.Fatalf("the bundle changed: %v", err)
+			}
+		})
 	}
 }
