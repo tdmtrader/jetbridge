@@ -2,28 +2,45 @@ package codextest
 
 import (
 	"compress/gzip"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"io"
+	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/klauspost/compress/zstd"
 )
 
-// Model is a scripted model behind a local HTTP server speaking the backend
+// Model is a scripted model behind a local HTTPS server speaking the backend
 // protocol the pinned Codex uses with ChatGPT subscription auth: Responses
 // over server-sent events, after its WebSocket transport is declined. Each
 // model request is answered by the next Turn; Codex's other backend calls
-// (model catalog, settings, analytics, metrics) are answered as a real
-// backend without them would. Any other request, a request without Auth's
-// bearer token, or a request past the end of the script fails the test.
+// (workspace routing, model catalog, settings, analytics, metrics) are
+// answered as a real backend without them would. Any other request, a request
+// without Auth's bearer token, or a request past the end of the script fails
+// the test.
+//
+// It is HTTPS because the pinned Codex refuses a plain-HTTP backend. The
+// server's certificate is issued by a certificate authority made for this
+// Model alone; Launcher hands Codex that authority's certificate, CA.
 type Model struct {
 	URL string
+	// CA is the PEM certificate of the authority that issued the server's.
+	CA []byte
 
 	mu       sync.Mutex
 	turns    []Turn
@@ -143,7 +160,11 @@ func (r Request) Output(call Item) (string, bool) {
 func NewModel(t testing.TB, turns ...Turn) *Model {
 	t.Helper()
 	m := &Model{turns: turns}
-	srv := httptest.NewServer(http.HandlerFunc(m.serve))
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(m.serve))
+	var leaf tls.Certificate
+	m.CA, leaf = issue(t)
+	srv.TLS = &tls.Config{Certificates: []tls.Certificate{leaf}}
+	srv.StartTLS()
 	m.URL = srv.URL
 	t.Cleanup(func() {
 		srv.CloseClientConnections()
@@ -155,6 +176,35 @@ func NewModel(t testing.TB, turns ...Turn) *Model {
 		}
 	})
 	return m
+}
+
+// issue makes a certificate authority and a server certificate it issued for
+// the loopback addresses. Codex's TLS stack refuses a certificate that is its
+// own authority, so the two are separate.
+func issue(t testing.TB) (ca []byte, leaf tls.Certificate) {
+	t.Helper()
+	certificate := func(template, parent *x509.Certificate, parentKey *ecdsa.PrivateKey) ([]byte, *ecdsa.PrivateKey) {
+		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		template.NotBefore, template.NotAfter = time.Now().Add(-time.Hour), time.Now().Add(24*time.Hour)
+		if parent == nil {
+			parent, parentKey = template, key
+		}
+		der, err := x509.CreateCertificate(rand.Reader, template, parent, &key.PublicKey, parentKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return der, key
+	}
+	authority := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "codextest scripted model CA"},
+		IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign}
+	caDER, caKey := certificate(authority, nil, nil)
+	leafDER, leafKey := certificate(&x509.Certificate{SerialNumber: big.NewInt(2), Subject: pkix.Name{CommonName: "codextest scripted model"},
+		IPAddresses: []net.IP{net.IPv4(127, 0, 0, 1), net.IPv6loopback}, KeyUsage: x509.KeyUsageDigitalSignature,
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}, authority, caKey)
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER}), tls.Certificate{Certificate: [][]byte{leafDER}, PrivateKey: leafKey}
 }
 
 // Requests are the model requests served so far.
@@ -192,6 +242,15 @@ func (m *Model) serve(w http.ResponseWriter, r *http.Request) {
 	case route == "GET /backend-api/codex/models", route == "GET /backend-api/wham/settings/user", route == "POST /backend-api/wham/usage/thread-estimates/query":
 		// Codex then uses the model catalog bundled with the pinned release.
 		http.NotFound(w, r)
+	case route == "GET /backend-api/wham/accounts/check":
+		// Codex resolves the workspace's backend before its first model
+		// request: one account, with no routing override, keeps it here.
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]any{
+			"accounts": []map[string]any{{"id": "synthetic-account", "structure": "personal",
+				"workspace_backend_origin": "NO_CONSTRAINT", "account_routing_override": "NO_CONSTRAINT"}},
+			"account_ordering": []string{"synthetic-account"}, "default_account_id": "synthetic-account",
+		})
 	case route == "POST /backend-api/codex/analytics-events/events", route == "POST /otlp/v1/metrics":
 		io.Copy(io.Discard, r.Body)
 		w.Write([]byte("{}"))

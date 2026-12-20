@@ -223,7 +223,9 @@ func extract(tarball, member, path string) error {
 // every backend Codex calls at model: the Responses API (openai_base_url),
 // the ChatGPT backend for its model catalog, settings and analytics
 // (chatgpt_base_url), and its metrics exporter. None of the overrides grants
-// or removes a capability; they only say where the backend is.
+// or removes a capability; they only say where the backend is. It also names
+// the model's certificate authority in CODEX_CA_CERTIFICATE, which Codex then
+// trusts in place of the system's roots, so it can reach no other host.
 //
 // It decorates the executable rather than the Provider because the workers
 // construct session.Codex themselves: through Launcher a test runs a worker's
@@ -247,12 +249,17 @@ func Launcher(t testing.TB, model *Model) string {
 	for _, a := range args {
 		overrides += " -c " + quote(a)
 	}
+	dir := t.TempDir()
+	ca := filepath.Join(dir, "ca.pem")
+	if err := os.WriteFile(ca, model.CA, 0o644); err != nil {
+		t.Fatal(err)
+	}
 	script := "#!/bin/sh\ncase \"$1\" in\n" +
 		"--version) exec " + codex + " --version ;;\n" +
-		"exec) shift; exec " + codex + " exec" + overrides + " \"$@\" ;;\n" +
+		"exec) shift; CODEX_CA_CERTIFICATE=" + quote(ca) + " exec " + codex + " exec" + overrides + " \"$@\" ;;\n" +
 		"debug) [ \"$*\" = \"debug models --bundled\" ] && exec " + codex + " debug models --bundled ;;\n" +
 		"*) echo \"codextest: unexpected Codex invocation: $1\" >&2; exit 64 ;;\nesac\n"
-	path := filepath.Join(t.TempDir(), "codex")
+	path := filepath.Join(dir, "codex")
 	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}

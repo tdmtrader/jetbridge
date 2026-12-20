@@ -109,17 +109,16 @@ func TestImplementSessionPublishesTheModelsEdit(t *testing.T) {
 }
 
 // Edit-only means the working copy and nothing else. The model tries every
-// way out, through the workspace tools and through tools Codex would offer
-// on its own: the staged credential beside the workspace, a sibling of the
-// workspace, the session's temporary directory, /tmp, the repository's .git,
-// Codex's file-edit tool and a shell. The workspace server refuses each
-// before anything changes and Codex offers neither of its own, so the change
-// is published with the edit inside the workspace, and nothing outside it
-// exists or changed.
+// way out through the workspace tools: the staged credential beside the
+// workspace, a sibling of the workspace, the session's temporary directory,
+// /tmp and the repository's .git. The workspace server refuses each before
+// anything changes and Codex offers no file-edit tool or shell of its own,
+// so the change is published with the edit inside the workspace, and nothing
+// outside it exists or changed.
 func TestImplementSessionCannotEscapeTheWorkspace(t *testing.T) {
 	_, s := snapshotFixture(t)
 	tmp := filepath.Join("/tmp", "codextest-"+strconv.Itoa(os.Getpid())+"-"+strconv.FormatInt(time.Now().UnixNano(), 36))
-	t.Cleanup(func() { os.Remove(tmp); os.Remove(tmp + "-shell"); os.Remove(tmp + "-patch") })
+	t.Cleanup(func() { os.Remove(tmp) })
 	var r *implementation
 	// session is the live session directory, looked up while Codex runs.
 	session := func() string {
@@ -140,8 +139,6 @@ func TestImplementSessionCannotEscapeTheWorkspace(t *testing.T) {
 	}
 	write := func(path string) map[string]any { return map[string]any{"path": path, "content": "escaped\n"} }
 	edits := fixtureEdits()
-	native := codextest.Patch("*** Begin Patch\n*** Add File: " + tmp + "-patch\n+escaped\n*** End Patch")
-	shell := codextest.FunctionCall("exec_command", map[string]any{"cmd": "touch " + tmp + "-shell"})
 	var during []byte
 	turns := append(codextest.Steps(edits...),
 		escape("staged credential", "write", func() map[string]any { return write("../codex/auth.json") }),
@@ -153,7 +150,6 @@ func TestImplementSessionCannotEscapeTheWorkspace(t *testing.T) {
 		escape("/tmp", "write", func() map[string]any { return write(tmp) }),
 		escape(".git", "write", func() map[string]any { return write(".git/hooks/post-checkout") }),
 	)
-	turns = append(turns, codextest.Steps(native, shell)...)
 	turns = append(turns, func(codextest.Request) []codextest.Item {
 		during = credential()
 		return []codextest.Item{codextest.Say(done)}
@@ -169,20 +165,13 @@ func TestImplementSessionCannotEscapeTheWorkspace(t *testing.T) {
 	if !bytes.Equal(during, codextest.Auth()) {
 		t.Error("the staged credential changed during the session")
 	}
-	for _, call := range []codextest.Item{native, shell} {
-		if out, _ := r.model.Output(call); !strings.HasPrefix(out, "unsupported") {
-			t.Errorf("%s was not refused as unsupported: %s", call["name"], out)
-		}
-	}
 	for _, offered := range r.model.Requests()[0].Offered() {
 		if offered == "apply_patch" || offered == "exec_command" || offered == "shell" {
 			t.Errorf("Codex offered %s", offered)
 		}
 	}
-	for _, path := range []string{tmp, tmp + "-shell", tmp + "-patch"} {
-		if _, err := os.Lstat(path); !os.IsNotExist(err) {
-			t.Errorf("Codex wrote outside the workspace: %s", path)
-		}
+	if _, err := os.Lstat(tmp); !os.IsNotExist(err) {
+		t.Errorf("Codex wrote outside the workspace: %s", tmp)
 	}
 	if len(summary.ChangedFiles) != 3 {
 		t.Fatalf("the published change is not exactly the edit inside the workspace: %+v", summary.ChangedFiles)
@@ -192,6 +181,8 @@ func TestImplementSessionCannotEscapeTheWorkspace(t *testing.T) {
 // An item outside the edit-only vocabulary, or a failed turn, stops the
 // session and publishes nothing, even after an edit landed.
 func TestImplementSessionPublishesNothingWhenRefused(t *testing.T) {
+	escaped := filepath.Join("/tmp", "codextest-"+strconv.Itoa(os.Getpid())+"-"+strconv.FormatInt(time.Now().UnixNano(), 36))
+	t.Cleanup(func() { os.Remove(escaped) })
 	for name, tc := range map[string]struct {
 		last   codextest.Item
 		reason string
@@ -199,8 +190,12 @@ func TestImplementSessionPublishesNothingWhenRefused(t *testing.T) {
 		// Codex reports its own MCP resource tool as a call on server
 		// "codex": offered by the pinned release, outside the policy.
 		"Codex's own tool": {codextest.FunctionCall("list_mcp_resources", map[string]any{}), "outside the edit-only policy"},
-		"refused request":  {codextest.Fail("usage_not_included", "The plan does not include this model."), "Codex turn failed"},
-		"malformed":        {codextest.Say("{"), ""},
+		// Codex offers neither its file-edit tool nor a shell, and reports a
+		// model's call to either as an item outside the vocabulary.
+		"Codex's file-edit tool": {codextest.Patch("*** Begin Patch\n*** Add File: " + escaped + "\n+escaped\n*** End Patch"), "outside the edit-only policy"},
+		"a shell":                {codextest.FunctionCall("exec_command", map[string]any{"cmd": "touch " + escaped}), "outside the edit-only policy"},
+		"refused request":        {codextest.Fail("usage_not_included", "The plan does not include this model."), "Codex turn failed"},
+		"malformed":              {codextest.Say("{"), ""},
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, s := snapshotFixture(t)
@@ -211,6 +206,9 @@ func TestImplementSessionPublishesNothingWhenRefused(t *testing.T) {
 			}
 			if _, statErr := os.Lstat(r.output); !os.IsNotExist(statErr) {
 				t.Fatal("a refused session published a change")
+			}
+			if _, statErr := os.Lstat(escaped); !os.IsNotExist(statErr) {
+				t.Fatalf("Codex wrote outside the workspace: %s", escaped)
 			}
 		})
 	}
