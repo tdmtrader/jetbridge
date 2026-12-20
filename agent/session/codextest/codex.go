@@ -224,8 +224,8 @@ func extract(tarball, member, path string) error {
 // the ChatGPT backend for its model catalog, settings and analytics
 // (chatgpt_base_url), and its metrics exporter. None of the overrides grants
 // or removes a capability; they only say where the backend is. It also names
-// the model's certificate authority in CODEX_CA_CERTIFICATE, which Codex then
-// trusts in place of the system's roots, so it can reach no other host.
+// the model's certificate authority in CODEX_CA_CERTIFICATE, without which
+// Codex would not trust the model's certificate.
 //
 // It decorates the executable rather than the Provider because the workers
 // construct session.Codex themselves: through Launcher a test runs a worker's
