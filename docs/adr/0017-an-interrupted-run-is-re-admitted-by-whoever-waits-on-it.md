@@ -627,7 +627,12 @@ goes: the kubelet ends the pod and the daemon exits, and the cloud removes
 the Node tens of seconds to minutes later. A finish that asks in that window
 can find the pod not yet terminal, leaves the execution open, and the
 tracker runs the plan again without any web restart. The step then asks the
-node about the execution it admitted there and gets no answer. That is an
+node about the execution it admitted there and gets no answer. It asks
+again, every second, until `runs.LostExecutionGrace` has passed
+(`runs.askNode`): an upgrade restarts the web and every artifact daemon at
+once, and a daemon that is restarting answers within it, so one refused
+connection is not the loss of the node. A step whose context ends while it
+waits ends by its context. Still no answer is an
 unresolved outcome of the same execution, and the step ends on it
 (`runtime.ErrExactOutcomeUnresolved`), so the build is still one that
 nothing but lost executions ended and its finish asks again. It used to end
@@ -636,7 +641,8 @@ execution was closed as lost two minutes later, the build was errored like
 any other, and its Run was not interrupted. The rule is narrow on purpose:
 
 - only a step run again, over an execution the Run had already admitted. A
-  step run for the first time whose node cannot be asked errors as before.
+  step run for the first time whose node cannot be asked asks it again for
+  the same grace, then errors as before.
   A task with a Run result meets its node earlier than any other step, when
   its capture is prepared (`runs.ExecutionStarter.PrepareTask`, before
   `PrepareContainer`), and the same holds there: with an execution the Run
@@ -967,6 +973,10 @@ capture deadline passes, not two minutes after the loss.
 - An execution on a node that stays registered but never answers again is
   closed as lost after two minutes although its ledger still exists. Its
   outcome, if it had one, is refused when it turns up.
+- A step whose node stays registered and does not answer, run for the first
+  time or again, asks it again for `runs.LostExecutionGrace` before it ends.
+  Such a node therefore costs up to that grace in the step before the
+  finish's own grace.
 - A queue now pauses on an interrupted land Run, where it used to admit
   another at once. That costs a person's look at the trunk for every land Run
   lost to a node.

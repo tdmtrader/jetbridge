@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/concourse/concourse/atc"
 	"github.com/concourse/concourse/atc/db"
@@ -25,6 +26,9 @@ type ExecutionStarter struct {
 	Source          ExecutionSource
 	Output          *OutputStarter
 	inputReadMinter hangaroutput.WarrantMinter
+	// Grace and Poll default to LostExecutionGrace and one second.
+	Grace time.Duration
+	Poll  time.Duration
 }
 
 func (s *ExecutionStarter) PrepareContainer(ctx context.Context, owner db.ContainerOwner, metadata db.ContainerMetadata, spec runtime.ContainerSpec) (runtime.ContainerSpec, error) {
@@ -89,7 +93,9 @@ func (s *ExecutionStarter) PrepareContainer(ctx context.Context, owner db.Contai
 	if spec.ExecutionControl != nil && spec.ExecutionControl.Identity != admission.Identity {
 		return spec, errors.New("Run execution control does not match its admission")
 	}
-	control, err := s.Source.BaseRuntimeControl(ctx, req.NodeName, req.NodeUID, admission.Identity)
+	control, err := askNode(ctx, s.Grace, s.Poll, func() (*runtime.ExecutionControl, error) {
+		return s.Source.BaseRuntimeControl(ctx, req.NodeName, req.NodeUID, admission.Identity)
+	})
 	if err != nil {
 		if found {
 			// A step run again over an execution the Run had already

@@ -25,6 +25,9 @@ type OutputStarter struct {
 	factory db.PipelineRunFactory
 	source  OutputSource
 	term    time.Duration
+	// Grace and Poll default to LostExecutionGrace and one second.
+	Grace time.Duration
+	Poll  time.Duration
 }
 
 func NewOutputStarter(conn db.DbConn, factory db.PipelineRunFactory, source OutputSource, term time.Duration) *OutputStarter {
@@ -55,18 +58,26 @@ func (s *OutputStarter) Prepare(ctx context.Context, buildID int, plan atc.TaskP
 		}
 	}
 	// A replay returns the original capture; a cancellation or abort that
-	// raced this start refuses it here, under the Run lock.
-	var started db.RunCapture
-	err = s.transaction(ctx, func(tx db.Tx) (err error) {
-		started, err = s.factory.StartRunCapture(ctx, tx, buildID, plan, s.term, node, uid)
-		return err
+	// raced this start refuses it here, under the Run lock. It is read again
+	// before every ask of the node, so that each ask is of the capture as it
+	// stands.
+	control, err := askNode(ctx, s.Grace, s.Poll, func() (*runtime.ExecutionControl, error) {
+		var started db.RunCapture
+		err := s.transaction(ctx, func(tx db.Tx) (err error) {
+			started, err = s.factory.StartRunCapture(ctx, tx, buildID, plan, s.term, node, uid)
+			return err
+		})
+		if err != nil {
+			return nil, err
+		}
+		control, err := s.source.RuntimeControl(ctx, started.Capture)
+		if err != nil {
+			return nil, &captureNodeError{err: err}
+		}
+		return control, nil
 	})
 	if err != nil {
 		return nil, err
-	}
-	control, err := s.source.RuntimeControl(ctx, started.Capture)
-	if err != nil {
-		return nil, &captureNodeError{err: err}
 	}
 	if control == nil {
 		return nil, atc.ErrRunResultsUnavailable

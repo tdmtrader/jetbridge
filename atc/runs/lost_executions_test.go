@@ -4,7 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
+	"os"
+	"syscall"
 	"time"
 
 	"github.com/concourse/concourse/atc"
@@ -489,20 +492,43 @@ var _ = Describe("Closing a lost exact execution", func() {
 	})
 })
 
+// connectionRefused is the node plane's answer while a node's artifact daemon
+// is not listening: the request reached no answer.
+var connectionRefused = fmt.Errorf("admit: %w", &url.Error{Op: "Post", URL: "https://192.168.104.3:7780/execution/v1/admit", Err: &net.OpError{
+	Op: "dial", Net: "tcp", Err: os.NewSyscallError("connect", syscall.ECONNREFUSED),
+}})
+
+// cancelledAsItIsAsked is a context that a step's abort ends as its node is
+// first asked, so that the abort is met in the wait before the second ask and
+// nowhere else. hook is the plane's hook that runs as the node is asked.
+func cancelledAsItIsAsked(parent context.Context, hook *func()) context.Context {
+	ctx, cancel := context.WithCancel(parent)
+	*hook = cancel
+	DeferCleanup(cancel)
+	return ctx
+}
+
 // replayPlane is the node plane as a step run again sees it.
 type replayPlane struct {
 	relocationPlane
 	gone bool
-	// fails is what the node plane answers instead of a control.
-	fails error
+	// fails is what the node plane answers instead of a control: to every
+	// ask, or to the first failing asks when failing is set.
+	fails   error
+	failing int
+	// before runs as the node is asked.
+	before func()
 }
 
 func (p *replayPlane) BaseRuntimeControl(ctx context.Context, name, uid string, id executioncontrol.Identity) (*runtime.ExecutionControl, error) {
+	if p.before != nil {
+		p.before()
+	}
 	if p.gone {
 		p.admitted = append(p.admitted, name)
 		return nil, output.ErrNotFound
 	}
-	if p.fails != nil {
+	if p.fails != nil && (p.failing == 0 || len(p.admitted) < p.failing) {
 		p.admitted = append(p.admitted, name)
 		return nil, p.fails
 	}
@@ -565,7 +591,7 @@ var _ = Describe("Running again a step whose exact execution is lost", func() {
 			return err
 		})).To(Succeed())
 		plane = &replayPlane{}
-		starter = &runs.ExecutionStarter{Conn: dbConn, Factory: runFactory, Source: plane}
+		starter = &runs.ExecutionStarter{Conn: dbConn, Factory: runFactory, Source: plane, Grace: 50 * time.Millisecond, Poll: time.Millisecond}
 	})
 
 	It("ends by the interruption its closure records, before any node is asked", func() {
@@ -635,6 +661,14 @@ var _ = Describe("Running again a step whose exact execution is lost", func() {
 			Expect(errors.Is(err, runtime.ErrEarlierRunMayBeAlive)).To(BeFalse())
 		})
 
+		It("asks again until the grace has passed before it ends on the unresolved outcome", func() {
+			begun := time.Now()
+			err := prepare()
+			Expect(errors.Is(err, runtime.ErrExactOutcomeUnresolved)).To(BeTrue(), "got %v", err)
+			Expect(len(plane.admitted)).To(BeNumerically(">", 1), "a node that did not answer was asked once")
+			Expect(time.Since(begun)).To(BeNumerically(">=", starter.Grace), "it gave up before the grace had passed")
+		})
+
 		It("does not read as the step's timeout", func() {
 			Expect(errors.Is(prepare(), context.DeadlineExceeded)).To(BeFalse())
 		})
@@ -662,15 +696,66 @@ var _ = Describe("Running again a step whose exact execution is lost", func() {
 		})
 	})
 
+	// An upgrade restarts the web and every artifact daemon at once, so a
+	// plan run again can ask a node whose daemon is not listening yet. One
+	// refused connection is not the loss of the node.
+	refused := connectionRefused
+
+	It("ends aborted when the step is cancelled while it waits to ask its node again", func() {
+		plane.fails = refused
+		starter.Grace, starter.Poll = 10*time.Second, 2*time.Second
+		ctx = cancelledAsItIsAsked(ctx, &plane.before)
+
+		begun := time.Now()
+		err := prepare()
+		Expect(errors.Is(err, context.Canceled)).To(BeTrue(), "got %v", err)
+		Expect(err).To(MatchError(ContainSubstring("connection refused")))
+		Expect(errors.Is(err, runtime.ErrExactOutcomeUnresolved)).To(BeFalse())
+		Expect(time.Since(begun)).To(BeNumerically("<", 2*time.Second), "it waited out the poll")
+	})
+
+	// Production builds the starter with neither set.
+	It("asks again every second for two minutes when neither its grace nor its poll is set", func() {
+		plane.fails = refused
+		starter.Grace, starter.Poll = 0, 0
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithCancel(ctx)
+		time.AfterFunc(2500*time.Millisecond, cancel)
+		defer cancel()
+
+		err := prepare()
+		Expect(errors.Is(err, context.Canceled)).To(BeTrue(), "it gave up before two minutes had passed: %v", err)
+		// Two or three: what precedes the first ask may take half a second.
+		Expect(len(plane.admitted)).To(BeElementOf(2, 3), "it did not ask once a second")
+		Expect(runs.LostExecutionGrace).To(Equal(2 * time.Minute))
+	})
+
+	It("runs a step whose node refused connections while its daemon restarted, once the node answers", func() {
+		plane.fails, plane.failing = refused, 2
+
+		Expect(prepare()).To(Succeed())
+		Expect(plane.admitted).To(Equal([]string{"spot-1", "spot-1", "spot-1"}))
+	})
+
+	It("asks a node that is gone once", func() {
+		plane.gone = true
+
+		Expect(prepare()).NotTo(Succeed())
+		Expect(plane.admitted).To(HaveLen(1))
+	})
+
 	It("errors for a reason of its own when the node answers and refuses", func() {
 		plane.fails = fmt.Errorf("the output plane refused admit with 409: %w", output.ErrConflict)
 
 		err := prepare()
 		Expect(err).To(MatchError(plane.fails))
 		Expect(exec.EndedOnLostExecutions(err)).To(BeFalse(), "a refusal was taken for a lost execution")
+		Expect(plane.admitted).To(HaveLen(1), "a refusal was asked again")
 	})
 
-	It("errors for a reason of its own when the node of a step that is run for the first time cannot be asked", func() {
+	// runFirst makes build a step of a new Run, which has admitted nothing.
+	runFirst := func() {
+		GinkgoHelper()
 		template := savePipeline(defaultTeam, "first-runs", atc.Config{Template: true, Jobs: atc.JobConfigs{
 			{Name: "gate", PlanSequence: []atc.Step{{Config: &atc.TaskStep{
 				Name: "task", Config: &atc.TaskConfig{Platform: "linux", Run: atc.TaskRunConfig{Path: "true"}},
@@ -683,11 +768,23 @@ var _ = Describe("Running again a step whose exact execution is lost", func() {
 			return err
 		})).To(Succeed())
 		build = creation.EntryBuilds[0]
+	}
+
+	It("errors for a reason of its own when the node of a step that is run for the first time cannot be asked", func() {
+		runFirst()
 		plane.fails = fmt.Errorf("admit: %w", &url.Error{Op: "Post", URL: "https://node", Err: context.DeadlineExceeded})
 
 		err := prepare()
 		Expect(err).To(MatchError(plane.fails))
 		Expect(exec.EndedOnLostExecutions(err)).To(BeFalse(), "got %v", err)
+	})
+
+	It("admits a step run for the first time on a node that refused connections while its daemon restarted, once the node answers", func() {
+		runFirst()
+		plane.fails, plane.failing = refused, 1
+
+		Expect(prepare()).To(Succeed())
+		Expect(plane.admitted).To(Equal([]string{"node", "node"}))
 	})
 
 	It("runs a step whose execution is open on a node that answers as it always did", func() {
@@ -779,8 +876,11 @@ var _ = Describe("Running again a step whose exact execution is lost", func() {
 // its capture is prepared.
 type capturePlane struct {
 	relocationPlane
-	fails error
-	asked int
+	// fails is answered to every ask, or to the first failing asks when
+	// failing is set.
+	fails   error
+	failing int
+	asked   int
 	// before runs as the node is asked.
 	before func()
 }
@@ -790,7 +890,7 @@ func (p *capturePlane) RuntimeControl(ctx context.Context, c output.Capture) (*r
 	if p.before != nil {
 		p.before()
 	}
-	if p.fails != nil {
+	if p.fails != nil && (p.failing == 0 || p.asked <= p.failing) {
 		return nil, p.fails
 	}
 	return p.relocationPlane.RuntimeControl(ctx, c)
@@ -807,6 +907,7 @@ var _ = Describe("Running again a task with a Run result whose capture's node wa
 		author  atc.TaskPlan
 		plane   *capturePlane
 		starter *runs.ExecutionStarter
+		outputs *runs.OutputStarter
 		spec    runtime.ContainerSpec
 
 		gone   = fmt.Errorf("%w: output node spot-1 is gone", output.ErrNotFound)
@@ -888,8 +989,9 @@ var _ = Describe("Running again a task with a Run result whose capture's node wa
 		task := creation.Config.Jobs[0].PlanSequence[0].Config.(*atc.TaskStep)
 		author = atc.TaskPlan{Name: task.Name, TaskID: task.TaskID, RunResult: task.RunResult, Config: task.Config}
 		plane = &capturePlane{}
-		starter = &runs.ExecutionStarter{Conn: dbConn, Factory: runFactory, Source: plane,
-			Output: runs.NewOutputStarter(dbConn, runFactory, plane, time.Hour)}
+		outputs = runs.NewOutputStarter(dbConn, runFactory, plane, time.Hour)
+		outputs.Grace, outputs.Poll = 50*time.Millisecond, time.Millisecond
+		starter = &runs.ExecutionStarter{Conn: dbConn, Factory: runFactory, Source: plane, Output: outputs}
 		spec = runtime.ContainerSpec{
 			TeamID: defaultTeam.ID(), Type: db.ContainerTypeTask, Dir: "/tmp/build/author",
 			Outputs: runtime.OutputPaths{"change": "/tmp/build/author/change/"},
@@ -974,6 +1076,69 @@ var _ = Describe("Running again a task with a Run result whose capture's node wa
 		Expect(lost).To(BeFalse())
 	})
 
+	// An upgrade restarts the web and every artifact daemon at once. The web
+	// runs the plan again, and the task's node, which is there, refuses
+	// connections until its daemon listens. Its command had exited 0.
+	Context("when the Run recorded that its command succeeded and its node's daemon is restarting", func() {
+		BeforeEach(func() {
+			finish(admit(), 0)
+			plane.fails = connectionRefused
+		})
+
+		It("prepares the task once the node answers", func() {
+			plane.failing = 2
+
+			Expect(prepare()).To(Succeed())
+			Expect(plane.asked).To(Equal(3))
+		})
+
+		It("ends by the loss of the node, saying that its outcome is recorded, when the node does not answer within the grace", func() {
+			begun := time.Now()
+			err := prepare()
+			Expect(time.Since(begun)).To(BeNumerically(">=", outputs.Grace), "it gave up before the grace had passed")
+			interruption, lost := runtime.InterruptionOf(err)
+			Expect(lost).To(BeTrue(), "got %v", err)
+			Expect(interruption.Reason).To(Equal(runtime.InterruptionNodeLost))
+			recorded, ok := runtime.RecordedOutcomeOf(err)
+			Expect(ok).To(BeTrue(), "got %v", err)
+			Expect(recorded.ExitStatus).To(BeZero())
+			Expect(plane.asked).To(BeNumerically(">", 1), "a node that did not answer was asked once")
+		})
+
+		It("ends aborted when the step is cancelled while it waits to ask its node again", func() {
+			outputs.Grace, outputs.Poll = 10*time.Second, 2*time.Second
+			ctx = cancelledAsItIsAsked(ctx, &plane.before)
+
+			begun := time.Now()
+			err := prepare()
+			Expect(errors.Is(err, context.Canceled)).To(BeTrue(), "got %v", err)
+			Expect(err).To(MatchError(ContainSubstring("connection refused")))
+			_, lost := runtime.InterruptionOf(err)
+			Expect(lost).To(BeFalse(), "an aborted step was taken for a lost one")
+			Expect(time.Since(begun)).To(BeNumerically("<", 2*time.Second), "it waited out the poll")
+		})
+
+		// Production builds the output starter with neither set.
+		It("asks again every second for two minutes when neither its grace nor its poll is set", func() {
+			outputs.Grace, outputs.Poll = 0, 0
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithCancel(ctx)
+			time.AfterFunc(2500*time.Millisecond, cancel)
+			defer cancel()
+
+			err := prepare()
+			Expect(errors.Is(err, context.Canceled)).To(BeTrue(), "it gave up before two minutes had passed: %v", err)
+			Expect(plane.asked).To(BeElementOf(2, 3), "it did not ask once a second")
+		})
+	})
+
+	It("prepares a task for the first time once its node answers after refusing connections", func() {
+		plane.fails, plane.failing = connectionRefused, 1
+
+		Expect(prepare()).To(Succeed())
+		Expect(plane.asked).To(Equal(2))
+	})
+
 	It("errors for a reason of its own when the node answers and refuses", func() {
 		admit()
 		plane.fails = fmt.Errorf("the output plane refused admit with 409: %w", output.ErrConflict)
@@ -981,6 +1146,7 @@ var _ = Describe("Running again a task with a Run result whose capture's node wa
 		err := prepare()
 		Expect(err).To(MatchError(plane.fails))
 		Expect(exec.EndedOnLostExecutions(err)).To(BeFalse())
+		Expect(plane.asked).To(Equal(1), "a refusal was asked again")
 	})
 
 	// The capture is started and its node chosen before the Run admits the

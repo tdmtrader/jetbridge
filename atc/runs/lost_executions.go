@@ -326,3 +326,36 @@ func nodeNotAsked(err error) bool {
 	var transport *url.Error
 	return errors.As(err, &transport)
 }
+
+// askNode asks the node plane for an execution's control, and asks again,
+// every poll, while the ask reached no answer -- the connection was refused,
+// there was no route, nothing came back in time, the TLS handshake failed --
+// until the grace has passed. An upgrade restarts the web and every artifact
+// daemon at once, so a plan run again can ask a node whose daemon is not
+// listening yet, and one refused connection is not the loss of the node.
+// Asking again is safe: the node's Admit reconciles an admission it did not
+// answer, and a grant is a local signature. Any answer, a 503 or a refusal
+// included, and a node that is gone end the asking at once, and the last
+// answer is what the step meets. A step whose context ends while it waits
+// ends by its context, the node's last answer kept as text. Grace and poll
+// default to LostExecutionGrace and one second.
+func askNode(ctx context.Context, grace, poll time.Duration, ask func() (*runtime.ExecutionControl, error)) (*runtime.ExecutionControl, error) {
+	if grace == 0 {
+		grace = LostExecutionGrace
+	}
+	if poll == 0 {
+		poll = time.Second
+	}
+	deadline := time.Now().Add(grace)
+	for {
+		control, err := ask()
+		if !nodeNotAsked(err) || time.Now().After(deadline) {
+			return control, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, fmt.Errorf("%w; the node had not answered: %v", ctx.Err(), err)
+		case <-time.After(poll):
+		}
+	}
+}
