@@ -83,13 +83,14 @@ func (Codex) Version(ctx context.Context, run func(args ...string) ([]byte, erro
 const CatalogFile = "catalog.json"
 
 // Prepare derives the session's model catalog from the one bundled with the
-// pinned release, with every model's apply_patch tool and multi-agent tools
-// removed. Codex decides whether to offer its own file-edit tool, and the
-// tools that spawn and message other agents, from the selected model's
-// catalog entry, and no command-line setting turns them off; with the
-// derived catalog they are never offered, so Codex has no tool that writes
-// and runs one agent. A model the bundled catalog does not name fails the
-// session.
+// pinned release, with every model's apply_patch tool, multi-agent tools
+// and experimental tools removed. Codex decides whether to offer its own
+// file-edit tool from the selected model's catalog entry, and no
+// command-line setting turns it off; the entry also selects the tools that
+// spawn and message other agents, whatever the feature switches say, and
+// names further tools, such as ones that message a user. With the derived
+// catalog none is offered, so Codex has no tool that writes and runs one
+// agent. A model the bundled catalog does not name fails the session.
 func (Codex) Prepare(ctx context.Context, run func(args ...string) ([]byte, error), home string) error {
 	out, err := run("debug", "models", "--bundled")
 	if err != nil {
@@ -110,6 +111,7 @@ func (Codex) Prepare(ctx context.Context, run func(args ...string) ([]byte, erro
 		}
 		model["apply_patch_tool_type"] = json.RawMessage("null")
 		delete(model, "multi_agent_version")
+		model["experimental_supported_tools"] = json.RawMessage("[]")
 	}
 	data, err := json.Marshal(catalog)
 	if err != nil {
