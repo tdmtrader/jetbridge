@@ -189,6 +189,12 @@ func (Codex) Decode(line []byte) (Event, error) {
 		e.Item = kind
 	case ItemToolCall:
 		e.Item, e.Server, e.Tool = kind, event.Item.Server, event.Item.Tool
+	case "tool_call":
+		// Codex's own tools carry no server. exec is Code Mode's script
+		// runner; every other one stays outside the vocabulary.
+		if e.Item = ItemOther; event.Item.Tool == "exec" {
+			e.Item = ItemCodeMode
+		}
 	default:
 		e.Item = ItemOther
 	}

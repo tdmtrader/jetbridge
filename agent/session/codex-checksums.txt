@@ -4,3 +4,5 @@
 38d6eed0a9bd7c7aad9d038c9a9c3bad36edf669b9523aec4723abef11b3763a  codex-code-mode-host-x86_64-unknown-linux-musl.tar.gz
 284f2bc9c57035c21502ccbec64ffee0f3b10f869f84c639b2cfaf636c9bfb60  codex-aarch64-apple-darwin.tar.gz
 f5fc19594f8154963cb3f38eb9fd1f98c2f5288a6c7f2b3a6ae5b76aab0011ff  codex-x86_64-apple-darwin.tar.gz
+46ae079ac2362fe08aa1d9b54fc14e72c90f7986a7933665a67f1b1f963b7839  codex-code-mode-host-aarch64-apple-darwin.tar.gz
+3efffce96a5bfdea532ded936b0d626e82b999a6f51a9dd13e6cc7d8a5b6763d  codex-code-mode-host-x86_64-apple-darwin.tar.gz
