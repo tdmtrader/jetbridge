@@ -33,9 +33,10 @@ func HangarOutputComponentsForTest(cmd *RunCommand, dbConn db.DbConn) []Runnable
 }
 
 // HangarOutputDeleteComponentsForTest exports the constructor of the web's two
-// deleting passes. Building them opens the store clients, which make no call.
-func HangarOutputDeleteComponentsForTest(cmd *RunCommand) ([]RunnableComponent, error) {
-	return cmd.hangarOutputDeleteComponents(nil, nil)
+// deleting passes. Building them opens the store clients; a disk store's
+// clients probe its identity.
+func HangarOutputDeleteComponentsForTest(cmd *RunCommand, logger lager.Logger) ([]RunnableComponent, error) {
+	return cmd.hangarOutputDeleteComponents(logger, nil, nil)
 }
 
 // RunComponentsForTest exports the private runComponents method: the Run

@@ -206,7 +206,7 @@ func (cmd *RunCommand) backendComponents(
 	components = append(components, k8sComponents...)
 
 	components = append(components, cmd.hangarOutputComponents(dbConn)...)
-	deletes, err := cmd.hangarOutputDeleteComponents(dbConn, lockFactory)
+	deletes, err := cmd.hangarOutputDeleteComponents(logger, dbConn, lockFactory)
 	if err != nil {
 		return nil, err
 	}

@@ -2,7 +2,9 @@ package atccmd
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"time"
 
 	"code.cloudfoundry.org/lager/v3"
 
@@ -12,6 +14,7 @@ import (
 	"github.com/concourse/concourse/atc/db/lock"
 	"github.com/concourse/concourse/atc/hangaroutput"
 	"github.com/concourse/concourse/atc/hangaroutput/reclaim"
+	"github.com/concourse/concourse/hangar/objectstore"
 	"github.com/concourse/concourse/hangar/output"
 )
 
@@ -86,6 +89,40 @@ func (cmd *RunCommand) hangarOutputNamespace() (output.OutputNamespace, error) {
 	})
 }
 
+// outputStoreWait and outputStorePoll are how long, and how often, the web
+// opens the output store again at startup. They are variables only so that a
+// test can shorten them.
+var outputStoreWait, outputStorePoll = time.Minute, time.Second
+
+// openOutputStore opens the output store, and opens it again every interval,
+// for up to wait, while the failure is the infrastructure's. An upgrade
+// restarts the web and the store at once, and the web must not exit on the
+// one probe a restarting store refused. A store that cannot be reached for
+// any reason -- a wrong CA or host name as much as a restart -- is tried for
+// the whole wait, so each failed open is logged with its error. A store that
+// answers and refuses (a wrong credential, a store ID mismatch) fails at once,
+// as does a configuration the clients refuse before they ask.
+//
+// It is generic over what reclaim.OpenStore opens so that this package, which
+// must not link the reclaimer role (output_plane_architecture_test.go), does
+// not name it.
+func openOutputStore[L, D any](
+	logger lager.Logger,
+	open func(context.Context, reclaim.StoreConfig, output.OutputNamespace) (L, D, func() error, error),
+	config reclaim.StoreConfig, namespace output.OutputNamespace,
+	wait, interval time.Duration,
+) (L, D, func() error, error) {
+	deadline := time.Now().Add(wait)
+	for {
+		lister, deletes, closeStore, err := open(context.Background(), config, namespace)
+		if !errors.Is(err, objectstore.ErrInfrastructure) || time.Now().After(deadline) {
+			return lister, deletes, closeStore, err
+		}
+		logger.Error("opening-output-store-again", err, lager.Data{"until": deadline})
+		time.Sleep(interval)
+	}
+}
+
 // hangarOutputDeleteComponents are the web's two deleting passes over the
 // output namespace: hangar_reclaim (an unclaimed generation is deleted and
 // stamped reclaimed) and hangar_orphan_sweep. Both run under one advisory lock
@@ -95,7 +132,7 @@ func (cmd *RunCommand) hangarOutputNamespace() (output.OutputNamespace, error) {
 // They run whenever an output bucket is configured, in service or not: a
 // drained plane still reclaims what its consumers release, and the sweep
 // still collects what a crash left behind.
-func (cmd *RunCommand) hangarOutputDeleteComponents(dbConn db.DbConn, locker lock.LockFactory) ([]RunnableComponent, error) {
+func (cmd *RunCommand) hangarOutputDeleteComponents(logger lager.Logger, dbConn db.DbConn, locker lock.LockFactory) ([]RunnableComponent, error) {
 	if !cmd.Kubernetes.OutputPlaneEnabled || cmd.Kubernetes.OutputBucket == "" {
 		return nil, nil
 	}
@@ -106,7 +143,7 @@ func (cmd *RunCommand) hangarOutputDeleteComponents(dbConn db.DbConn, locker loc
 	if err != nil {
 		return nil, fmt.Errorf("deriving the output namespace: %w", err)
 	}
-	lister, deletes, closeStore, err := reclaim.OpenStore(context.Background(), reclaim.StoreConfig{
+	lister, deletes, closeStore, err := openOutputStore(logger, reclaim.OpenStore, reclaim.StoreConfig{
 		Store:           cmd.Kubernetes.OutputStore,
 		Endpoint:        cmd.Kubernetes.OutputEndpoint,
 		StoreID:         cmd.Kubernetes.OutputStoreID,
@@ -114,7 +151,7 @@ func (cmd *RunCommand) hangarOutputDeleteComponents(dbConn db.DbConn, locker loc
 		Timeout:         cmd.Kubernetes.OutputDeleteTimeout,
 		ListTokenFile:   cmd.Kubernetes.OutputListTokenFile,
 		DeleteTokenFile: cmd.Kubernetes.OutputDeleteTokenFile,
-	}, namespace)
+	}, namespace, outputStoreWait, outputStorePoll)
 	if err != nil {
 		return nil, fmt.Errorf("opening the output store: %w", err)
 	}
