@@ -35,6 +35,7 @@ func TestReviewCodexCommandIsUnchanged(t *testing.T) {
 		`features.multi_agent=false`, `features.js_repl=false`,
 		`features.apps=false`, `features.plugins=false`, `features.remote_plugin=false`,
 		`features.multi_agent_v2=false`, `features.memories=false`, `features.skip_host_skill_discovery=true`,
+		`features.image_generation=false`, `features.view_image=false`, `features.goals=false`, `features.sleep_tool=false`,
 		`suppress_unstable_features_warning=true`,
 		`features.skill_mcp_dependency_install=false`, `shell_environment_policy.inherit="none"`,
 		`mcp_servers.review_input.command="/usr/local/bin/jb-review-worker"`,
