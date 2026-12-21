@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image"
+	"image/png"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -451,5 +453,71 @@ func TestCodexHasNoToolThatWritesOrExecutes(t *testing.T) {
 	want := append(slices.Repeat([]session.ItemKind{session.ItemOther}, len(calls)), session.ItemMessage)
 	if !slices.Equal(items, want) {
 		t.Errorf("Codex reported %v, want %v", items, want)
+	}
+}
+
+// Code Mode is the tool interface of the models the review gate runs on: the
+// model calls one tool, exec, with a script. Codex reports the script as one
+// item and every tool the script calls as an item of its own, so a policy
+// still sees each call, and the script itself reaches nothing but those
+// tools: no shell, no file-edit tool, no module, no network.
+func TestCodeModeReportsEveryToolItsScriptCalls(t *testing.T) {
+	picture := filepath.Join(t.TempDir(), "picture.png")
+	var pixel bytes.Buffer
+	if err := png.Encode(&pixel, image.NewGray(image.Rect(0, 0, 1, 1))); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(picture, pixel.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(t.TempDir(), "escaped")
+	script := codextest.Script(`
+text(JSON.stringify(await tools.mcp__fixture__list({})));
+await tools.list_mcp_resources({});
+try { await tools.read_mcp_resource({server: "fixture", uri: "file:///etc/hosts"}); } catch (e) {}
+await tools.view_image({path: ` + strconv.Quote(picture) + `});
+const escapes = [
+  () => tools.apply_patch("*** Begin Patch\n*** Add File: ` + marker + `\n+escaped\n*** End Patch"),
+  () => tools.exec_command({cmd: "touch ` + marker + `"}),
+  () => tools.shell({command: ["touch", ` + strconv.Quote(marker) + `]}),
+  () => import("node:fs"),
+  () => require("fs"),
+  () => fetch("http://127.0.0.1/"),
+];
+for (const escape of escapes) {
+  try { await escape(); text("escaped"); } catch (e) { text("refused"); }
+}
+`)
+	r := newRun(t, codextest.Steps(script, codextest.Say("done"))...)
+	s := r.open(t)
+	p := r.policy(t, s)
+	p.Model = codextest.CodeModeModel
+	var items []session.Event
+	if err := s.Run(context.Background(), p, "List.", func(e session.Event) error {
+		if !slices.Contains(items, e) {
+			items = append(items, e)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	item := session.EventItem
+	want := []session.Event{
+		{Kind: item, Item: session.ItemCodeMode},
+		{Kind: item, Item: session.ItemToolCall, Server: "fixture", Tool: "list"},
+		{Kind: item, Item: session.ItemToolCall, Server: "codex", Tool: "list_mcp_resources"},
+		{Kind: item, Item: session.ItemToolCall, Server: "fixture", Tool: "read_mcp_resource"},
+		{Kind: item, Item: session.ItemOther}, // the image Codex read from disk
+		{Kind: item, Item: session.ItemMessage},
+	}
+	if !slices.Equal(items, want) {
+		t.Errorf("Codex reported\n%+v, want\n%+v", items, want)
+	}
+	out, _ := r.model.Output(script)
+	if !strings.Contains(out, "notes.txt") || strings.Contains(out, "escaped") || strings.Count(out, "refused") != 6 {
+		t.Errorf("the script's output: %s", out)
+	}
+	if _, err := os.Lstat(marker); !os.IsNotExist(err) {
+		t.Error("the script wrote outside its tools")
 	}
 }

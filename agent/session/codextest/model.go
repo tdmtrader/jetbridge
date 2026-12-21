@@ -92,6 +92,18 @@ func Patch(patch string) Item {
 	return Item{"type": "custom_tool_call", "call_id": callID(), "name": "apply_patch", "input": patch}
 }
 
+// CodeModeModel is a model whose catalog entry makes Code Mode its tool
+// interface, as the models the landing queue's review gate runs on do: the
+// model calls one tool, exec, with a script that calls the others.
+const CodeModeModel = "gpt-6.3-astra"
+
+// Script calls Code Mode's exec with a JavaScript source, in which each
+// offered tool is a method of `tools` (an MCP tool is mcp__<server>__<tool>)
+// and text() adds to the output returned to the model.
+func Script(js string) Item {
+	return Item{"type": "custom_tool_call", "call_id": callID(), "name": "exec", "input": js}
+}
+
 // Fail ends the turn the way the backend reports a refused request, such as
 // a subscription whose plan does not include the model (usage_not_included).
 // Nothing after it in the turn is sent.

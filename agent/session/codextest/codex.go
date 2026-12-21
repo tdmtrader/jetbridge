@@ -55,14 +55,15 @@ var provisioned struct {
 }
 
 // Binary returns the absolute path of the pinned Codex executable for this
-// platform. The release tarball is downloaded at most once per cache and its
-// SHA-256 checked against the pin every time a test process first asks.
+// platform, with the release's Code Mode host beside it. Each release
+// tarball is downloaded at most once per cache and its SHA-256 checked
+// against the pin every time a test process first asks.
 func Binary(t testing.TB) string {
 	t.Helper()
 	provisioned.once.Do(func() { provisioned.path, provisioned.err = provision() })
 	if provisioned.err != nil {
 		t.Fatalf("cannot provision the pinned Codex %s: %v\n"+
-			"These tests run the real provider. Allow access to github.com, or put the release tarball in $%s.",
+			"These tests run the real provider. Allow access to github.com, or put the release tarballs in $%s.",
 			session.CodexVersion(), provisioned.err, CacheVariable)
 	}
 	return provisioned.path
@@ -95,10 +96,6 @@ func provision() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	want, ok := session.CodexChecksum(asset)
-	if !ok {
-		return "", fmt.Errorf("agent/session/codex-checksums.txt pins no digest for %s", asset)
-	}
 	dir := os.Getenv(CacheVariable)
 	if dir == "" {
 		base, err := os.UserCacheDir()
@@ -121,21 +118,47 @@ func provision() (string, error) {
 		return "", err
 	}
 	defer unlock()
-	tarball := filepath.Join(dir, asset)
+	tarball, want, err := verified(dir, asset)
+	if err != nil {
+		return "", err
+	}
+	// The executables are extracted again, by every test process, from the
+	// tarballs that just matched their pins: an executable left in the cache
+	// is never trusted on its own.
+	binary := filepath.Join(dir, want[:16], "codex")
+	if err := extract(tarball, strings.TrimSuffix(asset, ".tar.gz"), binary); err != nil {
+		return "", err
+	}
+	// Codex starts the Code Mode host from beside its own executable.
+	host := strings.Replace(asset, "codex-", codeModeHost+"-", 1)
+	if tarball, _, err = verified(dir, host); err != nil {
+		return "", err
+	}
+	return binary, extract(tarball, strings.TrimSuffix(host, ".tar.gz"), filepath.Join(filepath.Dir(binary), codeModeHost))
+}
+
+// codeModeHost is the release's companion executable that runs Code Mode
+// scripts, the tool interface of the models in CodeModeModel's family.
+const codeModeHost = "codex-code-mode-host"
+
+// verified returns the pinned release's asset in dir, downloaded unless the
+// copy already there matches its pinned digest, which it also returns.
+func verified(dir, asset string) (tarball, want string, err error) {
+	want, ok := session.CodexChecksum(asset)
+	if !ok {
+		return "", "", fmt.Errorf("agent/session/codex-checksums.txt pins no digest for %s", asset)
+	}
+	tarball = filepath.Join(dir, asset)
 	if sum, err := digest(tarball); err != nil || sum != want {
 		if err := download(releaseURL+session.CodexVersion()+"/"+asset, tarball); err != nil {
-			return "", err
+			return "", "", err
 		}
 	}
 	if sum, err := digest(tarball); err != nil || sum != want {
 		os.Remove(tarball)
-		return "", fmt.Errorf("%s does not match its pinned digest %s (got %s, %v)", asset, want, sum, err)
+		return "", "", fmt.Errorf("%s does not match its pinned digest %s (got %s, %v)", asset, want, sum, err)
 	}
-	// The executable is extracted again, by every test process, from the
-	// tarball that just matched the pin: an executable left in the cache is
-	// never trusted on its own.
-	binary := filepath.Join(dir, want[:16], "codex")
-	return binary, extract(tarball, strings.TrimSuffix(asset, ".tar.gz"), binary)
+	return tarball, want, nil
 }
 
 func digest(path string) (string, error) {

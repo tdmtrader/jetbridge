@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"image"
+	"image/png"
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -44,6 +47,11 @@ type review struct {
 // Codex answering to a model scripted by turns. It checks what holds after
 // every review: the session is gone and no credential reached the report.
 func runReview(t *testing.T, turns ...codextest.Turn) (*review, *Report, error) {
+	t.Helper()
+	return runReviewOn(t, model, turns...)
+}
+
+func runReviewOn(t *testing.T, model string, turns ...codextest.Turn) (*review, *Report, error) {
 	t.Helper()
 	r := &review{bundle: captureTest(t), runtime: t.TempDir(), output: filepath.Join(t.TempDir(), "report"), model: codextest.NewModel(t, turns...)}
 	report, err := runInRuntime(context.Background(), WorkerOptions{Input: r.bundle.Dir, Output: r.output, RuntimeDir: r.runtime,
@@ -101,6 +109,45 @@ func TestReviewSessionPublishesTheModelsAssessment(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+		})
+	}
+}
+
+// The review gate's models inspect through Code Mode: a script calls the
+// review_input tools. The worker accepts the script and still judges every
+// call it makes, so a script that reads the bundle is reviewed as before and
+// one that calls anything else publishes nothing.
+func TestReviewSessionInspectsThroughCodeMode(t *testing.T) {
+	read := codextest.Script(`text(JSON.stringify(await tools.mcp__review_input__read({path: "change.diff"})));`)
+	r, report, err := runReviewOn(t, codextest.CodeModeModel, codextest.Steps(read, codextest.Say(assessment(t, true)))...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out, _ := r.model.Output(read); !strings.Contains(out, "return s[1]") {
+		t.Fatalf("the reader did not serve change.diff: %q", out)
+	}
+	if report.Verdict != "no_findings" || report.Provenance.ModelRequested != codextest.CodeModeModel {
+		t.Fatalf("report %+v", report)
+	}
+	picture := filepath.Join(t.TempDir(), "picture.png")
+	var pixel bytes.Buffer
+	if err := png.Encode(&pixel, image.NewGray(image.Rect(0, 0, 1, 1))); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(picture, pixel.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for name, script := range map[string]string{
+		"Codex's own MCP tool":      `await tools.list_mcp_resources({});`,
+		"the server's resources":    `try { await tools.read_mcp_resource({server: "review_input", uri: "file:///etc/hosts"}); } catch (e) {}`,
+		"a file outside the bundle": `await tools.view_image({path: ` + strconv.Quote(picture) + `});`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			r, _, err := runReviewOn(t, codextest.CodeModeModel, codextest.Steps(codextest.Script(script), codextest.Say(assessment(t, true)))...)
+			if err == nil || !strings.Contains(err.Error(), "outside the inspection policy") {
+				t.Fatalf("got %v, want a refusal", err)
+			}
+			r.unpublished(t)
 		})
 	}
 }

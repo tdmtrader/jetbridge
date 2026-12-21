@@ -142,11 +142,12 @@ func reviewSession(ctx context.Context, opts WorkerOptions, bundle *Bundle, pare
 
 // reviewItem keeps the inspection vocabulary closed: a newly introduced tool
 // needs an explicit review before this inspection-only worker accepts it.
-// Any other item fails the run: the provider's process group is killed and no
-// report is published.
+// A Code Mode script is accepted because each tool it calls is judged here
+// as an item of its own. Any other item fails the run: the provider's
+// process group is killed and no report is published.
 func reviewItem(e session.Event) error {
 	switch e.Item {
-	case session.ItemReasoning, session.ItemMessage, session.ItemTodo:
+	case session.ItemReasoning, session.ItemMessage, session.ItemTodo, session.ItemCodeMode:
 		return nil
 	case session.ItemToolCall:
 		if e.Server == "review_input" && (e.Tool == "list" || e.Tool == "read" || e.Tool == "search") {

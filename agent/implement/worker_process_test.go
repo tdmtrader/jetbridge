@@ -35,8 +35,10 @@ const done = `{"summary":"Return the first byte and cover it with a test.","comp
 
 type implementation struct {
 	runtime, output string
-	model           *codextest.Model
-	opts            WorkerOptions
+	// codeMode runs the session on a model whose tool interface is Code Mode.
+	codeMode bool
+	model    *codextest.Model
+	opts     WorkerOptions
 }
 
 func newImplementation(t *testing.T, turns ...codextest.Turn) *implementation {
@@ -50,6 +52,10 @@ func newImplementation(t *testing.T, turns ...codextest.Turn) *implementation {
 func (r *implementation) run(t *testing.T, s *Snapshot) (*Summary, error) {
 	t.Helper()
 	run := 11
+	model := model
+	if r.codeMode {
+		model = codextest.CodeModeModel
+	}
 	r.opts = WorkerOptions{Input: s.Dir, Output: r.output, RuntimeDir: r.runtime, Codex: codextest.Launcher(t, r.model),
 		ToolsCommand: codextest.Worker(t), Model: model, RunID: &run, Auth: io.NopCloser(bytes.NewReader(codextest.Auth())), Timeout: time.Minute}
 	summary, err := runInRuntime(context.Background(), r.opts)
@@ -105,6 +111,37 @@ func TestImplementSessionPublishesTheModelsEdit(t *testing.T) {
 	r.opts.Codex, r.opts.Auth = codextest.Launcher(t, again), io.NopCloser(bytes.NewReader(codextest.Auth()))
 	if _, err := runInRuntime(context.Background(), r.opts); err == nil {
 		t.Fatal("overwrote a published change")
+	}
+}
+
+// A model whose tool interface is Code Mode edits through a script that
+// calls the workspace tools. The worker accepts the script and still judges
+// every call it makes: the edit is published, and a script that also calls
+// a tool outside the workspace server's publishes nothing.
+func TestImplementSessionEditsThroughCodeMode(t *testing.T) {
+	edit := `await tools.mcp__` + workspaceServer + `__replace({path: "parser.go", old: "return s[1]", new: "return s[0]"});`
+	repo, s := snapshotFixture(t)
+	r := newImplementation(t, codextest.Steps(codextest.Script(edit), codextest.Say(done))...)
+	r.codeMode = true
+	if _, err := r.run(t, s); err != nil {
+		t.Fatal(err)
+	}
+	applied, err := Apply(context.Background(), ApplyOptions{Repo: repo, ResultDir: r.output})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := gitTest(t, repo, "diff", "--name-status", s.Manifest.BaseCommit, applied.Commit); got != "M\tparser.go" {
+		t.Fatalf("applied change:\n%s", got)
+	}
+
+	_, s = snapshotFixture(t)
+	r = newImplementation(t, codextest.Steps(codextest.Script(edit+"\nawait tools.list_mcp_resources({});"), codextest.Say(done))...)
+	r.codeMode = true
+	if _, err := r.run(t, s); err == nil || !strings.Contains(err.Error(), "outside the edit-only policy") {
+		t.Fatalf("got %v, want a refusal", err)
+	}
+	if _, err := os.Lstat(r.output); !os.IsNotExist(err) {
+		t.Fatal("a refused session published a change")
 	}
 }
 

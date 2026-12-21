@@ -14,8 +14,10 @@ import (
 // release version, so no download is ever trusted unverified.
 func TestEveryProvisionedPlatformIsPinned(t *testing.T) {
 	for _, triple := range []string{"aarch64-apple-darwin", "x86_64-apple-darwin", "aarch64-unknown-linux-musl", "x86_64-unknown-linux-musl"} {
-		if sum, ok := session.CodexChecksum("codex-" + triple + ".tar.gz"); !ok || len(sum) != 64 {
-			t.Errorf("%s has no pinned digest", triple)
+		for _, binary := range []string{"codex", codeModeHost} {
+			if sum, ok := session.CodexChecksum(binary + "-" + triple + ".tar.gz"); !ok || len(sum) != 64 {
+				t.Errorf("%s for %s has no pinned digest", binary, triple)
+			}
 		}
 	}
 }
@@ -41,10 +43,7 @@ func TestProvisionRestoresThePinnedExecutable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tarball, err := os.ReadFile(filepath.Join(filepath.Dir(filepath.Dir(Binary(t))), asset))
-	if err != nil {
-		t.Fatal(err)
-	}
+	cache := filepath.Dir(filepath.Dir(Binary(t)))
 	root, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -52,8 +51,14 @@ func TestProvisionRestoresThePinnedExecutable(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(root, "cache"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(root, "cache", asset), tarball, 0o644); err != nil {
-		t.Fatal(err)
+	for _, name := range []string{asset, strings.Replace(asset, "codex-", codeModeHost+"-", 1)} {
+		tarball, err := os.ReadFile(filepath.Join(cache, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, "cache", name), tarball, 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
 	t.Chdir(root)
 	t.Setenv(CacheVariable, "cache")
