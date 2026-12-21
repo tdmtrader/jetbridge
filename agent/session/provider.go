@@ -80,9 +80,12 @@ const (
 	ItemTodo      ItemKind = "todo_list"
 	ItemToolCall  ItemKind = "mcp_tool_call"
 	ItemError     ItemKind = "error"
-	// ItemCodeMode is a script the model ran through the provider's Code Mode,
-	// the tool interface of some models. The script reaches nothing but the
-	// tools the model is offered, and each tool it calls is an item of its own.
+	// ItemCodeMode is a script the model ran, or waited on, through the
+	// provider's Code Mode, the tool interface of some models. A script
+	// computes and calls tools, nothing else. Each call it makes to a tool
+	// server is an item of its own, which may arrive after the script's.
+	// The provider's own tools a script can still call tell the time or ask
+	// a user who is not there, and are not reported.
 	ItemCodeMode ItemKind = "code_mode"
 	// ItemOther is any item the provider emitted that no policy has reviewed,
 	// such as command execution or web search. Every policy refuses it.

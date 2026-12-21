@@ -4,12 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"image"
-	"image/png"
 	"io"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -129,18 +126,9 @@ func TestReviewSessionInspectsThroughCodeMode(t *testing.T) {
 	if report.Verdict != "no_findings" || report.Provenance.ModelRequested != codextest.CodeModeModel {
 		t.Fatalf("report %+v", report)
 	}
-	picture := filepath.Join(t.TempDir(), "picture.png")
-	var pixel bytes.Buffer
-	if err := png.Encode(&pixel, image.NewGray(image.Rect(0, 0, 1, 1))); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(picture, pixel.Bytes(), 0o600); err != nil {
-		t.Fatal(err)
-	}
 	for name, script := range map[string]string{
-		"Codex's own MCP tool":      `await tools.list_mcp_resources({});`,
-		"the server's resources":    `try { await tools.read_mcp_resource({server: "review_input", uri: "file:///etc/hosts"}); } catch (e) {}`,
-		"a file outside the bundle": `await tools.view_image({path: ` + strconv.Quote(picture) + `});`,
+		"Codex's own MCP tool":   `await tools.list_mcp_resources({});`,
+		"the server's resources": `try { await tools.read_mcp_resource({server: "review_input", uri: "file:///etc/hosts"}); } catch (e) {}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			r, _, err := runReviewOn(t, codextest.CodeModeModel, codextest.Steps(codextest.Script(script), codextest.Say(assessment(t, true)))...)

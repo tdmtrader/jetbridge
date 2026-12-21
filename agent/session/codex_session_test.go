@@ -6,8 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"image"
-	"image/png"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -359,9 +357,9 @@ func addFile(path, line string) string {
 }
 
 // Open derives the session's model catalog from the one the pinned release
-// bundles: every model, with its file-edit tool removed and nothing else
-// changed.
-func TestOpenDerivesACatalogWithoutTheEditTool(t *testing.T) {
+// bundles: every model, with its file-edit tool and its multi-agent tools
+// removed and nothing else changed.
+func TestOpenDerivesACatalogWithoutTheEditOrAgentTools(t *testing.T) {
 	r := newRun(t)
 	s := r.open(t)
 	derived, err := os.ReadFile(filepath.Join(s.Home, session.CatalogFile))
@@ -380,10 +378,14 @@ func TestOpenDerivesACatalogWithoutTheEditTool(t *testing.T) {
 		if v, ok := m["apply_patch_tool_type"]; !ok || v != nil {
 			t.Errorf("%v still offers apply_patch: %v", m["slug"], v)
 		}
+		if v, ok := m["multi_agent_version"]; ok {
+			t.Errorf("%v still offers multi-agent tools: %v", m["slug"], v)
+		}
 		want.Models[i]["apply_patch_tool_type"] = nil
+		delete(want.Models[i], "multi_agent_version")
 	}
 	if a, b := fmt.Sprint(want.Models), fmt.Sprint(got.Models); a != b {
-		t.Error("the derived catalog changed more than the file-edit tool")
+		t.Error("the derived catalog changed more than the file-edit and multi-agent tools")
 	}
 }
 
@@ -457,29 +459,29 @@ func TestCodexHasNoToolThatWritesOrExecutes(t *testing.T) {
 }
 
 // Code Mode is the tool interface of the models the review gate runs on: the
-// model calls one tool, exec, with a script. Codex reports the script as one
-// item and every tool the script calls as an item of its own, so a policy
-// still sees each call, and the script itself reaches nothing but those
-// tools: no shell, no file-edit tool, no module, no network.
-func TestCodeModeReportsEveryToolItsScriptCalls(t *testing.T) {
-	picture := filepath.Join(t.TempDir(), "picture.png")
-	var pixel bytes.Buffer
-	if err := png.Encode(&pixel, image.NewGray(image.Rect(0, 0, 1, 1))); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(picture, pixel.Bytes(), 0o600); err != nil {
-		t.Fatal(err)
-	}
+// model is offered one tool, exec, that runs a script, and wait for a script
+// still running. This pins everything a script can reach on the pinned
+// release: the policy's tool server, each call to which Codex reports as an
+// item of its own, Codex's MCP resource tools, reported the same way, and
+// two tools it does not report, one that tells the time and one that asks a
+// user who is not there. A script has no shell, file-edit tool, image tool,
+// module or network.
+func TestCodeModeReportsEveryToolServerCallAScriptMakes(t *testing.T) {
 	marker := filepath.Join(t.TempDir(), "escaped")
 	script := codextest.Script(`
+text(JSON.stringify(ALL_TOOLS.map(t => t.name).sort()));
 text(JSON.stringify(await tools.mcp__fixture__list({})));
 await tools.list_mcp_resources({});
 try { await tools.read_mcp_resource({server: "fixture", uri: "file:///etc/hosts"}); } catch (e) {}
-await tools.view_image({path: ` + strconv.Quote(picture) + `});
+text("time " + JSON.stringify(await tools.clock__curr_time({})));
+try { await tools.message_user__request_user_input({questions: []}); text("asked"); } catch (e) { text("nobody to ask"); }
 const escapes = [
   () => tools.apply_patch("*** Begin Patch\n*** Add File: ` + marker + `\n+escaped\n*** End Patch"),
   () => tools.exec_command({cmd: "touch ` + marker + `"}),
   () => tools.shell({command: ["touch", ` + strconv.Quote(marker) + `]}),
+  () => tools.view_image({path: "/etc/hosts"}),
+  () => tools.image_gen__imagegen({prompt: "a marker"}),
+  () => tools.spawn_agent({task_name: "t", message: "m"}),
   () => import("node:fs"),
   () => require("fs"),
   () => fetch("http://127.0.0.1/"),
@@ -493,31 +495,68 @@ for (const escape of escapes) {
 	p := r.policy(t, s)
 	p.Model = codextest.CodeModeModel
 	var items []session.Event
-	if err := s.Run(context.Background(), p, "List.", func(e session.Event) error {
-		if !slices.Contains(items, e) {
-			items = append(items, e)
-		}
-		return nil
-	}); err != nil {
+	if err := s.Run(context.Background(), p, "List.", func(e session.Event) error { items = append(items, e); return nil }); err != nil {
 		t.Fatal(err)
 	}
-	item := session.EventItem
-	want := []session.Event{
-		{Kind: item, Item: session.ItemCodeMode},
-		{Kind: item, Item: session.ItemToolCall, Server: "fixture", Tool: "list"},
-		{Kind: item, Item: session.ItemToolCall, Server: "codex", Tool: "list_mcp_resources"},
-		{Kind: item, Item: session.ItemToolCall, Server: "fixture", Tool: "read_mcp_resource"},
-		{Kind: item, Item: session.ItemOther}, // the image Codex read from disk
-		{Kind: item, Item: session.ItemMessage},
-	}
-	if !slices.Equal(items, want) {
-		t.Errorf("Codex reported\n%+v, want\n%+v", items, want)
+	offered := r.model.Requests()[0].Offered()
+	slices.Sort(offered)
+	if want := []string{"exec", "request_user_input_async", "send_message_to_user_async", "wait"}; !slices.Equal(offered, want) {
+		t.Errorf("Codex offered %v, want %v", offered, want)
 	}
 	out, _ := r.model.Output(script)
-	if !strings.Contains(out, "notes.txt") || strings.Contains(out, "escaped") || strings.Count(out, "refused") != 6 {
-		t.Errorf("the script's output: %s", out)
+	reach := `["clock__curr_time","list_mcp_resource_templates","list_mcp_resources","mcp__fixture__list","mcp__fixture__read","mcp__fixture__search","message_user__request_user_input","read_mcp_resource"]`
+	if !strings.Contains(out, reach) {
+		t.Errorf("a script reaches other tools than %s:\n%s", reach, out)
+	}
+	if !strings.Contains(out, "notes.txt") || !strings.Contains(out, "time {") || !strings.Contains(out, "nobody to ask") ||
+		strings.Contains(out, "escaped") || strings.Count(out, "refused") != 9 {
+		t.Errorf("the script's output:\n%s", out)
 	}
 	if _, err := os.Lstat(marker); !os.IsNotExist(err) {
 		t.Error("the script wrote outside its tools")
+	}
+	item := session.EventItem
+	script1 := session.Event{Kind: item, Item: session.ItemCodeMode}
+	call := func(server, tool string) session.Event {
+		return session.Event{Kind: item, Item: session.ItemToolCall, Server: server, Tool: tool}
+	}
+	// Started and completed, in the order the script called them.
+	want := []session.Event{script1,
+		call("fixture", "list"), call("fixture", "list"),
+		call("codex", "list_mcp_resources"), call("codex", "list_mcp_resources"),
+		call("fixture", "read_mcp_resource"), call("fixture", "read_mcp_resource"),
+		script1, {Kind: item, Item: session.ItemMessage}}
+	if !slices.Equal(items, want) {
+		t.Errorf("Codex reported\n%+v, want\n%+v", items, want)
+	}
+}
+
+// A script still running when exec's time is up goes on running: exec
+// returns, the model waits on it, and a tool call the script makes then is
+// reported after the script's own item completed.
+func TestCodeModeReportsACallMadeAfterItsScriptYielded(t *testing.T) {
+	script := codextest.Script("// @exec: {\"yield_time_ms\": 200}\nawait new Promise(r => setTimeout(r, 1500));\ntext(JSON.stringify(await tools.mcp__fixture__list({})));\n")
+	var wait codextest.Item
+	r := newRun(t, codextest.Steps(script)[0], func(req codextest.Request) []codextest.Item {
+		if out, _ := req.Output(script); !strings.Contains(out, "Script running with cell ID 1") {
+			t.Errorf("the script did not yield: %s", out)
+		}
+		wait = codextest.FunctionCall("wait", map[string]any{"cell_id": "1", "yield_time_ms": 10000})
+		return []codextest.Item{wait}
+	}, codextest.Steps(codextest.Say("done"))[0])
+	s := r.open(t)
+	p := r.policy(t, s)
+	p.Model = codextest.CodeModeModel
+	var items []session.Event
+	if err := s.Run(context.Background(), p, "List.", func(e session.Event) error { items = append(items, e); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if out, _ := r.model.Output(wait); !strings.Contains(out, "notes.txt") {
+		t.Errorf("wait returned %s", out)
+	}
+	item := session.EventItem
+	mode, list := session.Event{Kind: item, Item: session.ItemCodeMode}, session.Event{Kind: item, Item: session.ItemToolCall, Server: "fixture", Tool: "list"}
+	if want := []session.Event{mode, mode, list, list, mode, {Kind: item, Item: session.ItemMessage}}; !slices.Equal(items, want) {
+		t.Errorf("Codex reported\n%+v, want\n%+v", items, want)
 	}
 }

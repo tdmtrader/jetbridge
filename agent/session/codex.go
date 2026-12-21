@@ -83,11 +83,13 @@ func (Codex) Version(ctx context.Context, run func(args ...string) ([]byte, erro
 const CatalogFile = "catalog.json"
 
 // Prepare derives the session's model catalog from the one bundled with the
-// pinned release, with every model's apply_patch tool removed. Codex decides
-// whether to offer its own file-edit tool from the selected model's catalog
-// entry, and no command-line setting turns it off; with the derived catalog
-// it is never offered, so Codex has no tool that writes. A model the bundled
-// catalog does not name fails the session.
+// pinned release, with every model's apply_patch tool and multi-agent tools
+// removed. Codex decides whether to offer its own file-edit tool, and the
+// tools that spawn and message other agents, from the selected model's
+// catalog entry, and no command-line setting turns them off; with the
+// derived catalog they are never offered, so Codex has no tool that writes
+// and runs one agent. A model the bundled catalog does not name fails the
+// session.
 func (Codex) Prepare(ctx context.Context, run func(args ...string) ([]byte, error), home string) error {
 	out, err := run("debug", "models", "--bundled")
 	if err != nil {
@@ -107,6 +109,7 @@ func (Codex) Prepare(ctx context.Context, run func(args ...string) ([]byte, erro
 			return errors.New("the pinned Codex model catalog has an unexpected shape")
 		}
 		model["apply_patch_tool_type"] = json.RawMessage("null")
+		delete(model, "multi_agent_version")
 	}
 	data, err := json.Marshal(catalog)
 	if err != nil {
@@ -117,8 +120,8 @@ func (Codex) Prepare(ctx context.Context, run func(args ...string) ([]byte, erro
 
 // Command removes every capability except the policy's private tool server:
 // a read-only sandbox, the derived catalog in home that offers no file-edit
-// tool, and shell, unified exec, JS, web search, plugins, memories and
-// network off.
+// tool, and shell, unified exec, JS, web search, plugins, memories, image
+// generation and viewing, goals, sleep and network off.
 func (Codex) Command(p Policy, home string) []string {
 	args := []string{"exec", "--ignore-user-config", "--ignore-rules", "--strict-config", "--ephemeral", "--skip-git-repo-check", "--sandbox", "read-only", "--color", "never", "--json", "--model", p.Model, "--cd", p.WorkDir}
 	if p.OutputSchema != "" {
@@ -138,6 +141,7 @@ func (Codex) Command(p Policy, home string) []string {
 		`features.multi_agent=false`, `features.js_repl=false`,
 		`features.apps=false`, `features.plugins=false`, `features.remote_plugin=false`,
 		`features.multi_agent_v2=false`, `features.memories=false`, `features.skip_host_skill_discovery=true`,
+		`features.image_generation=false`, `features.view_image=false`, `features.goals=false`, `features.sleep_tool=false`,
 		`suppress_unstable_features_warning=true`,
 		`features.skill_mcp_dependency_install=false`, `shell_environment_policy.inherit="none"`,
 	}
@@ -190,9 +194,10 @@ func (Codex) Decode(line []byte) (Event, error) {
 	case ItemToolCall:
 		e.Item, e.Server, e.Tool = kind, event.Item.Server, event.Item.Tool
 	case "tool_call":
-		// Codex's own tools carry no server. exec is Code Mode's script
-		// runner; every other one stays outside the vocabulary.
-		if e.Item = ItemOther; event.Item.Tool == "exec" {
+		// Codex's own tools carry no server. exec runs a Code Mode script
+		// and wait collects one still running when exec returned; every
+		// other one stays outside the vocabulary.
+		if e.Item = ItemOther; event.Item.Tool == "exec" || event.Item.Tool == "wait" {
 			e.Item = ItemCodeMode
 		}
 	default:

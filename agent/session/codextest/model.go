@@ -117,29 +117,49 @@ type Request struct {
 	Done  <-chan struct{}   `json:"-"`
 	Model string            `json:"model"`
 	Input []json.RawMessage `json:"input"`
-	Tools []struct {
-		Type  string `json:"type"`
-		Name  string `json:"name"`
-		Tools []struct {
-			Name string `json:"name"`
-		} `json:"tools"`
-	} `json:"tools"`
+	Tools []offeredTool     `json:"tools"`
 }
 
 // Offered lists the tools Codex offered the model, a namespaced tool as
-// namespace.name.
+// namespace.name. A Code Mode model is offered its tools in an input item
+// rather than the request's own list, its plain functions in a namespace
+// named functions.
 func (r Request) Offered() []string {
 	var names []string
-	for _, t := range r.Tools {
-		if t.Type == "namespace" {
-			for _, n := range t.Tools {
-				names = append(names, t.Name+"."+n.Name)
+	add := func(tools []offeredTool) {
+		for _, t := range tools {
+			if t.Type != "namespace" {
+				names = append(names, t.Name)
+				continue
 			}
-			continue
+			for _, n := range t.Tools {
+				if t.Name == "functions" {
+					names = append(names, n.Name)
+				} else {
+					names = append(names, t.Name+"."+n.Name)
+				}
+			}
 		}
-		names = append(names, t.Name)
+	}
+	add(r.Tools)
+	for _, raw := range r.Input {
+		var in struct {
+			Type  string        `json:"type"`
+			Tools []offeredTool `json:"tools"`
+		}
+		if json.Unmarshal(raw, &in) == nil && in.Type == "additional_tools" {
+			add(in.Tools)
+		}
 	}
 	return names
+}
+
+type offeredTool struct {
+	Type  string `json:"type"`
+	Name  string `json:"name"`
+	Tools []struct {
+		Name string `json:"name"`
+	} `json:"tools"`
 }
 
 // Output is what Codex returned to the model for call, if it has yet.
