@@ -789,6 +789,12 @@ capture deadline passes, not two minutes after the loss.
   who has to know its node is gone first, as for a resume. (That ordinary path has the same blind spot for a land
   Run that pushed and then errored some other way; this decision does not
   change it.)
+
+  Since KOI-22 the land step closes that blind spot, for both paths: a
+  trunk that already holds the candidate (compose's sha in its history, and
+  the rebuild is deterministic) is the verdict `landed`, not `moved`. The
+  pause on an interrupted land Run stands; resuming is now right whether or
+  not the lost Run pushed.
 - **Either, ended for another reason beside a lost run that may be alive,**
   pauses the queue too, whatever its status: nothing is composed in a
   compose Run's place, and a land Run is not given the land Run a failed land

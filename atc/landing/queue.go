@@ -263,20 +263,19 @@ func (e *Engine) settleLand(ctx context.Context, queue db.LandingQueue, intent d
 // may be alive; was says which, naming the Run. A land Run is not admitted
 // in its place.
 //
-// The land step pushes the trunk. A land Run lost with its node may have
-// pushed before it was lost, and the land step cannot find that out: it
-// compares the trunk with the candidate's base, so a trunk that this
-// candidate already moved reads to it exactly as a trunk that something
-// else moved, and its verdict is "moved". The engine would then compose
-// again an entry that has landed. So the queue is paused, naming the
-// interruption and what to look at, and the intent is freed for another land
-// Run of the same candidate, which is admitted when a person resumes the
-// queue. It is not an ordinary failed land, which is admitted again at once,
-// and the entry is not ejected.
+// The land step pushes the trunk, and a land Run lost with its node may have
+// pushed before it was lost; one that may be alive may be pushing still. So
+// the queue is
+// paused, naming the interruption and what to look at, and the intent is
+// freed for another land Run of the same candidate, which is admitted when a
+// person resumes the queue. That Run finds out whether the lost one pushed:
+// a trunk that already holds the candidate is its verdict "landed", not
+// "moved", so a landed entry is not composed again. It is not an ordinary
+// failed land, which is admitted again at once, and the entry is not ejected.
 func (e *Engine) landInterrupted(ctx context.Context, queue db.LandingQueue, intent db.LandingIntent, was string, lost atc.RunInterruption) (bool, error) {
 	reason := fmt.Sprintf("%s and may have pushed %s before it was lost; "+
-		"no land Run is admitted in its place, so the queue is paused. If %s already holds the candidate, eject the entry; "+
-		"resume the queue to land it again", was, queue.Config.Trunk, queue.Config.Trunk)
+		"no land Run is admitted in its place, so the queue is paused. Resume the queue to settle it: "+
+		"the land Run admitted reports landed if %s already holds the candidate, and lands it otherwise", was, queue.Config.Trunk, queue.Config.Trunk)
 	if lost.LostRunMayBeAlive {
 		reason += ". " + lost.NotRepeated + ": do not resume until its node is known to be gone"
 	}

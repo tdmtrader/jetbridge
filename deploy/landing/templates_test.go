@@ -398,6 +398,34 @@ var _ = Describe("The landing templates", func() {
 		Expect(git(remote, "rev-parse", "core")).To(Equal(moved))
 	})
 
+	// A land Run lost after its push is followed by another of the same
+	// candidate. The trunk is no longer at the base because this candidate
+	// moved it, whatever has landed on top since.
+	It("land reports landed, and pushes nothing, when the trunk already holds the candidate", func() {
+		code, out, composed := run(compose, []string{"composition"}, remote, "core", "fix-1="+sha)
+		Expect(code).To(Equal(0), out)
+		head := readManifest(composed)["head"]
+		code, out, _ = runWith(land, composed, []string{"verdict"}, remote, "core")
+		Expect(code).To(Equal(0), out)
+
+		code, out, again := runWith(land, composed, []string{"verdict"}, remote, "core")
+		Expect(code).To(Equal(0), out)
+		Expect(readVerdict(again)).To(Equal(map[string]string{"outcome": "landed", "sha": head, "reason": "core at " + head + " already holds the candidate"}))
+		Expect(git(remote, "rev-parse", "core")).To(Equal(head))
+
+		git(work, "fetch", "-q", "origin", "core")
+		git(work, "checkout", "-q", "--detach", "origin/core")
+		Expect(os.WriteFile(filepath.Join(work, "other.txt"), []byte("x\n"), 0o644)).To(Succeed())
+		git(work, "add", "other.txt")
+		git(work, "commit", "-q", "-m", "trunk moves on")
+		git(work, "push", "-q", "origin", "HEAD:core")
+		later := git(remote, "rev-parse", "core")
+		code, out, again = runWith(land, composed, []string{"verdict"}, remote, "core")
+		Expect(code).To(Equal(0), out)
+		Expect(readVerdict(again)).To(Equal(map[string]string{"outcome": "landed", "sha": head, "reason": "core at " + later + " already holds the candidate"}))
+		Expect(git(remote, "rev-parse", "core")).To(Equal(later))
+	})
+
 	It("land refuses a manifest with a key missing rather than reading it as moved", func() {
 		code, out, composed := run(compose, []string{"composition"}, remote, "core", "fix-1="+sha)
 		Expect(code).To(Equal(0), out)

@@ -440,11 +440,12 @@ func (f *landingQueueFactory) HoldCompose(ctx context.Context, tx Tx, intent Lan
 }
 
 // HoldLand records a land Run that was interrupted and pauses the queue
-// naming it. The land Run may have moved the trunk before it was lost, and a
-// land Run admitted in its place cannot tell that from a trunk that moved
-// under it, so none is admitted until a person has looked and resumed the
-// queue. The intent is freed for another land Run of the same candidate, as
-// FailLand frees it, which the resumed queue admits.
+// naming it. The land Run may have moved the trunk before it was lost, or,
+// where it may be alive, be moving it still, so none is admitted in its
+// place until a person has
+// looked and resumed the queue. The intent is freed for another land Run of
+// the same candidate, as FailLand frees it, which the resumed queue admits
+// and which reports landed if the trunk already holds the candidate.
 func (f *landingQueueFactory) HoldLand(ctx context.Context, tx Tx, intent LandingIntent, reason string) (bool, error) {
 	held, err := f.FailLand(ctx, tx, intent, reason)
 	if err != nil || !held {
@@ -592,9 +593,9 @@ func (f *landingQueueFactory) ejectOnce(ctx context.Context, queueID int, entryI
 	// A landing intent with a land Run may be pushing the trunk. One with
 	// none is between land Runs: the last one did not land and was recorded
 	// (FailLand), or was interrupted and the queue is paused on it
-	// (HoldLand) telling a person to eject the entry if the trunk already
-	// holds it. Nothing of it is running, the intent is locked here, and a
-	// pass that read it before this records no land Run for it
+	// (HoldLand) for a person to resume or eject. Nothing of it is running,
+	// the intent is locked here, and a pass that read it before this records
+	// no land Run for it
 	// (RecordLand), so it is ejected like any other open candidate.
 	if intent.State == LandingIntentLanding && intent.LandRunID != nil {
 		return LandingEjection{}, false, ErrLandingEntryLanding

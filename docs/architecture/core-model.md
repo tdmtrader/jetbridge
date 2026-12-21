@@ -172,7 +172,8 @@ abort, and the abort is read again before the terminal write.
 The landing queue applies the same rule to its other Runs with one
 difference. An interrupted compose Run is composed again, at most twice for
 an entry. An interrupted land Run pauses the queue: it may have pushed the
-trunk, and the land step cannot tell.
+trunk. The land Run the resumed queue admits reports `landed` if the trunk
+already holds the candidate.
 
 Reclamation, when a run is terminal and past its retention:
 
