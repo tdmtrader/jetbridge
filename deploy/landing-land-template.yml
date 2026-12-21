@@ -9,9 +9,10 @@
 # as its own commit), refuses unless the manifest names exactly the entry's
 # commits and the rebuild ends at compose's sha, and pushes it to the trunk
 # with --force-with-lease on the base compose composed on. Its one result is
-# the verdict: landed, moved (the trunk is no longer at the base, or the
-# candidate was composed without per-commit facts by an older compose) or
-# failed. The task succeeds on landed and moved; the component composes again
+# the verdict: landed (also when the trunk already holds the candidate, as
+# after a land Run lost past its push), moved (the trunk is no longer at the
+# base, or the candidate was composed without per-commit facts by an older
+# compose) or failed. The task succeeds on landed and moved; the component composes again
 # on moved. Core persists no repository credential: the token reaches only
 # this step, as a template var.
 template: true
@@ -72,7 +73,16 @@ jobs:
                 git init -q work && cd work
                 git fetch -q --no-tags -- "$repo" "refs/heads/$trunk"
                 current=$(git rev-parse FETCH_HEAD)
-                if [ "$current" != "$base" ]; then say moved "$expected" "the trunk is at $current, not $base"; exit 0; fi
+                if [ "$current" != "$base" ]; then
+                  # An earlier land Run of this candidate may have pushed before it was lost.
+                  # The rebuild is deterministic, so the candidate in the trunk's history is that push.
+                  case "$expected" in "$base"|*[!0-9a-f]*) ;; *)
+                    if git merge-base --is-ancestor "$expected^{commit}" "$current" 2>/dev/null; then
+                      say landed "$expected" "$trunk at $current already holds the candidate"; exit 0
+                    fi ;;
+                  esac
+                  say moved "$expected" "the trunk is at $current, not $base"; exit 0
+                fi
                 git checkout -q -b candidate "$base"
                 head=$base seen=$base
                 for entry in $(printf '%s' "$entries" | tr ',' ' '); do
