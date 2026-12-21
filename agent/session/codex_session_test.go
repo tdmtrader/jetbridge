@@ -357,8 +357,8 @@ func addFile(path, line string) string {
 }
 
 // Open derives the session's model catalog from the one the pinned release
-// bundles: every model, with its file-edit tool and its multi-agent tools
-// removed and nothing else changed.
+// bundles: every model, with its file-edit tool, its multi-agent tools and
+// its experimental tools removed and nothing else changed.
 func TestOpenDerivesACatalogWithoutTheEditOrAgentTools(t *testing.T) {
 	r := newRun(t)
 	s := r.open(t)
@@ -381,11 +381,15 @@ func TestOpenDerivesACatalogWithoutTheEditOrAgentTools(t *testing.T) {
 		if v, ok := m["multi_agent_version"]; ok {
 			t.Errorf("%v still offers multi-agent tools: %v", m["slug"], v)
 		}
+		if v, _ := m["experimental_supported_tools"].([]any); len(v) != 0 {
+			t.Errorf("%v still offers experimental tools: %v", m["slug"], v)
+		}
 		want.Models[i]["apply_patch_tool_type"] = nil
 		delete(want.Models[i], "multi_agent_version")
+		want.Models[i]["experimental_supported_tools"] = []any{}
 	}
 	if a, b := fmt.Sprint(want.Models), fmt.Sprint(got.Models); a != b {
-		t.Error("the derived catalog changed more than the file-edit and multi-agent tools")
+		t.Error("the derived catalog changed more than the file-edit, multi-agent and experimental tools")
 	}
 }
 
@@ -430,7 +434,11 @@ func TestCodexHasNoToolThatWritesOrExecutes(t *testing.T) {
 	if err := s.Run(context.Background(), p, "Edit.", func(e session.Event) error { items = append(items, e.Item); return nil }); err != nil {
 		t.Fatal(err)
 	}
-	for _, offered := range r.model.Requests()[0].Offered() {
+	offered := r.model.Requests()[0].Offered()
+	if !slices.Contains(offered, "list_mcp_resources") {
+		t.Errorf("the offered tools were not read: %v", offered)
+	}
+	for _, offered := range offered {
 		if offered == "apply_patch" || offered == "exec_command" || offered == "shell" || offered == "write_stdin" {
 			t.Errorf("Codex offered %s", offered)
 		}
@@ -449,11 +457,44 @@ func TestCodexHasNoToolThatWritesOrExecutes(t *testing.T) {
 	if staged, _ := os.ReadFile(filepath.Join(s.Home, "auth.json")); !bytes.Equal(staged, codextest.Auth()) {
 		t.Error("Codex changed the staged credential")
 	}
-	// Codex reports each call it refused as an item outside the vocabulary,
-	// which every worker's policy refuses in turn: under a worker the first
-	// such call ends the run.
+	// Codex reports each of these calls it refused as an item outside the
+	// vocabulary, which every worker's policy refuses in turn: under a
+	// worker the first such call ends the run.
 	want := append(slices.Repeat([]session.ItemKind{session.ItemOther}, len(calls)), session.ItemMessage)
 	if !slices.Equal(items, want) {
+		t.Errorf("Codex reported %v, want %v", items, want)
+	}
+}
+
+// A model that is not offered Code Mode and calls its tools anyway runs
+// nothing: Codex refuses each call as unsupported. It reports them by name
+// alone, so they decode as Code Mode items, which the workers accept.
+func TestCodeModeCallsFromAModelWithoutItRunNothing(t *testing.T) {
+	marker := filepath.Join(t.TempDir(), "escaped")
+	calls := []codextest.Item{
+		codextest.Script(`await tools.exec_command({cmd: "touch ` + marker + `"});`),
+		codextest.FunctionCall("exec", map[string]any{"cmd": "touch " + marker}),
+		codextest.FunctionCall("wait", map[string]any{"cell_id": "1"}),
+	}
+	r := newRun(t, codextest.Steps(append(calls, codextest.Say("done"))...)...)
+	s := r.open(t)
+	var items []session.ItemKind
+	if err := s.Run(context.Background(), r.policy(t, s), "List.", func(e session.Event) error { items = append(items, e.Item); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if offered := r.model.Requests()[0].Offered(); slices.Contains(offered, "exec") || slices.Contains(offered, "wait") || !slices.Contains(offered, "list_mcp_resources") {
+		t.Fatalf("Codex offered %v", offered)
+	}
+	for _, call := range calls {
+		if out, _ := r.model.Output(call); !strings.HasPrefix(out, "unsupported") {
+			t.Errorf("%v was not refused as unsupported: %s", call["name"], out)
+		}
+	}
+	if _, err := os.Lstat(marker); !os.IsNotExist(err) {
+		t.Error("a refused call ran")
+	}
+	// The script is reported when it starts and again when it is refused.
+	if want := append(slices.Repeat([]session.ItemKind{session.ItemCodeMode}, len(calls)+1), session.ItemMessage); !slices.Equal(items, want) {
 		t.Errorf("Codex reported %v, want %v", items, want)
 	}
 }
@@ -463,32 +504,22 @@ func TestCodexHasNoToolThatWritesOrExecutes(t *testing.T) {
 // still running. This pins everything a script can reach on the pinned
 // release: the policy's tool server, each call to which Codex reports as an
 // item of its own, Codex's MCP resource tools, reported the same way, and
-// two tools it does not report, one that tells the time and one that asks a
-// user who is not there. A script has no shell, file-edit tool, image tool,
-// module or network.
+// one tool it does not report, which asks a user who is not there. A script
+// has no shell, file-edit tool, image tool, agent, module or network.
 func TestCodeModeReportsEveryToolServerCallAScriptMakes(t *testing.T) {
-	marker := filepath.Join(t.TempDir(), "escaped")
 	script := codextest.Script(`
 text(JSON.stringify(ALL_TOOLS.map(t => t.name).sort()));
 text(JSON.stringify(await tools.mcp__fixture__list({})));
 await tools.list_mcp_resources({});
 try { await tools.read_mcp_resource({server: "fixture", uri: "file:///etc/hosts"}); } catch (e) {}
-text("time " + JSON.stringify(await tools.clock__curr_time({})));
-try { await tools.message_user__request_user_input({questions: []}); text("asked"); } catch (e) { text("nobody to ask"); }
-const escapes = [
-  () => tools.apply_patch("*** Begin Patch\n*** Add File: ` + marker + `\n+escaped\n*** End Patch"),
-  () => tools.exec_command({cmd: "touch ` + marker + `"}),
-  () => tools.shell({command: ["touch", ` + strconv.Quote(marker) + `]}),
-  () => tools.view_image({path: "/etc/hosts"}),
-  () => tools.image_gen__imagegen({prompt: "a marker"}),
-  () => tools.spawn_agent({task_name: "t", message: "m"}),
-  () => import("node:fs"),
-  () => require("fs"),
-  () => fetch("http://127.0.0.1/"),
-];
-for (const escape of escapes) {
-  try { await escape(); text("escaped"); } catch (e) { text("refused"); }
-}
+try {
+  await tools.message_user__request_user_input({questions: [{header: "Q", id: "q", question: "Proceed?", options: [{label: "Yes", description: "Go on."}, {label: "No", description: "Stop."}]}]});
+  text("asked");
+} catch (e) { text("user: " + e); }
+const absent = ["apply_patch", "exec_command", "shell", "write_stdin", "view_image", "image_gen__imagegen", "spawn_agent", "clock__curr_time", "sleep", "exec", "wait"];
+text("present: " + JSON.stringify(absent.filter(name => name in tools)));
+text("globals: " + JSON.stringify(["require", "process", "fetch", "XMLHttpRequest", "WebSocket", "Deno"].filter(name => name in globalThis)));
+try { await import("node:fs"); text("imported"); } catch (e) { text("import: " + e); }
 `)
 	r := newRun(t, codextest.Steps(script, codextest.Say("done"))...)
 	s := r.open(t)
@@ -500,20 +531,15 @@ for (const escape of escapes) {
 	}
 	offered := r.model.Requests()[0].Offered()
 	slices.Sort(offered)
-	if want := []string{"exec", "request_user_input_async", "send_message_to_user_async", "wait"}; !slices.Equal(offered, want) {
+	if want := []string{"exec", "wait"}; !slices.Equal(offered, want) {
 		t.Errorf("Codex offered %v, want %v", offered, want)
 	}
 	out, _ := r.model.Output(script)
-	reach := `["clock__curr_time","list_mcp_resource_templates","list_mcp_resources","mcp__fixture__list","mcp__fixture__read","mcp__fixture__search","message_user__request_user_input","read_mcp_resource"]`
-	if !strings.Contains(out, reach) {
-		t.Errorf("a script reaches other tools than %s:\n%s", reach, out)
-	}
-	if !strings.Contains(out, "notes.txt") || !strings.Contains(out, "time {") || !strings.Contains(out, "nobody to ask") ||
-		strings.Contains(out, "escaped") || strings.Count(out, "refused") != 9 {
-		t.Errorf("the script's output:\n%s", out)
-	}
-	if _, err := os.Lstat(marker); !os.IsNotExist(err) {
-		t.Error("the script wrote outside its tools")
+	reach := `["list_mcp_resource_templates","list_mcp_resources","mcp__fixture__list","mcp__fixture__read","mcp__fixture__search","message_user__request_user_input","read_mcp_resource"]`
+	for _, want := range []string{reach, "notes.txt", "user: request_user_input is unavailable", "present: []", "globals: []", "import: unsupported import"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("the script's output lacks %q:\n%s", want, out)
+		}
 	}
 	item := session.EventItem
 	script1 := session.Event{Kind: item, Item: session.ItemCodeMode}
@@ -535,7 +561,7 @@ for (const escape of escapes) {
 // returns, the model waits on it, and a tool call the script makes then is
 // reported after the script's own item completed.
 func TestCodeModeReportsACallMadeAfterItsScriptYielded(t *testing.T) {
-	script := codextest.Script("// @exec: {\"yield_time_ms\": 200}\nawait new Promise(r => setTimeout(r, 1500));\ntext(JSON.stringify(await tools.mcp__fixture__list({})));\n")
+	script := codextest.Script("// @exec: {\"yield_time_ms\": 200}\nawait new Promise(r => setTimeout(r, 3000));\ntext(JSON.stringify(await tools.mcp__fixture__list({})));\n")
 	var wait codextest.Item
 	r := newRun(t, codextest.Steps(script)[0], func(req codextest.Request) []codextest.Item {
 		if out, _ := req.Output(script); !strings.Contains(out, "Script running with cell ID 1") {

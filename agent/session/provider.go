@@ -84,8 +84,10 @@ const (
 	// provider's Code Mode, the tool interface of some models. A script
 	// computes and calls tools, nothing else. Each call it makes to a tool
 	// server is an item of its own, which may arrive after the script's.
-	// The provider's own tools a script can still call tell the time or ask
-	// a user who is not there, and are not reported.
+	// The one tool of the provider's own a script can still call asks a
+	// user who is not there, and is not reported. A model that is not
+	// offered Code Mode and calls it anyway is refused by the provider and
+	// reported the same way.
 	ItemCodeMode ItemKind = "code_mode"
 	// ItemOther is any item the provider emitted that no policy has reviewed,
 	// such as command execution or web search. Every policy refuses it.
