@@ -507,7 +507,7 @@ func (s *CommandSuite) TestTheWebRunsTheReclaimPassAndTheOrphanSweepWhereAnOutpu
 	}
 
 	off := &atccmd.RunCommand{}
-	none, err := atccmd.HangarOutputDeleteComponentsForTest(off)
+	none, err := atccmd.HangarOutputDeleteComponentsForTest(off, lagertest.NewTestLogger("deletes"))
 	s.NoError(err)
 	s.Empty(names(none))
 
@@ -523,13 +523,13 @@ func (s *CommandSuite) TestTheWebRunsTheReclaimPassAndTheOrphanSweepWhereAnOutpu
 		cmd.Kubernetes.OutputCaptureDeadline = 24 * time.Hour
 		return cmd
 	}
-	components, err := atccmd.HangarOutputDeleteComponentsForTest(configured(192 * time.Hour))
+	components, err := atccmd.HangarOutputDeleteComponentsForTest(configured(192*time.Hour), lagertest.NewTestLogger("deletes"))
 	s.Require().NoError(err)
 	s.ElementsMatch([]string{atc.ComponentHangarReclaim, atc.ComponentHangarOrphanSweep}, names(components))
 
 	// A publication grace that does not exceed the maximum capture deadline
 	// would let an object be reclaimed under a capture still retrying.
-	_, err = atccmd.HangarOutputDeleteComponentsForTest(configured(time.Hour))
+	_, err = atccmd.HangarOutputDeleteComponentsForTest(configured(time.Hour), lagertest.NewTestLogger("deletes"))
 	s.ErrorContains(err, "publication-grace")
 }
 
