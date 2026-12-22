@@ -12,6 +12,7 @@ import (
 	"io"
 	"io/fs"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -35,8 +36,9 @@ var (
 	retryCap  = 10 * time.Second
 )
 
-// httpAttemptTimeout bounds one request to the envelope URL.
-const httpAttemptTimeout = 30 * time.Second
+// httpAttemptTimeout bounds one request to the envelope URL. It outlasts the
+// minute the web gives itself to answer one from the moment its handler starts.
+const httpAttemptTimeout = 75 * time.Second
 
 // envelope is the body the envelope URL answers with.
 type envelope struct {
@@ -53,14 +55,24 @@ type terminationMessage struct {
 	// exited without one, so the command never ran. Exit is then the
 	// launcher's own code: 125, or 128 plus the signal that ended the fetch.
 	EnvelopeNeverReceived bool `json:"envelope_never_received,omitempty"`
+	// StoppedBy is the first termination signal the launcher forwarded to
+	// the command before it collected the command's exit: the command was
+	// told to stop, whatever exit it then chose. Absent when none was
+	// forwarded, so the command ended of its own accord. Exit is the
+	// command's own either way.
+	StoppedBy int `json:"stopped_by,omitempty"`
 }
 
-// run is main without the process: it parses args, fetches the envelope,
-// runs the command and returns the launcher's exit code. stdout and stderr
+// Run is main without the process: it parses args, fetches the envelope,
+// runs the command and returns the launcher's exit code. With InstallMode as
+// its first argument it sets a step pod up instead (install.go). stdout and stderr
 // are what the child inherits (an *os.File is handed over as-is, anything
 // else is piped). The launcher's own stdin is never given to the child: the
 // child reads the envelope's stdin, or /dev/null when there is none.
 func Run(args []string, _ io.Reader, stdout, stderr io.Writer) int {
+	if len(args) > 0 && args[0] == InstallMode {
+		return install(args[1:], stderr)
+	}
 	fail := func(format string, a ...any) int {
 		fmt.Fprintf(stderr, "jb-launcher: "+format+"\n", a...)
 		return exitUsage
@@ -74,7 +86,7 @@ func Run(args []string, _ io.Reader, stdout, stderr io.Writer) int {
 	}
 	envelopeURL := fs.String("envelope-url", "", "URL to POST to for the step envelope (optional)")
 	tokenFile := fs.String("token-file", "/var/run/jetbridge/token", "file holding the bearer token sent to --envelope-url")
-	caFile := fs.String("ca-file", "", "PEM CA bundle to trust for an https --envelope-url (default: system roots)")
+	caFile := fs.String("ca-file", "", "PEM certificates to verify an https --envelope-url against, in place of the system roots: the step channel trust anchor")
 	envelopeTimeout := fs.Duration("envelope-timeout", 10*time.Minute, "how long to keep retrying the envelope fetch; a web restarting mid-step registers the envelope again when it resumes the step")
 	stdoutFile := fs.String("stdout-file", "", "write the command's stdout to this file instead of inheriting")
 	termPath := fs.String("termination-message", "/dev/termination-log", "where to write the JSON exit record")
@@ -197,11 +209,7 @@ func Run(args []string, _ io.Reader, stdout, stderr io.Writer) int {
 	}
 	pgid := cmd.Process.Pid // Setpgid makes the child the leader of its own group
 
-	done := make(chan struct{})
-	go forwardSignals(sigs, done, pgid, *killGrace)
-
-	status := reapUntil(cmd.Process.Pid)
-	close(done)
+	status, stoppedBy := superviseCommand(sigs, pgid, *killGrace)
 	finishedAt := time.Now()
 	code := statusExitCode(status)
 
@@ -216,29 +224,67 @@ func Run(args []string, _ io.Reader, stdout, stderr io.Writer) int {
 		StartedAt:   startedAt,
 		FinishedAt:  finishedAt,
 		StdoutBytes: stdoutBytes,
+		StoppedBy:   int(stoppedBy),
 	})
 	return code
 }
 
-// forwardSignals relays SIGTERM/SIGINT to the child's process group and
-// SIGKILLs the group if it is still around after grace. It returns when done
-// is closed (the child has exited).
-func forwardSignals(sigs <-chan os.Signal, done <-chan struct{}, pgid int, grace time.Duration) {
+// superviseCommand sees the command, the leader of process group pgid, to its
+// exit. It relays SIGTERM and SIGINT to the group, SIGKILLs the group if the
+// command is still there after grace, and reaps every orphan the command
+// leaves to the launcher. It returns the command's wait status and the first
+// signal it delivered before the command had exited, or 0.
+//
+// That signal is the record's stopped_by, on which a drained step is repeated,
+// so it must not name a command that finished: exits are collected here and
+// nowhere else, and always before a signal is relayed. A signal delivered in
+// the instant between the two still counts as having stopped the command.
+func superviseCommand(sigs <-chan os.Signal, pgid int, grace time.Duration) (syscall.WaitStatus, syscall.Signal) {
+	children := make(chan os.Signal, 1)
+	signal.Notify(children, syscall.SIGCHLD)
+	defer signal.Stop(children)
+
 	var escalate <-chan time.Time
+	var stoppedBy, relay syscall.Signal
 	for {
-		select {
-		case <-done:
-			return
-		case sig := <-sigs:
-			if s, ok := sig.(syscall.Signal); ok {
-				_ = syscall.Kill(-pgid, s)
+		if status, exited := collectExits(pgid); exited {
+			return status, stoppedBy
+		}
+		if relay != 0 {
+			if err := syscall.Kill(-pgid, relay); err == nil && stoppedBy == 0 {
+				stoppedBy = relay
 			}
+			relay = 0
+		}
+		select {
+		case <-children:
+		case sig := <-sigs:
+			relay, _ = sig.(syscall.Signal)
 			if escalate == nil {
 				escalate = time.After(grace)
 			}
 		case <-escalate:
-			_ = syscall.Kill(-pgid, syscall.SIGKILL)
-			escalate = nil
+			relay, escalate = syscall.SIGKILL, nil
+		}
+	}
+}
+
+// collectExits reaps every child that has exited, and reports the command's
+// wait status if the command was among them.
+func collectExits(command int) (status syscall.WaitStatus, exited bool) {
+	for {
+		var ws syscall.WaitStatus
+		pid, err := syscall.Wait4(-1, &ws, syscall.WNOHANG, nil)
+		switch {
+		case err == syscall.EINTR:
+		case err != nil && !exited:
+			// ECHILD with the command uncollected cannot happen; a signalled
+			// death fails the step rather than hanging it.
+			return syscall.WaitStatus(syscall.SIGKILL), true
+		case err != nil || pid <= 0:
+			return status, exited
+		case pid == command:
+			status, exited = ws, true
 		}
 	}
 }
@@ -252,38 +298,6 @@ func startExitCode(err error) int {
 		return exitNotExec
 	}
 	return exitUsage
-}
-
-// reapUntil waits for every child of the launcher, reaping orphans the
-// command leaves behind, until the command itself (child) has exited, and
-// returns its wait status. A final sweep takes what exited with it.
-func reapUntil(child int) syscall.WaitStatus {
-	var status syscall.WaitStatus
-	for {
-		var ws syscall.WaitStatus
-		pid, err := syscall.Wait4(-1, &ws, 0, nil)
-		if err == syscall.EINTR {
-			continue
-		}
-		if err != nil {
-			// ECHILD with the command unreaped cannot happen; treat it as
-			// a signalled death so the step fails rather than hangs.
-			status = syscall.WaitStatus(syscall.SIGKILL)
-			break
-		}
-		if pid == child {
-			status = ws
-			break
-		}
-	}
-	for {
-		var ws syscall.WaitStatus
-		pid, err := syscall.Wait4(-1, &ws, syscall.WNOHANG, nil)
-		if err != nil || pid <= 0 {
-			break
-		}
-	}
-	return status
 }
 
 // statusExitCode turns the command's wait status into the launcher's exit
@@ -343,7 +357,7 @@ func writeTerminationMessage(path string, msg terminationMessage) {
 // envelope was received: an envelope that arrived with the signal is
 // received, the command is started, and the signal (queued on the launcher's
 // own channel too) is forwarded to it.
-func receiveEnvelope(sigs chan os.Signal, tokenFile, url, caFile string, timeout time.Duration) ([]byte, *syscall.Signal, error) {
+func receiveEnvelope(sigs chan os.Signal, tokenFile, envelopeURL, caFile string, timeout time.Duration) ([]byte, *syscall.Signal, error) {
 	defer signal.Stop(sigs)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -359,20 +373,7 @@ func receiveEnvelope(sigs chan os.Signal, tokenFile, url, caFile string, timeout
 			watched <- nil
 		}
 	}()
-	stdin, err := func() ([]byte, error) {
-		token, err := os.ReadFile(tokenFile)
-		if err != nil {
-			return nil, fmt.Errorf("reading token: %w", err)
-		}
-		if err := ctx.Err(); err != nil {
-			return nil, fmt.Errorf("fetching step envelope: %w", err)
-		}
-		stdin, err := fetchEnvelope(ctx, url, strings.TrimSpace(string(token)), caFile, timeout)
-		if err != nil {
-			return nil, fmt.Errorf("fetching step envelope: %w", err)
-		}
-		return stdin, nil
-	}()
+	stdin, err := fetchEnvelope(ctx, envelopeURL, tokenFile, caFile, timeout)
 	close(done)
 	sig := <-watched
 	if err == nil {
@@ -384,32 +385,73 @@ func receiveEnvelope(sigs chan os.Signal, tokenFile, url, caFile string, timeout
 	return nil, nil, err
 }
 
-// fetchEnvelope POSTs to url until it answers 200, retrying connection
-// errors and 5xx with exponential backoff for up to timeout, or until ctx
-// ends. Any other status is fatal at once. It returns the decoded stdin bytes.
-func fetchEnvelope(parent context.Context, url, token, caFile string, timeout time.Duration) ([]byte, error) {
-	client, err := newHTTPClient(caFile)
+// errTokenRefused is the envelope URL answering 401.
+var errTokenRefused = errors.New("the token was refused")
+
+// fetchEnvelope POSTs to envelopeURL until it answers 200, retrying connection
+// errors, answers that broke off and 5xx with exponential backoff for up to
+// timeout, or until parent ends. It returns the decoded stdin bytes.
+//
+// A certificate that is not accepted is not a connection error to wait out:
+// the pod's trust anchor does not change while it lives, so the next attempt
+// would be refused the same way. It ends the fetch at once, by name
+// (certificateRefusal). So does a redirect, which is never followed: the
+// token goes to the URL the runtime named and nowhere a response points.
+//
+// The token is read from its file for every attempt. The kubelet rotates the
+// file, and the token in it lives ten minutes, which is also how long the
+// fetch may go on: a token read once would be presented expired by a late
+// retry. A 401 is fatal, as any other status is, unless the file holds
+// another token than the one refused, which is a rotation that landed under
+// the request: that one is tried again with the new token.
+func fetchEnvelope(parent context.Context, envelopeURL, tokenFile, caFile string, timeout time.Duration) ([]byte, error) {
+	readToken := func() (string, error) {
+		raw, err := os.ReadFile(tokenFile)
+		if err != nil {
+			return "", fmt.Errorf("reading token: %w", err)
+		}
+		return strings.TrimSpace(string(raw)), nil
+	}
+	token, err := readToken()
 	if err != nil {
 		return nil, err
+	}
+	// A signal that arrived during the first read means no request is made.
+	if err := parent.Err(); err != nil {
+		return nil, fmt.Errorf("fetching step envelope: %w", err)
+	}
+	client, err := newHTTPClient(envelopeURL, caFile)
+	if err != nil {
+		return nil, fmt.Errorf("fetching step envelope: %w", err)
 	}
 	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 
 	backoff := retryBase
-	var lastErr error
 	for attempt := 1; ; attempt++ {
-		stdin, retry, err := fetchEnvelopeOnce(ctx, client, url, token)
+		stdin, retry, err := fetchEnvelopeOnce(ctx, client, envelopeURL, token)
 		if err == nil {
 			return stdin, nil
 		}
-		if !retry {
-			return nil, err
+		if refusal := certificateRefusal(err, envelopeURL, caFile != ""); refusal != nil {
+			return nil, fmt.Errorf("fetching step envelope: %w", refusal)
 		}
-		lastErr = err
-
+		if !retry && !errors.Is(err, errTokenRefused) {
+			return nil, fmt.Errorf("fetching step envelope: %w", err)
+		}
+		if ctx.Err() == nil {
+			presented := token
+			var readErr error
+			if token, readErr = readToken(); readErr != nil {
+				return nil, fmt.Errorf("fetching step envelope: %w", readErr)
+			}
+			if !retry && token == presented {
+				return nil, fmt.Errorf("fetching step envelope: %w", err)
+			}
+		}
 		select {
 		case <-ctx.Done():
-			return nil, fmt.Errorf("gave up after %s and %d attempt(s): %w", timeout, attempt, lastErr)
+			return nil, fmt.Errorf("fetching step envelope: gave up after %s and %d attempt(s): %w", timeout, attempt, err)
 		case <-time.After(backoff):
 		}
 		backoff *= 2
@@ -420,9 +462,11 @@ func fetchEnvelope(parent context.Context, url, token, caFile string, timeout ti
 }
 
 // fetchEnvelopeOnce makes one request. retry reports whether the failure is
-// one the schedule should retry (connection error or 5xx).
-func fetchEnvelopeOnce(ctx context.Context, client *http.Client, url, token string) (stdin []byte, retry bool, err error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, strings.NewReader("{}"))
+// one the schedule should retry (connection error, an answer that broke off, or
+// 5xx). A 401 is
+// errTokenRefused, and a redirect is an answer like any other 3xx: final.
+func fetchEnvelopeOnce(ctx context.Context, client *http.Client, envelopeURL, token string) (stdin []byte, retry bool, err error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, envelopeURL, strings.NewReader("{}"))
 	if err != nil {
 		return nil, false, err
 	}
@@ -437,8 +481,12 @@ func fetchEnvelopeOnce(ctx context.Context, client *http.Client, url, token stri
 
 	switch {
 	case resp.StatusCode == http.StatusOK:
+		body, err := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
+		if err != nil {
+			return nil, true, fmt.Errorf("reading envelope: %w", err)
+		}
 		var env envelope
-		if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<20)).Decode(&env); err != nil {
+		if err := json.Unmarshal(body, &env); err != nil {
 			return nil, false, fmt.Errorf("decoding envelope: %w", err)
 		}
 		if env.Stdin == "" {
@@ -452,15 +500,59 @@ func fetchEnvelopeOnce(ctx context.Context, client *http.Client, url, token stri
 	case resp.StatusCode >= 500:
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxErrorBody))
 		return nil, true, fmt.Errorf("%s", resp.Status)
+	case resp.StatusCode == http.StatusUnauthorized:
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBody))
+		return nil, false, fmt.Errorf("%s: %s (%w)", resp.Status, strings.TrimSpace(string(body)), errTokenRefused)
+	case resp.StatusCode >= 300 && resp.StatusCode < 400:
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxErrorBody))
+		return nil, false, fmt.Errorf("%s: the step envelope URL redirects, and a redirect is never followed", resp.Status)
 	default:
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBody))
 		return nil, false, fmt.Errorf("%s: %s", resp.Status, strings.TrimSpace(string(body)))
 	}
 }
 
-func newHTTPClient(caFile string) (*http.Client, error) {
+// certificateRefusal says, of a failed attempt, whether the TLS handshake
+// ended because the server's certificate was not accepted, and if so returns
+// the error to end the fetch with. anchored says the certificate was held to
+// --ca-file, the step channel trust anchor the pod was created with.
+func certificateRefusal(err error, rawURL string, anchored bool) error {
+	var verification *tls.CertificateVerificationError
+	if !errors.As(err, &verification) {
+		return nil
+	}
+	cause := verification.Err
+	host := rawURL
+	if parsed, parseErr := url.Parse(rawURL); parseErr == nil {
+		host = parsed.Host
+	}
+	if !anchored {
+		return fmt.Errorf("the certificate presented at %s was not accepted by this pod's system roots (%v)", host, cause)
+	}
+	return fmt.Errorf("the web's certificate was not accepted by this pod's step channel trust anchor (%v): "+
+		"the session signing key changed after this step was created, or something else answered at %s", cause, host)
+}
+
+// newHTTPClient is the client of one envelope fetch. A CA file is for an
+// https URL only: given with any other, the runtime meant the web to be
+// verified and named a URL on which it cannot be.
+func newHTTPClient(rawURL, caFile string) (*http.Client, error) {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
+	// Never the environment's proxy. The launcher runs in the step's own
+	// container, whose environment the step's author sets, and the pod's
+	// token and the step's envelope go to the web and to nothing a variable
+	// there names.
+	transport.Proxy = nil
+	// One connection per attempt. The web that answers 503 is one replica
+	// that does not have this pod's envelope yet; a kept connection would
+	// take every retry back to it, however many others do.
+	transport.DisableKeepAlives = true
+	// TLS 1.3 or nothing: the web's step channel offers nothing older.
+	transport.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS13}
 	if caFile != "" {
+		if parsed, err := url.Parse(rawURL); err != nil || parsed.Scheme != "https" {
+			return nil, errors.New("--ca-file is for an https --envelope-url")
+		}
 		pem, err := os.ReadFile(caFile)
 		if err != nil {
 			return nil, fmt.Errorf("reading CA file: %w", err)
@@ -469,7 +561,13 @@ func newHTTPClient(caFile string) (*http.Client, error) {
 		if !pool.AppendCertsFromPEM(pem) {
 			return nil, fmt.Errorf("no certificates found in %s", caFile)
 		}
-		transport.TLSClientConfig = &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}
+		transport.TLSClientConfig.RootCAs = pool
 	}
-	return &http.Client{Transport: transport, Timeout: httpAttemptTimeout}, nil
+	return &http.Client{
+		Transport: transport,
+		Timeout:   httpAttemptTimeout,
+		// The answer to a redirect is the redirect itself, which the fetch
+		// then refuses: nothing is sent to where it points.
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}, nil
 }

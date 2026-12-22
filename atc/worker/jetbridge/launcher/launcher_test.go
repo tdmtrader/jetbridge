@@ -8,13 +8,16 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -226,9 +229,10 @@ func TestTerminationMessageForAnEnvelopeNeverReceived(t *testing.T) {
 		{"it gave up retrying", []string{"--envelope-url", goneURL, "--envelope-timeout", "60ms", "--token-file", writeToken(t, "tok"), "--", "sh", "-c", "echo ran"}},
 		{"the web refused it", []string{"--envelope-url", refusing.URL, "--token-file", writeToken(t, "tok"), "--", "sh", "-c", "echo ran"}},
 		{"it had no token to ask with", []string{"--envelope-url", refusing.URL, "--token-file", "/nonexistent/token", "--", "sh", "-c", "echo ran"}},
-		{"it had no CA to ask with", []string{"--envelope-url", refusing.URL, "--ca-file", "/nonexistent/ca.pem", "--token-file", writeToken(t, "tok"), "--", "sh", "-c", "echo ran"}},
+		{"it had no CA to ask with", []string{"--envelope-url", "https://127.0.0.1:1/runtime/v1/step-envelope", "--ca-file", "/nonexistent/ca.pem", "--token-file", writeToken(t, "tok"), "--", "sh", "-c", "echo ran"}},
+		{"it was given a CA for a URL that is not https", []string{"--envelope-url", refusing.URL, "--ca-file", "/nonexistent/ca.pem", "--token-file", writeToken(t, "tok"), "--", "sh", "-c", "echo ran"}},
 		{"it had no command to run", []string{"--envelope-url", refusing.URL, "--token-file", writeToken(t, "tok")}},
-		{"the envelope's body was cut short", []string{"--envelope-url", truncated.URL, "--token-file", writeToken(t, "tok"), "--", "sh", "-c", "echo ran"}},
+		{"every answer was cut short", []string{"--envelope-url", truncated.URL, "--envelope-timeout", "60ms", "--token-file", writeToken(t, "tok"), "--", "sh", "-c", "echo ran"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			before := time.Now().Add(-time.Second)
@@ -691,6 +695,69 @@ func TestEnvelope5xxThen200Retries(t *testing.T) {
 	}
 }
 
+// An answer that breaks off on its way is a lost response like one that never
+// began, and the web hands the same pod its envelope again. The command starts
+// once, on the whole of it.
+func TestAnEnvelopeThatBreaksOffIsAskedForAgain(t *testing.T) {
+	whole, err := json.Marshal(envelope{Stdin: base64.StdEncoding.EncodeToString([]byte("from the envelope\n"))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", strconv.Itoa(len(whole)))
+		if calls.Add(1) == 1 {
+			_, _ = w.Write(whole[:len(whole)/2])
+			return
+		}
+		_, _ = w.Write(whole)
+	}))
+	t.Cleanup(srv.Close)
+	starts := filepath.Join(t.TempDir(), "starts")
+	code, stdout, stderr, _ := runLauncher(t, "--envelope-url", srv.URL, "--token-file", writeToken(t, "tok"),
+		"--", "sh", "-c", `echo start >> "$0"; cat`, starts)
+	if code != 0 || stdout != "from the envelope\n" {
+		t.Fatalf("exit = %d stdout = %q stderr = %q, want the command run on the whole envelope", code, stdout, stderr)
+	}
+	if calls.Load() != 2 {
+		t.Errorf("calls = %d, want 2", calls.Load())
+	}
+	if raw, err := os.ReadFile(starts); err != nil || string(raw) != "start\n" {
+		t.Errorf("the command started %q (%v), want once", raw, err)
+	}
+}
+
+// An answer that arrived whole and is no envelope is what the web said:
+// asking again gets the same.
+func TestAWholeAnswerThatIsNoEnvelopeIsFatal(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		_, _ = w.Write([]byte(`{"stdin":`))
+	}))
+	t.Cleanup(srv.Close)
+	code, _, stderr, _ := runLauncher(t, "--envelope-url", srv.URL, "--token-file", writeToken(t, "tok"), "--", "true")
+	if code != 125 || !strings.Contains(stderr, "decoding envelope") {
+		t.Errorf("exit = %d stderr = %q, want 125 and the decoding failure", code, stderr)
+	}
+	if calls.Load() != 1 {
+		t.Errorf("calls = %d, want 1", calls.Load())
+	}
+}
+
+// The web holds a request for up to a minute from the moment its handler
+// starts (stepPodRequestBudget, atc/worker/jetbridge). A client that gave up
+// sooner would leave an answer the web is still about to give.
+func TestAnEnvelopeAttemptOutlastsTheWebsBudgetForIt(t *testing.T) {
+	client, err := newHTTPClient("http://web", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if client.Timeout <= time.Minute {
+		t.Errorf("an attempt gives up after %s, within the minute the web has to answer it", client.Timeout)
+	}
+}
+
 func TestEnvelope4xxIsFatal(t *testing.T) {
 	var calls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -713,6 +780,147 @@ func TestEnvelope4xxIsFatal(t *testing.T) {
 	}
 	if calls.Load() != 1 {
 		t.Fatalf("calls = %d, want 1", calls.Load())
+	}
+}
+
+// rotatingEnvelopeServer answers its first request with status, having first
+// replaced the token file with "rotated" as the kubelet does, and serves the
+// envelope to any later request. It records the token of each request.
+func rotatingEnvelopeServer(t *testing.T, tokenFile string, status int, rotate bool) (*httptest.Server, *[]string) {
+	t.Helper()
+	var mu sync.Mutex
+	var tokens []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		tokens = append(tokens, strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
+		first := len(tokens) == 1
+		mu.Unlock()
+		if first {
+			if rotate {
+				next := tokenFile + ".next"
+				if err := os.WriteFile(next, []byte("rotated\n"), 0o600); err != nil {
+					t.Error(err)
+				}
+				if err := os.Rename(next, tokenFile); err != nil {
+					t.Error(err)
+				}
+			}
+			http.Error(w, "not this time", status)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(envelope{Stdin: base64.StdEncoding.EncodeToString([]byte("from the envelope\n"))})
+	}))
+	t.Cleanup(srv.Close)
+	return srv, &tokens
+}
+
+// The kubelet rotates the token file, and a fetch may go on for as long as a
+// token lives. Every attempt presents the token as the file holds it then.
+func TestEveryEnvelopeAttemptPresentsTheTokenAsItIsNow(t *testing.T) {
+	token := writeToken(t, "first")
+	srv, tokens := rotatingEnvelopeServer(t, token, http.StatusServiceUnavailable, true)
+	code, stdout, stderr, _ := runLauncher(t, "--envelope-url", srv.URL, "--token-file", token, "--", "cat")
+	if code != 0 || stdout != "from the envelope\n" {
+		t.Fatalf("exit = %d stdout = %q stderr = %q", code, stdout, stderr)
+	}
+	if len(*tokens) != 2 || (*tokens)[0] != "first" || (*tokens)[1] != "rotated" {
+		t.Fatalf("presented %q; the retry must present the rotated token", *tokens)
+	}
+}
+
+// A 401 for a token that was rotated under the request is tried again with
+// the new one. A 401 for the token the file still holds is final.
+func TestEnvelope401IsRetriedOnlyWithARotatedToken(t *testing.T) {
+	token := writeToken(t, "first")
+	srv, tokens := rotatingEnvelopeServer(t, token, http.StatusUnauthorized, true)
+	code, stdout, stderr, _ := runLauncher(t, "--envelope-url", srv.URL, "--token-file", token, "--", "cat")
+	if code != 0 || stdout != "from the envelope\n" {
+		t.Fatalf("exit = %d stdout = %q stderr = %q", code, stdout, stderr)
+	}
+	if len(*tokens) != 2 || (*tokens)[1] != "rotated" {
+		t.Fatalf("presented %q", *tokens)
+	}
+
+	token = writeToken(t, "first")
+	srv, tokens = rotatingEnvelopeServer(t, token, http.StatusUnauthorized, false)
+	code, stdout, stderr, _ = runLauncher(t, "--envelope-url", srv.URL, "--token-file", token, "--", "sh", "-c", "echo ran")
+	if code != 125 || stdout != "" {
+		t.Fatalf("exit = %d, want 125; stdout = %q stderr = %q", code, stdout, stderr)
+	}
+	if !strings.Contains(stderr, "401") || !strings.Contains(stderr, "not this time") {
+		t.Fatalf("stderr = %q", stderr)
+	}
+	if len(*tokens) != 1 {
+		t.Fatalf("presented %q; a refused token that was not rotated is final", *tokens)
+	}
+}
+
+// A token file that cannot be read for a retry fails the fetch, and says it
+// was the fetch that failed.
+func TestATokenThatCannotBeReadAgainFailsTheEnvelopeFetchByName(t *testing.T) {
+	token := writeToken(t, "first")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if err := os.Remove(token); err != nil {
+			t.Error(err)
+		}
+		http.Error(w, "not this replica", http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(srv.Close)
+	code, stdout, stderr, _ := runLauncher(t, "--envelope-url", srv.URL, "--token-file", token, "--", "sh", "-c", "echo ran")
+	if code != 125 || stdout != "" {
+		t.Fatalf("exit = %d, want 125; stdout = %q stderr = %q", code, stdout, stderr)
+	}
+	if !strings.Contains(stderr, "fetching step envelope: reading token: ") {
+		t.Fatalf("stderr = %q; the failure must name the envelope fetch", stderr)
+	}
+}
+
+// The launcher's environment is the step's, which the step's author sets. A
+// proxy named there is not used: the token and the envelope go to the web
+// alone. Go exempts loopback from the environment's proxies, and reads them
+// once per process, so a request to a test server cannot show this; the
+// transport itself is read.
+func TestTheEnvelopeFetchTakesNoProxyFromTheEnvironment(t *testing.T) {
+	t.Setenv("HTTP_PROXY", "http://proxy.invalid:3128")
+	t.Setenv("HTTPS_PROXY", "http://proxy.invalid:3128")
+	client, err := newHTTPClient("http://web.ci.svc:8080/runtime/v1/step-envelope", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	transport := client.Transport.(*http.Transport)
+	if transport.Proxy != nil {
+		t.Error("the transport has a proxy function")
+	}
+	if !transport.DisableKeepAlives {
+		t.Error("the transport keeps connections alive")
+	}
+}
+
+// A retry opens a new connection, so the Service balances it afresh across
+// the web's replicas: the one that answered 503 does not hold this pod's
+// envelope, and a kept connection would return every retry to it.
+func TestEveryEnvelopeAttemptOpensItsOwnConnection(t *testing.T) {
+	var connections, calls atomic.Int32
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) <= 3 {
+			http.Error(w, "not this replica", http.StatusServiceUnavailable)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(envelope{Stdin: base64.StdEncoding.EncodeToString([]byte("from the envelope\n"))})
+	}))
+	srv.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			connections.Add(1)
+		}
+	}
+	srv.Start()
+	t.Cleanup(srv.Close)
+	code, stdout, stderr, _ := runLauncher(t, "--envelope-url", srv.URL, "--token-file", writeToken(t, "tok"), "--", "cat")
+	if code != 0 || stdout != "from the envelope\n" {
+		t.Fatalf("exit = %d stdout = %q stderr = %q", code, stdout, stderr)
+	}
+	if calls.Load() != 4 || connections.Load() != 4 {
+		t.Fatalf("%d attempts over %d connections; want each on its own", calls.Load(), connections.Load())
 	}
 }
 
@@ -839,8 +1047,89 @@ func TestSIGTERMIsForwardedToTheChild(t *testing.T) {
 	if code := waitExit(t, cmd, 5*time.Second); code != 3 {
 		t.Fatalf("launcher exit = %d, want 3 (the child's trap)", code)
 	}
-	if msg := readTermination(t, termPath); msg.Exit != 3 {
-		t.Fatalf("termination message = %+v", msg)
+	if msg := readTermination(t, termPath); msg.Exit != 3 || msg.StoppedBy != int(syscall.SIGTERM) {
+		t.Fatalf("termination message = %+v, want exit 3 and stopped_by SIGTERM", msg)
+	}
+}
+
+// A command that traps the pod's termination signal and exits 0 leaves an
+// exit no different from a command that finished. Only the launcher knows it
+// was told to stop, and the record says so; the exit stays the command's own.
+func TestACommandStoppedBySIGTERMThatExitsZeroIsRecordedAsStopped(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no SIGTERM on windows")
+	}
+	ready := filepath.Join(t.TempDir(), "ready")
+	termPath := filepath.Join(t.TempDir(), "term")
+	cmd := startHelper(t,
+		"--termination-message", termPath,
+		"--kill-grace", "10s",
+		"--", "sh", "-c", `trap "exit 0" TERM; touch "$0"; sleep 30 & wait`, ready)
+	waitForFile(t, ready)
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	if code := waitExit(t, cmd, 5*time.Second); code != 0 {
+		t.Fatalf("launcher exit = %d, want the command's own 0", code)
+	}
+	if msg := readTermination(t, termPath); msg.Exit != 0 || msg.StoppedBy != int(syscall.SIGTERM) {
+		t.Fatalf("termination message = %+v, want exit 0 and stopped_by SIGTERM", msg)
+	}
+}
+
+// A command nothing signalled is not marked: the field is absent from its
+// record, as it is from a launcher that predates it.
+func TestACommandThatEndsOfItsOwnAccordIsNotRecordedAsStopped(t *testing.T) {
+	termPath := filepath.Join(t.TempDir(), "term")
+	if code := Run([]string{"--termination-message", termPath, "--", "sh", "-c", "exit 0"}, nil, io.Discard, io.Discard); code != 0 {
+		t.Fatalf("exit = %d", code)
+	}
+	raw, err := os.ReadFile(termPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "stopped_by") {
+		t.Fatalf("record = %s: a command nothing signalled is marked stopped", raw)
+	}
+}
+
+// A command that has exited is finished, whatever it left in its process
+// group: a termination signal waiting when the launcher finds the exit ended
+// nothing, and naming it would have a drain repeat completed work. The member
+// left behind is what makes the group signallable.
+func TestASignalFoundWithTheCommandsExitIsNotRecordedAsStoppingIt(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no signals on windows")
+	}
+	for range 20 {
+		// The shell holds the pipe (fd 3), and what it leaves behind does not.
+		command := exec.Command("sh", "-c", `sleep 5 >/dev/null 2>&1 3>&- & exit 0`)
+		command.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		alive, held, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		command.ExtraFiles = []*os.File{held}
+		if err := command.Start(); err != nil {
+			t.Fatal(err)
+		}
+		// Whatever fails first. A test killed before this leaves a sleep that
+		// ends by itself.
+		t.Cleanup(func() { _ = syscall.Kill(-command.Process.Pid, syscall.SIGKILL) })
+		held.Close()
+		if _, err := io.ReadAll(alive); err != nil {
+			t.Fatal(err)
+		}
+		alive.Close()
+		// The pipe closes a moment before the exit is there to collect.
+		time.Sleep(10 * time.Millisecond)
+
+		sigs := make(chan os.Signal, 1)
+		sigs <- syscall.SIGTERM
+		status, stoppedBy := superviseCommand(sigs, command.Process.Pid, 10*time.Second)
+		if statusExitCode(status) != 0 || stoppedBy != 0 {
+			t.Fatalf("a command that had exited 0 is reported as exit %d stopped by %v", statusExitCode(status), stoppedBy)
+		}
 	}
 }
 
