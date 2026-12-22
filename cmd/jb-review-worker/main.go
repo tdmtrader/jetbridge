@@ -164,9 +164,9 @@ func sessionFlags(f *flag.FlagSet, args []string, runtimeDir, codex, model *stri
 	f.StringVar(model, "model", "", "Codex model (required)")
 	f.DurationVar(timeout, "timeout", 30*time.Minute, "maximum credential-bearing session lifetime")
 	authStdin := f.Bool("auth-stdin", false, "read owner-supplied auth.json from stdin, separately from input")
-	f.StringVar(&out.authSocket, "auth-socket", "", "accept one credential handoff at this private runtime socket")
+	f.StringVar(&out.authSocket, "auth-socket", "", "take one credential handoff from the web: pulled from "+runCredentialURLEnv+" where the runtime sets it, else accepted at this private runtime socket")
 	f.StringVar(&out.authFile, "auth-file", "", "read owner-supplied auth.json from this file: absolute, regular, owner-only (0600), on a tmpfs; removed once open")
-	f.DurationVar(&out.handoffTimeout, "handoff-timeout", 2*time.Minute, "maximum wait for socket credential handoff")
+	f.DurationVar(&out.handoffTimeout, "handoff-timeout", 2*time.Minute, "maximum wait for the credential handoff")
 	profile := f.String("profile", "", profileUsage)
 	runID := f.Int("run-id", 0, "durable Run ID; omit for a local session")
 	if err := f.Parse(args); err != nil {
@@ -201,8 +201,23 @@ func sessionFlags(f *flag.FlagSet, args []string, runtimeDir, codex, model *stri
 	return out, nil
 }
 
-// openAuth opens the credential stream: this process's stdin, one handoff on
-// a socket directly inside the private runtime, or a private tmpfs file.
+// The job step runtime names the web's Run credential route, and the file
+// holding the pod's step token, to an exact task's command in these
+// variables. A pod it does not run has neither. stepCAFileEnv is optional:
+// the roots an https route is verified against instead of the system's.
+const (
+	runCredentialURLEnv = "JETBRIDGE_RUN_CREDENTIAL_URL"
+	stepTokenFileEnv    = "JETBRIDGE_STEP_TOKEN_FILE"
+	stepCAFileEnv       = "JETBRIDGE_STEP_CA_FILE"
+)
+
+// openAuth opens the credential stream: this process's stdin, a private
+// tmpfs file, or one handoff from the web. The handoff, --auth-socket, has
+// two transports and the runtime the worker runs under picks between them:
+// where the runtime names a Run credential URL the worker is in a pod
+// nothing can exec into and pulls the credential from the web; anywhere else
+// it listens on the socket, directly inside the private runtime, for the
+// helper the web execs. One image and one command line serve both.
 func (o sessionOptions) openAuth(ctx context.Context, runtimeDir string) (io.ReadCloser, error) {
 	if o.authFile != "" {
 		return openAuthFile(o.authFile)
@@ -211,6 +226,15 @@ func (o sessionOptions) openAuth(ctx context.Context, runtimeDir string) (io.Rea
 		runID := 0
 		if o.runID != nil {
 			runID = *o.runID
+		}
+		if target := os.Getenv(runCredentialURLEnv); target != "" {
+			token := os.Getenv(stepTokenFileEnv)
+			if token == "" {
+				return nil, fmt.Errorf("%s is set, so the credential is pulled from the web, but %s names no step token file", runCredentialURLEnv, stepTokenFileEnv)
+			}
+			return session.PullCredentialHandoff(ctx, session.PullOptions{
+				URL: target, TokenFile: token, CAFile: os.Getenv(stepCAFileEnv), RunID: runID, Timeout: o.handoffTimeout,
+			})
 		}
 		return session.ListenCredentialHandoff(ctx, runtimeDir, o.authSocket, runID, o.handoffTimeout)
 	}

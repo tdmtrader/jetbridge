@@ -92,7 +92,9 @@ func Open(ctx context.Context, opts Options) (s *Session, err error) {
 	auth, err := io.ReadAll(io.LimitReader(opts.Auth, maxCredentialBytes+1))
 	if err != nil || len(auth) > maxCredentialBytes || opts.Provider.CheckAuth(auth) != nil {
 		clear(auth)
-		if errors.Is(err, ErrCredentialHandoffTimeout) {
+		// A handoff that timed out or that the web ended says why, and what
+		// it says is the handoff's own text, never the stream's content.
+		if errors.Is(err, ErrCredentialHandoffTimeout) || errors.Is(err, ErrCredentialHandoffRefused) {
 			return s, err
 		}
 		if ctx.Err() != nil {
