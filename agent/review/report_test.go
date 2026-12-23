@@ -81,8 +81,6 @@ func TestRejectInvalidAssessments(t *testing.T) {
 		"null":             strings.Replace(cleanAssessment, `"findings":[]`, `"findings":null`, 1),
 		"traversal":        strings.Replace(locatedAssessment, `"path":"parser.go"`, `"path":"../parser.go"`, 1),
 		"absolute":         strings.Replace(locatedAssessment, `"path":"parser.go"`, `"path":"/parser.go"`, 1),
-		"invalid-line":     strings.Replace(locatedAssessment, `"end_line":2`, `"end_line":999`, 1),
-		"reversed-lines":   strings.Replace(locatedAssessment, `"end_line":2`, `"end_line":1`, 1),
 		"unknown-side":     strings.Replace(locatedAssessment, `"side":"head"`, `"side":"other"`, 1),
 		"unknown-file":     strings.Replace(cleanAssessment, `"deleted.txt"`, `"invented.go"`, 1),
 		"unknown-severity": strings.Replace(locatedAssessment, `"severity":"high"`, `"severity":"critical"`, 1),
@@ -116,5 +114,44 @@ func TestDeletedLocationAndForgedProvenance(t *testing.T) {
 	data, _ = json.Marshal(r)
 	if _, err := ParseReport(data, b); err == nil {
 		t.Fatal("accepted false clean verdict")
+	}
+}
+
+// A line range outside the file must not cost the review its findings. The
+// finding stays, at its severity, and says its location could not be verified.
+func TestReportKeepsFindingsWithABadLineRange(t *testing.T) {
+	b := captureTest(t)
+	good := `{"id":"g","severity":"low","dimension":"testing","title":"Other","explanation":"Still delivered.","recommendation":"Keep it.","location":{"side":"head","path":"parser.go","start_line":1,"end_line":1}}`
+	for name, lines := range map[string]string{
+		"past the end":      `"start_line":900,"end_line":901`,
+		"ends past the end": `"start_line":2,"end_line":901`,
+		"reversed":          `"start_line":2,"end_line":1`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			raw := strings.Replace(locatedAssessment, `"start_line":2,"end_line":2`, lines, 1)
+			raw = strings.Replace(raw, `"findings":[`, `"findings":[`+good+`,`, 1)
+			r, err := reportTest(t, b, raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(r.Assessment.Findings) != 2 || r.Assessment.Findings[0].Explanation != "Still delivered." {
+				t.Fatalf("lost a finding: %+v", r.Assessment.Findings)
+			}
+			bad := r.Assessment.Findings[1]
+			if bad.Severity != "high" || !strings.Contains(bad.Explanation, "Location unverified") {
+				t.Fatalf("bad location is not marked: %+v", bad)
+			}
+			if !strings.Contains(strings.Join(r.Assessment.Limitations, " "), "f-002") {
+				t.Fatalf("limitations do not name the finding: %q", r.Assessment.Limitations)
+			}
+			d, err := Evaluate(r, Policy{BlockAt: "high"})
+			if err != nil || d.Pass {
+				t.Fatalf("the finding no longer blocks: %+v %v", d, err)
+			}
+			data, _ := json.Marshal(r)
+			if _, err := ParseReport(data, b); err != nil {
+				t.Fatalf("the published report does not read back: %v", err)
+			}
+		})
 	}
 }

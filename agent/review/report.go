@@ -117,7 +117,10 @@ func BuildReport(bundle *Bundle, data []byte, meta Metadata) (*Report, error) {
 	if err := decodeSchema(data, compiledAssessment, &assessment); err != nil {
 		return nil, err
 	}
-	missing, err := validateAssessment(bundle, &assessment)
+	for i := range assessment.Findings {
+		assessment.Findings[i].ID = fmt.Sprintf("f-%03d", i+1)
+	}
+	missing, err := validateAssessment(bundle, &assessment, true)
 	if err != nil {
 		return nil, err
 	}
@@ -128,9 +131,6 @@ func BuildReport(bundle *Bundle, data []byte, meta Metadata) (*Report, error) {
 	assessment.Limitations = appendLimitation(assessment.Limitations, "Tests and repository code were not executed.")
 	if bundle.Manifest.PlanDigest == nil {
 		assessment.Limitations = appendLimitation(assessment.Limitations, "No plan was supplied; plan compliance was not assessed.")
-	}
-	for i := range assessment.Findings {
-		assessment.Findings[i].ID = fmt.Sprintf("f-%03d", i+1)
 	}
 	r := &Report{SchemaVersion: "review/v1", RunID: meta.RunID, Assessment: assessment, Provenance: Provenance{
 		InputDigest: bundle.Digest, BaseCommit: bundle.Manifest.BaseCommit, HeadCommit: bundle.Manifest.HeadCommit,
@@ -183,7 +183,7 @@ func ParseReport(data []byte, bundle *Bundle) (*Report, error) {
 	if p.InputDigest != bundle.Digest || p.BaseCommit != bundle.Manifest.BaseCommit || p.HeadCommit != bundle.Manifest.HeadCommit {
 		return nil, errors.New("report provenance does not match the input")
 	}
-	missing, err := validateAssessment(bundle, &r.Assessment)
+	missing, err := validateAssessment(bundle, &r.Assessment, false)
 	if err != nil {
 		return nil, err
 	}
@@ -214,7 +214,10 @@ func (b *Bundle) changedFiles() map[string]bool {
 	return changed
 }
 
-func validateAssessment(b *Bundle, a *Assessment) ([]string, error) {
+// validateAssessment checks an assessment against the bundle. With repair, a
+// line range outside its file is moved inside it and marked instead of
+// refused: a model's miscounted line must not discard the whole review.
+func validateAssessment(b *Bundle, a *Assessment, repair bool) ([]string, error) {
 	if strings.TrimSpace(a.Summary) == "" {
 		return nil, errors.New("empty summary")
 	}
@@ -237,7 +240,7 @@ func validateAssessment(b *Bundle, a *Assessment) ([]string, error) {
 		return nil, err
 	}
 	defer root.Close()
-	for _, f := range a.Findings {
+	for i, f := range a.Findings {
 		loc := f.Location
 		if strings.TrimSpace(f.Title) == "" || strings.TrimSpace(f.Explanation) == "" || strings.TrimSpace(f.Recommendation) == "" {
 			return nil, errors.New("empty finding text")
@@ -260,8 +263,18 @@ func validateAssessment(b *Bundle, a *Assessment) ([]string, error) {
 		if len(data) > 0 && data[len(data)-1] != '\n' {
 			lines++
 		}
+		// An empty file still has a first line to point at.
+		lines = max(lines, 1)
 		if loc.StartLine < 1 || loc.EndLine < loc.StartLine || loc.EndLine > lines {
-			return nil, errors.New("finding line range is outside source")
+			if !repair {
+				return nil, errors.New("finding line range is outside source")
+			}
+			note := fmt.Sprintf("Location unverified: the review cited lines %d-%d of %s/%s, which is not a range in that file.", loc.StartLine, loc.EndLine, loc.Side, loc.Path)
+			fixed := &a.Findings[i]
+			fixed.Location.StartLine = min(max(loc.StartLine, 1), lines)
+			fixed.Location.EndLine = min(max(loc.EndLine, fixed.Location.StartLine), lines)
+			fixed.Explanation += "\n\n" + note
+			a.Limitations = append(a.Limitations, f.ID+": "+note)
 		}
 	}
 	missing := []string{}

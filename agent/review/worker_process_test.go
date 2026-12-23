@@ -79,6 +79,7 @@ func (r *review) unpublished(t *testing.T) {
 func TestReviewSessionPublishesTheModelsAssessment(t *testing.T) {
 	head := finding(Location{Side: "head", Path: "parser.go", StartLine: 2, EndLine: 2})
 	deleted := finding(Location{Side: "base", Path: "deleted.txt", StartLine: 1, EndLine: 1})
+	beyond := finding(Location{Side: "head", Path: "parser.go", StartLine: 999, EndLine: 999})
 	for name, tc := range map[string]struct {
 		complete bool
 		findings []Finding
@@ -88,6 +89,7 @@ func TestReviewSessionPublishesTheModelsAssessment(t *testing.T) {
 		"finding":           {true, []Finding{head}, "findings"},
 		"deleted finding":   {true, []Finding{deleted}, "findings"},
 		"incomplete review": {false, nil, "incomplete"},
+		"line beyond file":  {true, []Finding{beyond}, "findings"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			diff := codextest.ToolCall("review_input", "read", map[string]any{"path": "change.diff"})
@@ -143,7 +145,6 @@ func TestReviewSessionInspectsThroughCodeMode(t *testing.T) {
 // Anything that fails the session or its assessment publishes nothing.
 func TestReviewSessionPublishesNothingWhenRefused(t *testing.T) {
 	foreign := finding(Location{Side: "head", Path: "../auth.json", StartLine: 1, EndLine: 1})
-	beyond := finding(Location{Side: "head", Path: "parser.go", StartLine: 999, EndLine: 999})
 	for name, tc := range map[string]struct {
 		turns  []codextest.Turn
 		reason string
@@ -156,7 +157,6 @@ func TestReviewSessionPublishesNothingWhenRefused(t *testing.T) {
 		// Codex writes an empty last message for a turn that says nothing.
 		"no assessment":      {[]codextest.Turn{func(codextest.Request) []codextest.Item { return nil }}, "invalid review JSON"},
 		"path outside input": {codextest.Steps(codextest.Say(assessment(t, true, foreign))), ""},
-		"line beyond file":   {codextest.Steps(codextest.Say(assessment(t, true, beyond))), ""},
 	} {
 		t.Run(name, func(t *testing.T) {
 			r, _, err := runReview(t, tc.turns...)
