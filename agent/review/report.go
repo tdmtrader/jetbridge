@@ -37,6 +37,12 @@ func AssessmentSchema() []byte {
 	delete(defs, "assessment")
 	assessment["$defs"] = defs
 	assessment["$schema"] = root["$schema"]
+	// A model's line 0 is repaired like any other bad line, so it must get
+	// past this contract. The published report's schema still refuses it.
+	location := defs["location"].(map[string]any)["properties"].(map[string]any)
+	for _, name := range []string{"start_line", "end_line"} {
+		delete(location[name].(map[string]any), "minimum")
+	}
 	b, err := json.Marshal(assessment)
 	if err != nil {
 		panic(err)
@@ -263,9 +269,13 @@ func validateAssessment(b *Bundle, a *Assessment, repair bool) ([]string, error)
 		if len(data) > 0 && data[len(data)-1] != '\n' {
 			lines++
 		}
-		// An empty file still has a first line to point at.
+		// An empty file has no line, but a location needs one: 1 stands in.
+		empty := lines == 0
 		lines = max(lines, 1)
-		if loc.StartLine < 1 || loc.EndLine < loc.StartLine || loc.EndLine > lines {
+		outside := loc.StartLine < 1 || loc.EndLine < loc.StartLine || loc.EndLine > lines
+		// A published report is read back with its note already written, so
+		// only the first pass flags line 1 of an empty file.
+		if outside || (repair && empty) {
 			if !repair {
 				return nil, errors.New("finding line range is outside source")
 			}
