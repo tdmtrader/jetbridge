@@ -22,6 +22,7 @@ Feature: Producing typed findings without retaining session credentials
       | "deletion-finding" | "findings"    |
       | "partial"          | "incomplete"  |
       | "missing-coverage" | "incomplete"  |
+      | "invalid-line"     | "findings"    |
 
   Scenario Outline: Invalid model results never become authoritative reports
     When the review worker receives model output <mode>
@@ -37,7 +38,6 @@ Feature: Producing typed findings without retaining session credentials
       | "missing"       |
       | "malformed"     |
       | "forbidden"     |
-      | "invalid-line"  |
       | "foreign-path"  |
       | "unknown-field" |
       | "timeout"       |
