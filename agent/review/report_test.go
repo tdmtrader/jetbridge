@@ -126,6 +126,8 @@ func TestReportKeepsFindingsWithABadLineRange(t *testing.T) {
 		"past the end":      `"start_line":900,"end_line":901`,
 		"ends past the end": `"start_line":2,"end_line":901`,
 		"reversed":          `"start_line":2,"end_line":1`,
+		"line zero":         `"start_line":0,"end_line":0`,
+		"negative":          `"start_line":-3,"end_line":2`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			raw := strings.Replace(locatedAssessment, `"start_line":2,"end_line":2`, lines, 1)
