@@ -219,6 +219,113 @@ var _ = Describe("PipelineLifecycle", func() {
 			})
 		})
 
+		Context("builds of the setting job that finish around one another", func() {
+			var child db.Pipeline
+
+			create := func() db.Build {
+				build, err := defaultJob.CreateBuild(defaultBuildCreatedBy)
+				Expect(err).ToNot(HaveOccurred())
+				return build
+			}
+			finish := func(build db.Build, status db.BuildStatus) {
+				Expect(build.Finish(status)).To(Succeed())
+			}
+			rerun := func(build db.Build) db.Build {
+				found, err := build.Reload()
+				Expect(err).ToNot(HaveOccurred())
+				Expect(found).To(BeTrue())
+				again, err := defaultJob.RerunBuild(build, defaultBuildCreatedBy)
+				Expect(err).ToNot(HaveOccurred())
+				return again
+			}
+			set := func(build db.Build) {
+				ref := atc.PipelineRef{Name: "child-pipeline"}
+				from := db.ConfigVersion(0)
+				existing, found, err := defaultTeam.Pipeline(ref)
+				Expect(err).ToNot(HaveOccurred())
+				if found {
+					from = existing.ConfigVersion()
+				}
+				child, _, err = build.SavePipeline(ref, defaultTeam.ID(), defaultPipelineConfig, from, false)
+				Expect(err).ToNot(HaveOccurred())
+			}
+			archived := func() bool {
+				Expect(pl.ArchiveAbandonedPipelines()).To(Succeed())
+				found, err := child.Reload()
+				Expect(err).ToNot(HaveOccurred())
+				Expect(found).To(BeTrue())
+				return child.Archived()
+			}
+
+			It("archives a child dropped by a success that a failure follows before the collector runs", func() {
+				setter := create()
+				set(setter)
+				finish(setter, db.BuildStatusSucceeded)
+				finish(create(), db.BuildStatusSucceeded)
+				finish(create(), db.BuildStatusFailed)
+
+				Expect(archived()).To(BeTrue())
+			})
+
+			It("archives on a successful rerun, newer than the setter, of a build that did not set it", func() {
+				older := create()
+				finish(older, db.BuildStatusSucceeded)
+				setter := create()
+				set(setter)
+				finish(setter, db.BuildStatusSucceeded)
+				finish(rerun(older), db.BuildStatusSucceeded)
+
+				Expect(archived()).To(BeTrue())
+			})
+
+			It("keeps the child through a failed rerun", func() {
+				setter := create()
+				set(setter)
+				finish(setter, db.BuildStatusSucceeded)
+				finish(rerun(setter), db.BuildStatusFailed)
+
+				Expect(archived()).To(BeFalse())
+			})
+
+			It("keeps the child when a successful rerun sets it again", func() {
+				setter := create()
+				set(setter)
+				finish(setter, db.BuildStatusSucceeded)
+				again := rerun(setter)
+				set(again)
+				finish(again, db.BuildStatusSucceeded)
+
+				Expect(archived()).To(BeFalse())
+			})
+
+			It("keeps the child when an older build succeeds after a newer one set it", func() {
+				older, newer := create(), create()
+				set(newer)
+				finish(newer, db.BuildStatusSucceeded)
+				finish(older, db.BuildStatusSucceeded)
+
+				Expect(archived()).To(BeFalse())
+			})
+
+			It("keeps the child while a newer build is still running", func() {
+				setter := create()
+				set(setter)
+				finish(setter, db.BuildStatusSucceeded)
+				create()
+
+				Expect(archived()).To(BeFalse())
+			})
+
+			It("archives a child that an older build sets after a newer one succeeded without it", func() {
+				older, newer := create(), create()
+				finish(newer, db.BuildStatusSucceeded)
+				set(older)
+				finish(older, db.BuildStatusSucceeded)
+
+				Expect(archived()).To(BeTrue())
+			})
+		})
+
 		Context("child pipelines set further pipelines", func() {
 			var chain []db.Pipeline
 
