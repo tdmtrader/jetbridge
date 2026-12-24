@@ -188,6 +188,68 @@ var _ = Describe("PipelineLifecycle", func() {
 			})
 		})
 
+		Context("a successful build no longer sets the template its job set", func() {
+			var childTemplate db.Pipeline
+
+			BeforeEach(func() {
+				setTemplateBuild, _ := defaultJob.CreateBuild(defaultBuildCreatedBy)
+
+				var saveErr error
+				childTemplate, _, saveErr = setTemplateBuild.SavePipeline(
+					atc.PipelineRef{Name: "child-template"},
+					defaultTeam.ID(),
+					atc.Config{Template: true, Jobs: atc.JobConfigs{{Name: "entry"}}},
+					db.ConfigVersion(0),
+					false,
+				)
+				Expect(saveErr).ToNot(HaveOccurred())
+				Expect(setTemplateBuild.Finish(db.BuildStatusSucceeded)).To(Succeed())
+
+				laterBuild, _ := defaultJob.CreateBuild(defaultBuildCreatedBy)
+				Expect(laterBuild.Finish(db.BuildStatusSucceeded)).To(Succeed())
+			})
+
+			It("leaves the template and its jobs alone", func() {
+				Expect(childTemplate.Reload()).To(BeTrue())
+				Expect(childTemplate.Archived()).To(BeFalse())
+
+				config, configErr := childTemplate.Config()
+				Expect(configErr).ToNot(HaveOccurred())
+				Expect(config.Jobs).To(HaveLen(1))
+			})
+		})
+
+		Context("child pipelines set further pipelines", func() {
+			var chain []db.Pipeline
+
+			BeforeEach(func() {
+				build, _ := defaultJob.CreateBuild(defaultBuildCreatedBy)
+				child, _, _ := build.SavePipeline(atc.PipelineRef{Name: "child"}, defaultTeam.ID(), defaultPipelineConfig, db.ConfigVersion(0), false)
+				Expect(build.Finish(db.BuildStatusSucceeded)).To(Succeed())
+
+				job, _, _ := child.Job("some-job")
+				childBuild, _ := job.CreateBuild(defaultBuildCreatedBy)
+				grandchild, _, _ := childBuild.SavePipeline(atc.PipelineRef{Name: "grandchild"}, defaultTeam.ID(), defaultPipelineConfig, db.ConfigVersion(0), false)
+				Expect(childBuild.Finish(db.BuildStatusSucceeded)).To(Succeed())
+				chain = []db.Pipeline{child, grandchild}
+
+				laterBuild, _ := defaultJob.CreateBuild(defaultBuildCreatedBy)
+				Expect(laterBuild.Finish(db.BuildStatusSucceeded)).To(Succeed())
+			})
+
+			It("archives one more level on each pass", func() {
+				Expect(chain[0].Reload()).To(BeTrue())
+				Expect(chain[1].Reload()).To(BeTrue())
+				Expect(chain[0].Archived()).To(BeTrue())
+				Expect(chain[1].Archived()).To(BeFalse())
+
+				Expect(pl.ArchiveAbandonedPipelines()).To(Succeed())
+
+				Expect(chain[1].Reload()).To(BeTrue())
+				Expect(chain[1].Archived()).To(BeTrue())
+			})
+		})
+
 		Context("the pipeline is the payload of a numbered run", func() {
 			var payload db.Pipeline
 
