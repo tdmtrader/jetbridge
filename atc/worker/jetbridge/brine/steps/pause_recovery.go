@@ -2,15 +2,12 @@ package steps
 
 import (
 	"bytes"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"strings"
 	"time"
 
-	"code.cloudfoundry.org/lager/v3"
-	"code.cloudfoundry.org/lager/v3/lagerctx"
 	"github.com/brine-dev/brine-go/pkg/brine"
 	"github.com/concourse/concourse/atc/db"
 	"github.com/concourse/concourse/atc/runtime"
@@ -64,7 +61,6 @@ type PauseRecovery struct {
 	result         runtime.ProcessResult
 	err            error
 	stdout, stderr string
-	runtimeLog     string
 }
 
 func PauseRecoveryDefinitions() []brine.StepDefinition {
@@ -83,75 +79,115 @@ func PauseRecoveryDefinitions() []brine.StepDefinition {
 			}),
 		Assert[PauseRecovery]("the task reports {string} after {int} pod creations and {int} exec attempts",
 			func(in PauseRecovery, a Args) error {
-
-				in.api.mu.Lock()
-				creates := 0
-				for _, r := range in.api.requests {
-					if r.method == http.MethodPost && r.path == "/api/v1/namespaces/"+in.worker.Namespace+"/pods" && r.status == http.StatusCreated && r.err == nil {
-						creates++
-					}
-				}
-				in.api.mu.Unlock()
-				if creates != a.Int(1) {
-					return fmt.Errorf("observed %d successful pod creations, want %d", creates, a.Int(1))
-				}
-				in.exec.mu.Lock()
-				defer in.exec.mu.Unlock()
-				if len(in.exec.requests) != a.Int(2) {
-					return fmt.Errorf("observed %d runtime exec attempts, want %d", len(in.exec.requests), a.Int(2))
+				if err := requirePauseAttempts(in, a.Int(1), a.Int(2)); err != nil {
+					return err
 				}
 				switch a.String(0) {
-				case "success", "success with OOM diagnostics", "success with eviction log":
+				case "success":
 					if in.err != nil || in.result.ExitStatus != 0 || in.stdout != "hello\n" {
 						return fmt.Errorf("task did not recover: exit=%d error=%v stdout=%q", in.result.ExitStatus, in.err, in.stdout)
-					}
-					if a.String(0) == "success with OOM diagnostics" && (!strings.Contains(in.stderr, "Pod Failure Diagnostics") || !strings.Contains(in.stderr, "OOMKilled")) {
-						return fmt.Errorf("replacement lost the dead pod diagnostics: %q", in.stderr)
-					}
-					if a.String(0) == "success with eviction log" {
-						if err := requirePauseReplacementLog(in.runtimeLog, in.handle, "Failed", "Evicted"); err != nil {
-							return err
-						}
 					}
 				case "startup failure":
 					if in.err == nil || !strings.Contains(in.err.Error(), "pod terminated before exec could run") {
 						return fmt.Errorf("expected startup failure after replacement was spent, got %v", in.err)
 					}
 				case "exec failure":
-					if in.err == nil || !strings.Contains(in.err.Error(), "exec in pod") {
+					_, interrupted := runtime.InterruptionOf(in.err)
+					if in.err == nil || interrupted || !strings.Contains(in.err.Error(), "exec in pod") {
 						return fmt.Errorf("expected exec failure after replacement was spent, got %v", in.err)
 					}
 				default:
 					return fmt.Errorf("unknown expected outcome %q", a.String(0))
 				}
-				for _, r := range in.exec.requests {
-					if r.method != http.MethodPost || r.path != "/api/v1/namespaces/"+in.worker.Namespace+"/pods/"+in.handle+"/exec" || r.query.Get("container") != "main" || r.query.Get("stdin") != "" || r.query.Get("tty") != "" {
-						return fmt.Errorf("unexpected runtime exec route/options: %+v", r)
-					}
-					argv := r.query["command"]
-					if len(argv) != 3 || argv[0] != "sh" || argv[1] != "-c" || !strings.Contains(argv[2], "'/bin/sh' '-c' 'echo hello'") {
-						return fmt.Errorf("runtime changed supervised command: %q", argv)
-					}
-				}
-				pods, err := in.worker.Clientset.CoreV1().Pods(in.worker.Namespace).List(in.worker.Ctx, metav1.ListOptions{})
+				pod, err := onlyPausePod(in)
 				if err != nil {
 					return err
 				}
-				if len(pods.Items) != 1 || pods.Items[0].Name != in.handle || pods.Items[0].UID == "" || pods.Items[0].UID == in.initial {
-					return fmt.Errorf("expected exactly one replacement of the original pod UID %s", in.initial)
+				if pod.UID == in.initial {
+					return fmt.Errorf("original pod UID %s was not replaced", in.initial)
+				}
+				return nil
+			}),
+		// The only creation is the fixture's own: a pod Run found may already
+		// hold the command, so its loss is the interruption the Repeat answers.
+		Assert[PauseRecovery]("the task is interrupted as {string} showing {string} with no replacement after {int} exec attempts",
+			func(in PauseRecovery, a Args) error {
+				if err := requirePauseAttempts(in, 1, a.Int(2)); err != nil {
+					return err
+				}
+				pod, err := onlyPausePod(in)
+				if err != nil {
+					return err
+				}
+				if pod.UID != in.initial {
+					return fmt.Errorf("original pod UID %s was replaced by %s", in.initial, pod.UID)
+				}
+				lost, ok := runtime.InterruptionOf(in.err)
+				if !ok {
+					return fmt.Errorf("expected a runtime.InterruptionError, got %T: %v", in.err, in.err)
+				}
+				want := runtime.Interruption{Reason: runtime.InterruptionReason(a.String(0)), Pod: in.handle, Node: pod.Spec.NodeName, CommandStarted: true}
+				if lost != want {
+					return fmt.Errorf("interruption %+v, want %+v (error: %v)", lost, want, in.err)
+				}
+				if in.stdout != "" {
+					return fmt.Errorf("command ran in the dead pod: %q", in.stdout)
+				}
+				if !strings.Contains(in.stderr, "Pod Failure Diagnostics") || !strings.Contains(in.stderr, a.String(1)) {
+					return fmt.Errorf("build log lost the dead pod diagnostics: %q", in.stderr)
 				}
 				return nil
 			}),
 	}
 }
 
+func requirePauseAttempts(in PauseRecovery, wantCreates, wantExecs int) error {
+	in.api.mu.Lock()
+	creates := 0
+	for _, r := range in.api.requests {
+		if r.method == http.MethodPost && r.path == "/api/v1/namespaces/"+in.worker.Namespace+"/pods" && r.status == http.StatusCreated && r.err == nil {
+			creates++
+		}
+	}
+	in.api.mu.Unlock()
+	if creates != wantCreates {
+		return fmt.Errorf("observed %d successful pod creations, want %d", creates, wantCreates)
+	}
+	in.exec.mu.Lock()
+	defer in.exec.mu.Unlock()
+	if len(in.exec.requests) != wantExecs {
+		return fmt.Errorf("observed %d runtime exec attempts, want %d", len(in.exec.requests), wantExecs)
+	}
+	for _, r := range in.exec.requests {
+		if r.method != http.MethodPost || r.path != "/api/v1/namespaces/"+in.worker.Namespace+"/pods/"+in.handle+"/exec" || r.query.Get("container") != "main" || r.query.Get("stdin") != "" || r.query.Get("tty") != "" {
+			return fmt.Errorf("unexpected runtime exec route/options: %+v", r)
+		}
+		argv := r.query["command"]
+		if len(argv) != 3 || argv[0] != "sh" || argv[1] != "-c" || !strings.Contains(argv[2], "'/bin/sh' '-c' 'echo hello'") {
+			return fmt.Errorf("runtime changed supervised command: %q", argv)
+		}
+	}
+	return nil
+}
+
+func onlyPausePod(in PauseRecovery) (corev1.Pod, error) {
+	pods, err := in.worker.Clientset.CoreV1().Pods(in.worker.Namespace).List(in.worker.Ctx, metav1.ListOptions{})
+	if err != nil {
+		return corev1.Pod{}, err
+	}
+	if len(pods.Items) != 1 || pods.Items[0].Name != in.handle || pods.Items[0].UID == "" {
+		return corev1.Pod{}, fmt.Errorf("expected only pod %s, got %d pods", in.handle, len(pods.Items))
+	}
+	return pods.Items[0], nil
+}
+
 func runPauseRecovery(in LiveTaskPlan, rec *brine.Recorder, when, cause string) (PauseRecovery, error) {
-	secondDeath := cause == "Evicted then TERM"
+	secondDeath := cause == "TERM then TERM"
 	if secondDeath {
 		if when != "before startup" {
 			return PauseRecovery{}, fmt.Errorf("replacement death requires before startup")
 		}
-		cause = "Evicted"
+		cause = "TERM"
 	}
 	if cause != "TERM" && cause != "OOMKilled" && cause != "Evicted" || cause != "TERM" && when == "on both dials" {
 		return PauseRecovery{}, fmt.Errorf("unsupported pause death %q at %q", cause, when)
@@ -174,10 +210,6 @@ func runPauseRecovery(in LiveTaskPlan, rec *brine.Recorder, when, cause string) 
 	if err != nil {
 		return PauseRecovery{}, err
 	}
-	var runtimeLog liveLogBuffer
-	logger := lager.NewLogger("pause-pod")
-	logger.RegisterSink(lager.NewWriterSink(&runtimeLog, lager.DEBUG))
-	w.Ctx = lagerctx.NewContext(w.Ctx, logger)
 	config, err := liveKubernetesConfig()
 	if err != nil {
 		return PauseRecovery{}, err
@@ -265,7 +297,7 @@ func runPauseRecovery(in LiveTaskPlan, rec *brine.Recorder, when, cause string) 
 		return PauseRecovery{}, fmt.Errorf("pause-death premise failed: %w", fixtureErr)
 	}
 	fmt.Printf("real pause recovery %s: initial UID %s, result=%d error=%v stdout=%q\n", when, initial.UID, result.ExitStatus, waitErr, stdout.String())
-	return PauseRecovery{worker: w, handle: handle, initial: initial.UID, api: api, exec: execTrace, result: result, err: waitErr, stdout: stdout.String(), stderr: stderr.String(), runtimeLog: runtimeLog.String()}, nil
+	return PauseRecovery{worker: w, handle: handle, initial: initial.UID, api: api, exec: execTrace, result: result, err: waitErr, stdout: stdout.String(), stderr: stderr.String()}, nil
 }
 
 // Stop only the owned pod: TERM or an independently verified 64Mi cgroup OOM.
@@ -331,27 +363,4 @@ func stopPausePod(w WorkerReady, executor jetbridge.PodExecutor, handle, cause s
 		case <-time.After(100 * time.Millisecond):
 		}
 	}
-}
-
-func requirePauseReplacementLog(raw, handle, phase, reason string) error {
-	for _, line := range strings.Split(raw, "\n") {
-		if line == "" {
-			continue
-		}
-		var entry struct {
-			Message string
-			Data    map[string]any
-		}
-		if err := json.Unmarshal([]byte(line), &entry); err != nil {
-			return fmt.Errorf("decode actual runtime log: %w", err)
-		}
-		if entry.Message != "pause-pod.recreate-pause-pod.replacing-dead-pause-pod" {
-			continue
-		}
-		if entry.Data["pod"] != handle || entry.Data["phase"] != phase || entry.Data["reason"] != reason {
-			return fmt.Errorf("replacement log data %v, want pod=%s phase=%s reason=%s", entry.Data, handle, phase, reason)
-		}
-		return nil
-	}
-	return fmt.Errorf("missing actual pause-pod replacement log: %s", raw)
 }
