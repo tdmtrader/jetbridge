@@ -27,12 +27,12 @@ import (
 //
 // The phase is not the signal. A pause pod the GC reaper collects or a node
 // drain stops exits 0 and is Succeeded; an evicted or preempted one is Failed
-// with a Reason; an OOM of the pause process is Failed as well. In every one
-// of those the step has run nothing yet, so replacing the pod costs a pod
-// creation and refusing costs the user a failed build. It is what has happened
-// to the STEP, not what phase the pod is in, that decides: the pod is replaced
-// at most once, and never once the step's command may have started in it,
-// because a second exec would run the command's side effects a second time.
+// with a Reason; an OOM of the pause process is Failed as well. Where the step
+// has run nothing yet, replacing the pod costs a pod creation and refusing
+// costs the user a failed build. It is what has happened to the STEP, not what
+// phase the pod is in, that decides: the pod is replaced at most once, and a
+// command that may already have run is not run again behind the Repeat
+// (rerunIsTheRepeats), because its side effects would happen twice.
 //
 // pod may be nil, in which case the current pod is fetched. It returns an
 // error describing why no replacement was made. An interruption is how the

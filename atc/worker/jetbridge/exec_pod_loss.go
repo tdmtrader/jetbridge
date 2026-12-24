@@ -159,8 +159,8 @@ func (p *execProcess) awaitPodLoss(ctx context.Context) *podLoss {
 	}
 }
 
-// podLostUnderCommand reads a pause pod seen while its step's command runs.
-// The pause container outlives every exec, so a pod that is being deleted or
+// podLostUnderCommand reads a pause pod that the step's command is, or may
+// have been, running in. The pause container outlives every exec, so a pod that is being deleted or
 // has reached a terminal phase has taken, or is about to take, the command
 // with it. pod is nil when it is gone.
 func (p *execProcess) podLostUnderCommand(pod *corev1.Pod) *podLoss {

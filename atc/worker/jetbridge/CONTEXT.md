@@ -210,10 +210,13 @@ An ordinary build's pause pod keeps running until its build ends.
 
 **Pause-pod replacement**:
 Replacing a pause pod at most once if it dies before the step's command
-started. Never when the command may have begun, in this web or in one before
-it: such a step ends with an **Interruption** when its pod is lost, and only a
-**Repeat** runs it again. A check is the exception for a pod it finds, which
-is an earlier check's. Never when a capture holds the source, never when the pod's own init container failed. A failed
+started. A task, get or put waiting on a pod its command may have begun in, in
+this web or in one before it, ends with an **Interruption** when the pod is
+lost, and only a **Repeat** runs it again. A web that comes to a pod already
+ended, with no exit recorded and nothing to say it was taken, still replaces it
+([ADR-0015](../../../docs/adr/0015-a-step-lost-with-its-node-is-repeated.md)).
+Never when a capture holds the
+source, never when the pod's own init container failed. A failed
 replacement still spends the one attempt. An exact execution's start names
 the replacement, not the Pod admission saw, and a replacement on a node other
 than the admitted one is refused before the start. A step run again over an

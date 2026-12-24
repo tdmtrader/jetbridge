@@ -11,8 +11,7 @@ package jetbridge
 // again, and it is taken only for a container whose spec carries a Repeat: a
 // task, a get, a put or a check the engine decided to repeat. It removes by
 // force only a pod that is terminal (awaitInterruptedPodDead), and it loosens
-// nothing for recreatePausePod, which still refuses once the command may have
-// started.
+// nothing for recreatePausePod, which makes no Repeat.
 //
 // The repeat does not keep the step directory. Each repeat writes a
 // directory of its own (repeatStepDirectory), so what an interrupted run left

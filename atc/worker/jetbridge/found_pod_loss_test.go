@@ -1,8 +1,7 @@
 package jetbridge
 
-// A pause pod whose step command may already have run is never replaced behind
-// the back of the step's Repeat: not a pod a web before this one left, and not
-// one whose kubelet accepted this web's exec.
+// A task, get or put waiting on a pause pod its command may already have run in
+// does not replace it behind the back of the step's Repeat.
 
 import (
 	"context"
