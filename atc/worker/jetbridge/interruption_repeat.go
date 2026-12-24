@@ -11,8 +11,8 @@ package jetbridge
 // again, and it is taken only for a container whose spec carries a Repeat: a
 // task, a get, a put or a check the engine decided to repeat. It removes by
 // force only a pod that is terminal (awaitInterruptedPodDead), and it loosens
-// nothing for recreatePausePod, which still refuses once the exec transport
-// has carried a byte.
+// nothing for recreatePausePod, which still refuses once the command may have
+// started.
 //
 // The repeat does not keep the step directory. Each repeat writes a
 // directory of its own (repeatStepDirectory), so what an interrupted run left
@@ -31,7 +31,6 @@ import (
 	"code.cloudfoundry.org/lager/v3"
 	"code.cloudfoundry.org/lager/v3/lagerctx"
 	"github.com/concourse/concourse/artifactwire"
-	"github.com/concourse/concourse/atc/db"
 	"github.com/concourse/concourse/atc/runtime"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -305,7 +304,7 @@ func (c *Container) confirmLostRunDead(ctx context.Context) error {
 // pod it finds is that of a check before it (noteRunFound), which says
 // nothing of which run is later.
 func (c *Container) laterRun(labels map[string]string) bool {
-	if c.containerSpec.Type == db.ContainerTypeCheck || c.metadata.Type == db.ContainerTypeCheck {
+	if c.isCheck() {
 		return false
 	}
 	number, err := strconv.Atoi(labels[repeatLabelKey])

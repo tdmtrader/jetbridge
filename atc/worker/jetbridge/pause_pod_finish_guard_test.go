@@ -41,6 +41,7 @@ var executorsThatRunNothingOnTheHost = map[string]string{
 	"atc/worker/jetbridge:lastWordsExecutor":               "writes a line to stdout and runs nothing",
 	"atc/worker/jetbridge:tarLikeExecutor":                 "drains stdin, returns a fixed exit and runs nothing",
 	"atc/worker/jetbridge:endedPodExecutor":                "records the purpose, refuses every exec and runs nothing",
+	"atc/worker/jetbridge:scriptedExecutor":                "counts calls, returns a scripted error and runs nothing",
 	"atc/worker/jetbridge/brine/steps:runWitnessExecutor":  "hands every exec to localExecutor, which refuses the finish",
 	"atc/worker/jetbridge/brine/steps:lostOutcomeExecutor": "hands every exec to localExecutor, which refuses the finish",
 }

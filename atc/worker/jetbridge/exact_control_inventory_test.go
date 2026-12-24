@@ -71,7 +71,7 @@ var commandOrPodSites = map[string]string{
 	"exec_readiness.go:waitForRunning->recreatePausePod": "the same replacement from the readiness " +
 		"watch, sharing recreatePausePod's one-shot guard",
 	"exec_readiness.go:recreatePausePod->": "the one-shot replacement itself. Spent once per step " +
-		"whatever the outcome, refused outright once the transport went live, and refused for a " +
+		"whatever the outcome, refused outright once the command may have started, and refused for a " +
 		"capture-held source",
 	"exec_readiness.go:recreatePausePod->createPausePod": "recreatePausePod's own creation, after its " +
 		"guards",

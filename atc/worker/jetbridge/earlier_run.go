@@ -115,6 +115,12 @@ func (c *Container) repeatedInPlace() bool {
 	return !c.lookedUp && c.containerSpec.ExecutionControl == nil
 }
 
+// isCheck reports whether this is a check's container, which every check of
+// the resource reuses.
+func (c *Container) isCheck() bool {
+	return c.containerSpec.Type == db.ContainerTypeCheck || c.metadata.Type == db.ContainerTypeCheck
+}
+
 // mayHaveRunBefore reports whether a run of this step may have gone before
 // the one about to be made: its container was found already made, or this
 // container made a pod or a Job before.
@@ -134,7 +140,7 @@ func (c *Container) nameLaterRunDirectory() {
 	if !c.mayHaveRunBefore() || !c.repeatedInPlace() || c.containerSpec.Repeat != nil {
 		return
 	}
-	if c.containerSpec.Type == db.ContainerTypeCheck || c.metadata.Type == db.ContainerTypeCheck {
+	if c.isCheck() {
 		return
 	}
 	c.stepDirMu.Lock()
@@ -281,7 +287,7 @@ func (c *Container) deleteUnfollowedPod(ctx context.Context, pod *corev1.Pod) (r
 func (c *Container) noteRunFound(labels map[string]string) {
 	// A check reuses its container, and what it finds there was made for a
 	// check before it: that one's number says nothing of this one.
-	if c.containerSpec.Type == db.ContainerTypeCheck || c.metadata.Type == db.ContainerTypeCheck {
+	if c.isCheck() {
 		return
 	}
 	number, err := strconv.Atoi(labels[repeatLabelKey])

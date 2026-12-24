@@ -143,8 +143,7 @@ func (p *execProcess) awaitPodLoss(ctx context.Context) *podLoss {
 			return &podLoss{reason: reason, pod: pod, taken: true,
 				evidence: fmt.Sprintf("pod %s was deleted while the step's command was running", p.podName)}
 		case apierrors.IsNotFound(err):
-			return &podLoss{reason: runtime.InterruptionPodDeleted, taken: true,
-				evidence: fmt.Sprintf("pod %s no longer exists", p.podName)}
+			return p.podLostUnderCommand(nil)
 		case err != nil:
 			// An API server that did not answer is not a lost pod.
 			select {
@@ -154,7 +153,7 @@ func (p *execProcess) awaitPodLoss(ctx context.Context) *podLoss {
 			}
 			continue
 		}
-		if lost := podLostUnderCommand(pod); lost != nil {
+		if lost := p.podLostUnderCommand(pod); lost != nil {
 			return lost
 		}
 	}
@@ -163,8 +162,12 @@ func (p *execProcess) awaitPodLoss(ctx context.Context) *podLoss {
 // podLostUnderCommand reads a pause pod seen while its step's command runs.
 // The pause container outlives every exec, so a pod that is being deleted or
 // has reached a terminal phase has taken, or is about to take, the command
-// with it.
-func podLostUnderCommand(pod *corev1.Pod) *podLoss {
+// with it. pod is nil when it is gone.
+func (p *execProcess) podLostUnderCommand(pod *corev1.Pod) *podLoss {
+	if pod == nil {
+		return &podLoss{reason: runtime.InterruptionPodDeleted, taken: true,
+			evidence: fmt.Sprintf("pod %s no longer exists", p.podName)}
+	}
 	if pod.DeletionTimestamp != nil {
 		reason, _ := interruptionReasonForPod(pod, true)
 		return &podLoss{reason: reason, pod: pod, taken: true,

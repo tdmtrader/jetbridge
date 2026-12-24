@@ -525,13 +525,17 @@ func (p *execProcess) Wait(ctx context.Context) (result runtime.ProcessResult, r
 			"attempt": attempt + 1,
 			"error":   err.Error(),
 		})
-		// The dial never connected, so nothing of the step has run: replace
-		// the dead pause pod and try again.
+		// The dial never connected, so this exec ran nothing: replace the dead
+		// pause pod and try again, unless the command may have started in it
+		// before.
 		if recreateErr := p.recreatePausePod(ctx, nil); recreateErr != nil {
 			logger.Info("not-recreating-pause-pod", lager.Data{
 				"pod": p.podName,
 				"why": recreateErr.Error(),
 			})
+			if _, lost := runtime.InterruptionOf(recreateErr); lost {
+				err = preferContextCancellation(ctx, recreateErr)
+			}
 			break
 		}
 		// Wait for the new pod to be Running before retrying exec.
@@ -853,7 +857,7 @@ func (p *execProcess) confirmPodSurvivedExec(ctx context.Context, exitCode int) 
 // destroyed BEFORE its command ran is the case waitForRunning classifies,
 // recreatePausePod absorbs, and step-closing.feature claims; here the command
 // has already run, and running it again is the second invocation
-// recreatePausePod refuses once the exec transport has carried a byte. So the
+// recreatePausePod refuses once the command may have started. So the
 // interruption says the command started, and IsRetryable is false for it. The
 // reason is in the message as well, because an operator needs to tell an
 // eviction from a deletion, and so is the exit code, because the build log

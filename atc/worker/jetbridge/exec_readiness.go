@@ -10,6 +10,7 @@ import (
 	"code.cloudfoundry.org/lager/v3"
 	"code.cloudfoundry.org/lager/v3/lagerctx"
 	"github.com/concourse/concourse/atc/metric"
+	"github.com/concourse/concourse/atc/runtime"
 	"github.com/concourse/concourse/hangar/executioncontrol"
 	"go.opentelemetry.io/otel/attribute"
 	oteltrace "go.opentelemetry.io/otel/trace"
@@ -30,15 +31,42 @@ import (
 // of those the step has run nothing yet, so replacing the pod costs a pod
 // creation and refusing costs the user a failed build. It is what has happened
 // to the STEP, not what phase the pod is in, that decides: the pod is replaced
-// exactly once, and never once the exec transport has carried a byte, because
-// a second exec would run the command's side effects a second time.
+// at most once, and never once the step's command may have started in it,
+// because a second exec would run the command's side effects a second time.
 //
 // pod may be nil, in which case the current pod is fetched. It returns an
-// error describing why no replacement was made; callers report that and fall
-// back to their own diagnostics.
+// error describing why no replacement was made. An interruption is how the
+// step ends; any other error callers report and fall back to their own
+// diagnostics.
 func (p *execProcess) recreatePausePod(ctx context.Context, pod *corev1.Pod) error {
 	if p.container == nil {
 		return fmt.Errorf("no container reference to recreate pause pod %s", p.podName)
+	}
+	if pod == nil {
+		fetched, err := p.clientset.CoreV1().Pods(p.config.Namespace).Get(ctx, p.podName, metav1.GetOptions{})
+		switch {
+		case err == nil:
+			pod = fetched
+		case !apierrors.IsNotFound(err):
+			// A read that found no pod returns an empty one, not nil, so
+			// pod is left nil for a pod that is gone.
+			return fmt.Errorf("get pause pod %s: %w", p.podName, err)
+		}
+	}
+
+	// A pod whose own init container failed did not die — it never came up.
+	// Its inputs could not be staged, and a replacement would fail the same
+	// way while replacing the only explanation the user has with a startup
+	// timeout. Leave it for the caller's diagnostics.
+	if name, exitCode, failed := failedInitContainer(pod); failed {
+		return fmt.Errorf("pause pod %s did not die, its init container %q exited %d", p.podName, name, exitCode)
+	}
+
+	if p.rerunIsTheRepeats() {
+		if lost := p.interruptionOfStartedCommand(pod); lost != nil {
+			return lost
+		}
+		return fmt.Errorf("pause pod %s is not lost and the step's command may have started in it", p.podName)
 	}
 	if p.execTransportLive.Load() {
 		return fmt.Errorf("pause pod %s died after the step's command started — not re-running it", p.podName)
@@ -52,22 +80,6 @@ func (p *execProcess) recreatePausePod(ctx context.Context, pod *corev1.Pod) err
 	// is asked of the ledger rather than answered from a flag.
 	if err := p.container.refuseIfCaptureHeld(ctx, "recreating the pause pod"); err != nil {
 		return err
-	}
-
-	if pod == nil {
-		fetched, err := p.clientset.CoreV1().Pods(p.config.Namespace).Get(ctx, p.podName, metav1.GetOptions{})
-		if err != nil && !apierrors.IsNotFound(err) {
-			return fmt.Errorf("get pause pod %s: %w", p.podName, err)
-		}
-		pod = fetched // nil when the pod is already gone
-	}
-
-	// A pod whose own init container failed did not die — it never came up.
-	// Its inputs could not be staged, and a replacement would fail the same
-	// way while replacing the only explanation the user has with a startup
-	// timeout. Leave it for the caller's diagnostics.
-	if name, exitCode, failed := failedInitContainer(pod); failed {
-		return fmt.Errorf("pause pod %s did not die, its init container %q exited %d", p.podName, name, exitCode)
 	}
 
 	logger := lagerctx.FromContext(ctx).Session("recreate-pause-pod")
@@ -117,6 +129,31 @@ func (p *execProcess) recreatePausePod(ctx context.Context, pod *corev1.Pod) err
 	return nil
 }
 
+// rerunIsTheRepeats reports whether only the step's Repeat, which its job can
+// refuse (repeat_on_node_loss), may run the command again: it may have
+// started. An exact execution asks its ledger instead, and the pause pod a
+// check finds is an earlier check's.
+func (p *execProcess) rerunIsTheRepeats() bool {
+	return p.container != nil && p.control == nil && !p.container.isCheck() && p.commandMayHaveStarted()
+}
+
+// interruptionOfStartedCommand is the interruption of a step whose command
+// may have started in this pause pod, or nil when the pod is not lost. pod is
+// nil when it is gone.
+func (p *execProcess) interruptionOfStartedCommand(pod *corev1.Pod) runtime.InterruptionError {
+	lost := p.podLostUnderCommand(pod)
+	if lost == nil {
+		return nil
+	}
+	node := p.runningNodeName
+	if pod != nil && pod.Spec.NodeName != "" {
+		node = pod.Spec.NodeName
+	}
+	return runtime.NewInterruptionError(
+		runtime.Interruption{Reason: lost.reason, Pod: p.podName, Node: node, CommandStarted: true},
+		errors.New(lost.evidence))
+}
+
 // waitForRunning bounds scheduling, startup and queued managed inputs with the
 // same readiness budget that protects those inputs' pre-admitted readers' claims.
 func (p *execProcess) waitForRunning(ctx context.Context) error {
@@ -160,6 +197,9 @@ func (p *execProcess) waitForRunning(ctx context.Context) error {
 				writeNodeDiagnostics(ctx, p.clientset, pod, p.processIO.Stderr)
 				return podDeletedInterruption(ctx, pod, p.commandMayHaveStarted(),
 					fmt.Errorf("pod deleted externally before reaching Running: %s", pod.Status.Phase))
+			}
+			if apierrors.IsNotFound(err) && p.rerunIsTheRepeats() {
+				return preferContextCancellation(ctx, p.interruptionOfStartedCommand(nil))
 			}
 			// Check if this was a timeout vs other error.
 			if timeoutCtx.Err() == context.DeadlineExceeded && ctx.Err() == nil {
@@ -214,6 +254,11 @@ func (p *execProcess) waitForRunning(ctx context.Context) error {
 				watcher.Stop()
 				watcher = NewPodWatcher(p.clientset, p.config.Namespace, p.podName)
 				continue
+			}
+			var lost runtime.InterruptionError
+			if errors.As(recreateErr, &lost) {
+				return reportPodFailure(ctx, p.clientset, pod, p.processIO.Stderr,
+					podState{failureReason: string(lost.InterruptionReason()), err: lost})
 			}
 			lagerctx.FromContext(ctx).Session("wait-for-running").Info("not-recreating-pause-pod", lager.Data{
 				"pod":    p.podName,
